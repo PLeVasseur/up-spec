@@ -20,7 +20,8 @@ Feature: String representation of endpoint identfiers (UUri)
     [utest->req~uri-serialization~1]
     [utest->dsn~uri-scheme~1]
     [utest->dsn~uri-host-only~2]
-    [utest->dsn~uri-authority-mapping~1]
+    [utest->dsn~uri-authority-mapping~2]
+    [utest->dsn~uri-authority-empty~1]
     [utest->dsn~uri-path-mapping~3]
 
     Given a UUri having authority <authority_name>
@@ -56,7 +57,7 @@ Feature: String representation of endpoint identfiers (UUri)
     [utest->dsn~uri-scheme~1]
     [utest->dsn~uri-host-only~2]
     [utest->dsn~uri-entity-instance-id~1]
-    [utest->dsn~uri-authority-mapping~1]
+    [utest->dsn~uri-authority-mapping~2]
     [utest->dsn~uri-path-mapping~3]
 
     Given a URI string <uri_string>
