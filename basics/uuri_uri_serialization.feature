@@ -17,12 +17,16 @@ Feature: String representation of endpoint identfiers (UUri)
     Developers using a uProtocol language library should be able to get the URI
     string representation of a UUri instance as specified by the UUri specification.
 
-    [utest->req~uri-serialization~1]
-    [utest->dsn~uri-scheme~1]
+    [utest->req~uri-serialization-to-uri~1]
+    [utest->req~uri-serialization-from-uri~1]
+    [utest->dsn~uri-scheme~2]
+    [utest->dsn~uri-no-query~1]
+    [utest->dsn~uri-no-fragment~1]
     [utest->dsn~uri-host-only~2]
     [utest->dsn~uri-authority-mapping~2]
     [utest->dsn~uri-authority-empty~1]
-    [utest->dsn~uri-path-mapping~3]
+    [utest->dsn~uri-path-mapping~4]
+    [utest->dsn~uri-path-leading-zeros~1]
 
     Given a UUri having authority <authority_name>
     And having entity type <type_id>
@@ -53,12 +57,14 @@ Feature: String representation of endpoint identfiers (UUri)
     Developers using a uProtocol language library should not be able to create a UUri from a
     URI string that does not comply with the UUri specification.
 
-    [utest->req~uri-serialization~1]
-    [utest->dsn~uri-scheme~1]
+    [utest->req~uri-serialization-from-uri~1]
+    [utest->dsn~uri-scheme~2]
+    [utest->dsn~uri-no-query~1]
+    [utest->dsn~uri-no-fragment~1]
     [utest->dsn~uri-host-only~2]
-    [utest->dsn~uri-entity-instance-id~1]
+    [utest->dsn~uri-entity-instance-id~2]
     [utest->dsn~uri-authority-mapping~2]
-    [utest->dsn~uri-path-mapping~3]
+    [utest->dsn~uri-path-mapping~4]
 
     Given a URI string <uri_string>
     When deserializing the URI to a UUri
