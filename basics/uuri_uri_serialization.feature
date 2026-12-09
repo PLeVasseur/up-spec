@@ -22,10 +22,10 @@ Feature: String representation of endpoint identfiers (UUri)
     [utest->dsn~uri-scheme~2]
     [utest->dsn~uri-no-query~1]
     [utest->dsn~uri-no-fragment~1]
-    [utest->dsn~uri-host-only~2]
+    [utest->dsn~uri-host-only~3]
     [utest->dsn~uri-authority-mapping~2]
     [utest->dsn~uri-authority-empty~1]
-    [utest->dsn~uri-path-mapping~5]
+    [utest->dsn~uri-path-mapping~4]
     [utest->dsn~uri-path-leading-zeros~1]
 
     Given a UUri having authority <authority_name>
@@ -61,10 +61,10 @@ Feature: String representation of endpoint identfiers (UUri)
     [utest->dsn~uri-scheme~2]
     [utest->dsn~uri-no-query~1]
     [utest->dsn~uri-no-fragment~1]
-    [utest->dsn~uri-host-only~2]
+    [utest->dsn~uri-host-only~3]
     [utest->dsn~uri-entity-instance-id~2]
     [utest->dsn~uri-authority-mapping~2]
-    [utest->dsn~uri-path-mapping~5]
+    [utest->dsn~uri-path-mapping~4]
 
     Given a URI string <uri_string>
     When deserializing the URI to a UUri
