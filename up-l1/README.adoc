@@ -1,15 +1,244 @@
-= uProtocol Transport Layer (uP-L1)
-:toc:
+= Transport & Session Layer (uP-L1)
+:toc: preamble
+:sectnums:
 
-The uProtocol Transport Layer (uP-L1) defines the `UTransport` interface and concrete transport bindings.
+The key words "*MUST*", "*MUST NOT*", "*REQUIRED*", "*SHALL*", "*SHALL NOT*", "*SHOULD*", "*SHOULD NOT*", "*RECOMMENDED*", "*MAY*", and "*OPTIONAL*" in this document are to be interpreted as described in https://www.rfc-editor.org/info/bcp14[IETF BCP14 (RFC2119 & RFC8174)]
 
-== Core Transport Interface
+----
+SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
 
-* xref:utransport.adoc[*uProtocol Transport Layer API (`utransport.adoc`)*]
+See the NOTICE file(s) distributed with this work for additional
+information regarding copyright ownership.
 
-== Transport Bindings
+This program and the accompanying materials are made available under
+the terms of the Apache License Version 2.0 which is available at
+https://www.apache.org/licenses/LICENSE-2.0
+ 
+SPDX-FileType: DOCUMENTATION
+SPDX-License-Identifier: Apache-2.0
+----
 
-* xref:bindings/zenoh.adoc[*Eclipse Zenoh*]
-* xref:bindings/mqtt_5.adoc[*MQTT 5*]
-* xref:bindings/someip/README.adoc[*SOME/IP*]
-* xref:bindings/cloudevents.adoc[*CloudEvents*]
+NOTE: This page is an informative map of the uP-L1 Transport & Session Layer.
+Every requirement is stated in its own chapter, inside a specification item.
+
+[[three-transports]]
+== The three transport APIs
+
+uP-L1 defines three peer transport APIs.
+A language library can offer one, two or all three, and an application can use them side by side in one process.
+None is a newer release of another, and none takes the place of another.
+
+[cols="2,3,3,3",options="header"]
+|===
+| | Classic UTransport | Owned UTransport | Zero-Copy UTransport
+
+| Chapter
+| xref:utransport.adoc[uProtocol Transport Layer API (UTransport)]
+| xref:utransport-owned/README.adoc[uProtocol Owned Transport Layer API]
+| xref:utransport-zerocopy/README.adoc[uProtocol Zero-Copy Transport Layer API]
+
+| What it carries
+| a xref:../basics/umessage.adoc[`UMessage`]
+| a frame, on a route that the application declares at setup
+| a frame, on a route that the application declares at setup
+
+| Payload storage
+| owned by the message
+| a private single-owner buffer for each side: one copy when the sender sends a frame, one when the receiver takes it
+| one shared memory slot, written once by the sender and read in place by each receiver
+
+| Ownership rule
+| none beyond the message
+| each frame has one owner at a time
+| each transmit slot and each frame has one owner at a time
+
+| Lifecycle
+| none stated
+| an initialization mode, then a runtime mode
+| an initialization mode, then a runtime mode
+
+| Payload format
+| the xref:../basics/payload_encoding_registry.adoc[payload-encoding registry]
+| a wire chosen for each route
+| a wire chosen for each route, written in place
+
+| Delivery
+| push, pull or both
+| push or pull, for each route
+| push or pull, for each route
+
+| Typical fit
+| messaging across devices and networks, over a communication protocol
+| routes declared at setup, where each side keeps a private copy of each frame
+| large payloads on one host, written once into a shared slot and read in place
+
+| Implemented by
+| a transport library over a communication protocol
+| an Owned binding over a middleware, with a language library above it
+| a Zero-Copy binding over a middleware, with a language library above it
+
+| Tags of the transport or binding
+| `TransportLayerImplClassic`, `TransportLayerImplClassicPush`, `TransportLayerImplClassicPull`
+| `TransportLayerImplOwned`, `TransportLayerImplOwnedPush`, `TransportLayerImplOwnedPull`
+| `TransportLayerImplZeroCopy`, `TransportLayerImplZeroCopyPush`, `TransportLayerImplZeroCopyPull`
+|===
+
+=== What the Owned and Zero-Copy transports share
+
+Both are Pluggable-Wire transports: the storage that holds a frame, and each value decoded from it, has one owner at a time (xref:../basics/ownership.adoc#req-sdk-owned-frame-one-owner[frame storage has one owner]).
+A route on either transport is a [[term-pluggable-wire-route]]_Pluggable-Wire route_.
+The Owned transport keeps the rule by copying across the middleware boundary, and the Zero-Copy transport keeps it by granting one shared-memory slot.
+
+The diagram below follows one frame on each transport.
+
+.Owned and Zero-Copy frame lifecycle (Informative)
+[#owned-vs-zerocopy-slot-lifecycle]
+[mermaid]
+ifdef::env-github[[source,mermaid]]
+----
+sequenceDiagram
+    participant S as Sending side
+    participant B as Binding
+    participant R as Receiving side
+    alt Zero-Copy route
+        S->>B: request a transmit slot
+        B-->>S: slot from storage prepared at setup, payload absent
+        Note over S,B: no free slot gives resource exhausted, without waiting, and a request above max_slot_bytes gives invalid argument
+        S->>S: write the payload in place and set its length
+        alt slot sent
+            S->>B: send consumes the slot, no write after it
+            B->>R: publish the slot without copying the payload
+            R->>R: read the frame in place
+            R->>B: release the frame's lease, returned once by its release handler or deferred return
+        else slot not sent
+            S->>B: release the unsent slot's lease, slot given back once
+        end
+    else Owned route
+        S->>S: write the payload into the sender's own frame
+        S->>B: send
+        B->>B: one copy at the sending transfer, no access to the sender's frame after return
+        B->>R: one copy at the receiving transfer into the receiver's own frame
+        R->>B: release the frame
+    end
+----
+
+What a language library does on a Pluggable-Wire route is stated once, for both transports, in the chapters below (xref:../basics/resources/modes-and-lifetimes.adoc#req-sdk-owned-frame-vocabulary[Pluggable-Wire vocabulary]); a library that offers neither transport is bound by none of them.
+
+* xref:../basics/ownership.adoc[Ownership of frame storage and decoded values].
+* xref:../basics/resources/README.adoc[Modes, heap classes and memory providers].
+* xref:../basics/configurations.adoc[Parts that an application selects].
+* xref:payload-paths/README.adoc[Payload paths], xref:wires/README.adoc[wires], xref:bindings/common.adoc[shared binding rules] and, for a Zero-Copy binding, xref:bindings/zerocopy.adoc[Zero-Copy slot rules].
+
+[[route-choices]]
+=== Choices made per route
+
+On the Owned or the Zero-Copy transport, an application fixes three things for each route at setup.
+Each is independent of the other two, and of which of the two transports serves the route.
+
+[cols="2,4,4",options="header"]
+|===
+| Choice | Options | Where it is specified
+
+| Wire
+| native, where the payload is read in place under an agreed layout, or serialized, for example XCDR2; either can be wrapped in end-to-end protection
+| xref:payload-paths/README.adoc[payload paths] and xref:wires/README.adoc[wires]
+
+| Delivery
+| push or pull
+| xref:utransport-owned/receive-and-teardown.adoc#handoff-push[push] and xref:utransport-owned/receive-and-teardown.adoc#handoff-pull[pull] on the Owned transport; xref:utransport-zerocopy/receive-and-teardown.adoc#zerocopy-push[push] and xref:utransport-zerocopy/receive-and-teardown.adoc#zerocopy-pull[pull] on the Zero-Copy transport
+
+| Resource guarantees
+| a heap class for the route, and any stronger guarantee that the route requires by name
+| xref:../basics/resources/README.adoc[resources]
+|===
+
+[[classic-beside]]
+=== Classic UTransport beside the other two
+
+The Owned and Zero-Copy transports add to the Classic API and change none of its rules.
+With them present, a classic operation behaves as it does without them, and a message crosses between a classic API and a Pluggable-Wire route only through an adapter that the application selects (xref:payload-paths/classic-coexistence-and-crossings.adoc#classic-coexistence[Coexistence with Classic UTransport]).
+An endpoint of a classic API is a xref:utransport.adoc#def-p1-classic-endpoint[classic endpoint].
+
+== Start by reader task
+
+[cols="1,3,5",options="header"]
+|===
+| Journey | Reader task | Direct reading path
+
+| J1
+| Classic uEntity application or transport library
+| Read xref:utransport.adoc[uProtocol Transport Layer API (`utransport.adoc`)] (the Classic API items, diagrams and CAP caller-level context), then the applicable protocol mapping under xref:bindings/README.adoc[the bindings catalog] (such as xref:bindings/zenoh.adoc[Zenoh], xref:bindings/mqtt_5.adoc[MQTT 5] or xref:bindings/iceoryx2.adoc[iceoryx2]).
+
+| J2
+| Language library user or author (Owned or Zero-Copy transport)
+| Transport implementers start at J8 or J9. Start at <<three-transports>>, xref:../basics/ownership.adoc[frame and value ownership] and xref:payload-paths/README.adoc[uP-L1 payload paths], together with xref:../basics/resources/README.adoc[resources] and xref:../basics/configurations.adoc[configurations]. Frame ownership stays distinct from decoded-value ownership.
+
+| J3
+| Native zero-copy payload route
+| Read xref:payload-paths/README.adoc[payload paths], xref:wires/native/README.adoc[the native wire], xref:../basics/resources/README.adoc[resources and resource policy], and the selected middleware profile (xref:bindings/lola/README.adoc[LoLa] or xref:bindings/iceoryx2.adoc[iceoryx2 0.9.3]). Native representation neither implies a universal heap-free claim nor qualifies a middleware build.
+
+| J4
+| Serialized payload or owned-value route
+| Read xref:payload-paths/README.adoc[payload paths], xref:wires/README.adoc[wires], serialized wires and the selected format profile (such as xref:wires/xcdrv2/README.adoc[XCDR2]) or composition (xref:wires/e2e/README.adoc[E2E protection]), then select a binding under xref:bindings/README.adoc[the bindings catalog] independently. A serialized payload may travel over either a Zero-Copy or an Owned binding without changing its wire format.
+
+| J5
+| Middleware binding implementation
+| Enter through xref:utransport-zerocopy/README.adoc[the Zero-Copy transport API] or xref:utransport-owned/README.adoc[the Owned transport API], then xref:bindings/README.adoc[the bindings catalog], read the shared binding rules (xref:bindings/common.adoc[`common.adoc`]), for a Zero-Copy binding the Zero-Copy binding rules (xref:bindings/zerocopy.adoc[`zerocopy.adoc`]), and the exact middleware protocol mapping.
+
+| J6
+| System integration
+| Read xref:../basics/resources/README.adoc[resources], xref:../basics/configurations.adoc[configurations] and <<transport-deployment-prerequisites,transport deployment prerequisites>>.
+
+| J7
+| Classic and Pluggable-Wire API crossing
+| Read xref:payload-paths/classic-coexistence-and-crossings.adoc#classic-coexistence[Coexistence with Classic UTransport] and xref:payload-paths/classic-coexistence-and-crossings.adoc#classic-owned-frame-adapters[Crossings between classic APIs and Pluggable-Wire routes] for the exact supported and refused adapter crossings; no general Classic-to-native conversion is implied.
+
+| J8
+| Owned transport implementer
+| Read xref:utransport-owned/README.adoc[uProtocol Owned Transport Layer API]: the binding interface, capability, route preparation, send, pull and push receive, release, teardown, opaque transfer of every wire, the language-library duties on every Pluggable-Wire route and the three-way pull outcome with its error results (`TransportLayerImplOwned`, `TransportLayerImplOwnedPush`, `TransportLayerImplOwnedPull`, `FrameLanguageLibrary`).
+
+| J9
+| Zero-Copy transport implementer
+| Read xref:utransport-zerocopy/README.adoc[uProtocol Zero-Copy Transport Layer API]: the Zero-Copy binding interface, `grantSlot(route, requested_bytes)`, send, give-back, pull and push receive, return, teardown, in-place wires and the slot outcomes (`TransportLayerImplZeroCopy`, `TransportLayerImplZeroCopyPush`, `TransportLayerImplZeroCopyPull`, `FrameLanguageLibrary`), then xref:bindings/common.adoc[shared binding rules] and xref:bindings/zerocopy.adoc[Zero-Copy Transport Bindings] for every property of shared-memory slots.
+|===
+
+== Independent choices in uP-L1
+
+Transport composition separates five independent choices, each fixed at setup rather than switched silently at runtime.
+
+* *Payload representation and wire:* Native in-place representation (xref:wires/native/README.adoc[`wires/native/README.adoc`]) or serialized encoding (xref:wires/serialized/README.adoc[`wires/serialized/README.adoc`], xref:wires/xcdrv2/README.adoc[`wires/xcdrv2/README.adoc`]), optionally wrapped with xref:wires/e2e/README.adoc[end-to-end protection]. A frame is a storage-lifetime boundary and not a payload representation of its own: it can carry either a native or a serialized payload.
+* *Frame ownership and delivery model:* Zero-Copy shared-memory slots versus Owned private buffers (xref:../basics/resources/modes-and-lifetimes.adoc#req-sdk-shared-vocabulary[shared transport, binding, wire and route vocabulary], xref:bindings/zerocopy.adoc[Zero-Copy Transport Bindings]) and push versus pull delivery (xref:utransport.adoc#delivery-method[Classic delivery methods]), independent of decoded-value ownership (xref:../basics/ownership.adoc[ownership]). The transport-implementer view of each choice is xref:utransport-zerocopy/README.adoc[the Zero-Copy transport] or xref:utransport-owned/README.adoc[the Owned transport].
+* *Middleware binding versus protocol mapping or service translation:* Middleware protocol mappings, shared and Zero-Copy binding rules, and colocated service translation and envelope mapping chapters live in xref:bindings/README.adoc[`bindings/`]; xref:bindings/someip/service-translation-send.adoc#someip-service-translation[the SOME/IP service translation] defines a service translation (not a `UTransport` binding), and xref:bindings/cloudevents.adoc[CloudEvents] defines a message/envelope mapping (not a middleware binding).
+* *Memory-provider selection:* Selecting a memory source or allocation provider (xref:../basics/resources/memory-providers.adoc#req-sdk-owned-frame-provider-selection[Pluggable-Wire provider selection] and its companion items) fixes storage origin and disposal rules without selecting a payload representation, bypassing Class 2 permits or establishing any timing or stronger resource guarantee.
+* *Resource guarantees:* Runtime heap classes, Class 2 permits and stronger resource guarantees live in xref:../basics/resources/README.adoc[`basics/resources/README.adoc`].
+
+== Chapter map
+
+[cols="3,3,4",options="header"]
+|===
+| File | Tags | Role
+
+| xref:utransport.adoc[`utransport.adoc`] | Classic (`TransportLayerImplClassic*`, `LocalUriProvider`) | Complete `UTransport`, `UListener` and `LocalUriProvider` API, delivery methods, communication-protocol binding definition and CAP caller permission level
+| xref:utransport-owned/README.adoc[`utransport-owned/README.adoc`] | Owned transport (`TransportLayerImplOwned`, `TransportLayerImplOwnedPush`, `TransportLayerImplOwnedPull`, `FrameLanguageLibrary`) | Owned transport API: binding interface, capability, route preparation, send and receive with one copy at each middleware boundary crossing, push sinks and pull outcomes, release, teardown, opaque transfer of every wire, and the language-library duties and outcomes on every Pluggable-Wire route
+| xref:utransport-zerocopy/README.adoc[`utransport-zerocopy/README.adoc`] | Zero-Copy transport (`TransportLayerImplZeroCopy`, `TransportLayerImplZeroCopyPush`, `TransportLayerImplZeroCopyPull`, `FrameLanguageLibrary`) | Zero-Copy transport API: binding interface, capability, `grantSlot(route, requested_bytes)`, send, give-back, push sinks and pull outcomes, return, teardown, in-place wires and slot outcomes; properties of shared-memory slots stay in `bindings/zerocopy.adoc`
+| xref:payload-paths/README.adoc[`payload-paths/README.adoc`] | `FrameLanguageLibrary` | Coexistence with the classic APIs, native and serialized runtime heap boundaries, Classic/Pluggable-Wire adapter crossings, single payload write, setup-fixed route form, encoding checks and Zero-Copy/Owned combinations
+| xref:bindings/README.adoc[`bindings/README.adoc`] | Catalog (informative) | Shared binding rules (xref:bindings/common.adoc[`common.adoc`]), Zero-Copy binding rules (xref:bindings/zerocopy.adoc[`zerocopy.adoc`]), concrete middleware bindings (xref:bindings/lola/README.adoc[LoLa], xref:bindings/iceoryx2.adoc[iceoryx2], xref:bindings/zenoh.adoc[Zenoh], xref:bindings/mqtt_5.adoc[MQTT 5]), and colocated service translation and envelope mapping chapters
+| xref:wires/README.adoc[`wires/README.adoc`] | Wires (`FrameWire`, `WireNative`, `WireSerialized`, `WireXcdr2`, `WireE2e`) | Common wire contract, metadata format, memory safety and links to xref:wires/native/README.adoc[native], xref:wires/serialized/README.adoc[serialized], xref:wires/xcdrv2/README.adoc[XCDR2], xref:wires/e2e/README.adoc[E2E protection] and xref:wires/e2e-profile-v1/README.adoc[E2E Profile Records 1]
+| xref:bindings/someip/README.adoc[`bindings/someip/README.adoc`] | Classic (`SomeIpTranslator`) | Service translation to stock SOME/IP services (not a `UTransport` implementation)
+| xref:bindings/cloudevents.adoc[`bindings/cloudevents.adoc`] | Classic mapping | CloudEvents message and envelope mapping (not a middleware binding)
+|===
+
+Related foundations live in xref:../basics/ownership.adoc[frame and value ownership], xref:../basics/resources/README.adoc[shared resource lifecycle and storage], xref:../basics/configurations.adoc[configurations and deployment-data validation], xref:../basics/error_model.adoc[error model] and xref:../languages.adoc[uProtocol Language Library].
+
+[[transport-deployment-prerequisites]]
+== Transport deployment prerequisites
+
+NOTE: This section indexes transport-layer deployment prerequisites across the specification; the linked chapters govern.
+
+* *Configuration, resources and execution:* xref:../basics/configurations.adoc[Configuration and deployment data], xref:../basics/resources/README.adoc[resources, startup memory, heap classes and memory providers] and xref:../basics/ownership.adoc[frame and value ownership].
+* *Transports, bindings and wires:* xref:utransport-owned/README.adoc[Owned transport API], xref:utransport-zerocopy/README.adoc[Zero-Copy transport API], xref:payload-paths/README.adoc[payload paths], xref:bindings/common.adoc[shared binding rules], xref:bindings/zerocopy.adoc[Zero-Copy Transport Bindings], xref:wires/README.adoc[wires] and xref:bindings/README.adoc#one-binding[what is specific to one binding].
+
+[[one-binding]]
+== What is specific to one binding
+
+For the catalog of concrete middleware bindings and what is specific to one binding, see xref:bindings/README.adoc#one-binding[What is specific to one binding] in the bindings catalog.
