@@ -17,7 +17,8 @@ Feature: Efficient binary encoding of endpoint identifiers (UUri)
     Developers using a uProtocol language library should be able to get the binary
     encoding of a UUri instance as specified by the UUri proto3 definition file.
 
-    [utest->req~uri-data-model-proto~1]
+    [utest->req~uri-data-model-proto-write~1]
+    [utest->req~uri-data-model-proto-read~1]
 
     The byte sequences representing the Protocol Buffer encodings have been created
     using https://www.protobufpal.com/ based on the UUri proto3 definition from the
