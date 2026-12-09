@@ -1,0 +1,434 @@
+= The Native Wire: Bounded execution, deadlines and peer-failure isolation
+:toc: preamble
+
+The key words "*MUST*", "*MUST NOT*", "*REQUIRED*", "*SHALL*", "*SHALL NOT*", "*SHOULD*", "*SHOULD NOT*", "*RECOMMENDED*", "*MAY*", and "*OPTIONAL*" in this document are to be interpreted as described in https://www.rfc-editor.org/info/bcp14[IETF BCP14 (RFC2119 & RFC8174)]
+
+----
+SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+
+See the NOTICE file(s) distributed with this work for additional
+information regarding copyright ownership.
+
+This program and the accompanying materials are made available under
+the terms of the Apache License Version 2.0 which is available at
+https://www.apache.org/licenses/LICENSE-2.0
+
+SPDX-FileType: DOCUMENTATION
+SPDX-License-Identifier: Apache-2.0
+----
+
+Part of xref:README.adoc[The Native Wire].
+
+== In-place writing, copies, runtime bounds, and lifecycle
+
+[[sec-native-deadlines-and-peer-isolation]]
+=== Bounded execution, deadlines, and peer-failure isolation
+
+Reachable native runtime code never terminates abnormally (<<req-wire-native-no-runtime-panic,native runtime library code never terminates abnormally>>) and bounds per-call work by setup data alone (<<req-wire-native-bounded-runtime-work,native runtime calls do setup-bounded work>>).
+Non-idle waits and bounded operations enforce finite logical deadlines on the monotonic clock—with RPC TTLs on wall time—governed by explicit acceptance events, fail-closed clock failures, wake-safe idle waits, bounded or refused QoS overflow, isolated pending cleanup, and non-waiting acquisition and release where required (<<req-wire-native-finite-deadlines,native waits enforce finite logical deadlines>> through <<req-wire-native-qos-overflow-bounded-or-refused,Native overflow waits bounded by a logical deadline>>).
+Peer failure is isolated so survivors see only bounded outcomes or reported loss/restart without heap use, peer-waiting release, infrastructure teardown, backing reclamation, owner revocation, or survivor delays (<<req-wire-native-isolated-peer-failure,survivors see peer failure only through bounded outcomes>> through <<req-wire-native-peer-failure-no-health-delay,native peer-failure handling never delays survivor health>>).
+
+.Items in this group
+[cols="2,5",options="header"]
+|===
+| Topic | Items
+
+| Panic-free and setup-bounded work
+| No abnormal termination or overflow trap (<<req-wire-native-no-runtime-panic,native runtime library code never terminates abnormally>>); per-call work bounded by setup data alone (<<req-wire-native-bounded-runtime-work,native runtime calls do setup-bounded work>>)
+
+| Deadlines, clocks, and waits
+| Finite logical deadlines (<<req-wire-native-finite-deadlines,native waits enforce finite logical deadlines>>), monotonic clock for waits (<<req-wire-native-wait-monotonic-clock,native logical deadlines use the monotonic clock>>), wall time for RPC TTL (<<req-wire-native-rpc-ttl-wall-clock,Native RPC TTL deadlines use wall time>>), explicit acceptance events (<<req-wire-native-deadline-acceptance-events,native bounded operations complete on acceptance or expiry>>), fail-closed clock failures (<<req-wire-native-clock-failure-fail-closed,native clock-read failure fails closed as expiry>>), wake-safe idle waits (<<req-wire-native-idle-waits-wake-safe,idle waits on a native route remain wake-safe>>), and bounded or refused QoS overflow (<<req-wire-native-qos-overflow-bounded-or-refused,Native overflow waits bounded by a logical deadline>>)
+
+| Non-waiting guarantees and cleanup isolation
+| Non-waiting acquisition (<<req-wire-native-non-waiting-acquisition,native acquisition does not wait where forbidden>>) and release (<<req-wire-native-non-waiting-release,Native release does not wait where forbidden>>) where required; pending cleanup isolated from active calls (<<req-wire-native-pending-cleanup-isolated,native pending cleanup isolated from runtime work>>)
+
+| Peer-failure isolation
+| Survivors observe only bounded outcomes or loss/restart (<<req-wire-native-isolated-peer-failure,survivors see peer failure only through bounded outcomes>>), with no heap use (<<req-wire-native-peer-failure-no-heap,native peer-failure handling uses no heap>>), no peer-waiting release (<<req-wire-native-peer-failure-no-peer-waiting-release,native peer-failure handling performs no peer-waiting release>>), intact infrastructure (<<req-wire-native-peer-failure-keeps-infrastructure,native peer-failure handling releases no permanent resources>>), no backing reclaim (<<req-wire-native-peer-failure-no-backing-reclaim,native peer-failure handling reclaims no peer backing>>), no owner revocation (<<req-wire-native-peer-failure-no-owner-revocation,native peer-failure handling revokes no other owners>>), and no delay to survivor operations (<<req-wire-native-peer-failure-no-survivor-op-delay,native peer-failure handling never delays survivor operations>>), accounting (<<req-wire-native-peer-failure-no-accounting-delay,native peer-failure handling never delays survivor accounting>>), or health reporting (<<req-wire-native-peer-failure-no-health-delay,native peer-failure handling never delays survivor health>>)
+|===
+
+[[req-wire-native-no-runtime-panic]]
+.Native runtime library code never terminates abnormally (`+req~wire-native-no-runtime-panic~1+`)
+[.specitem,oft-sid="req~wire-native-no-runtime-panic~1",oft-title="Reachable runtime Language Library code on a native route never terminates abnormally, including on arithmetic overflow",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On every path of a native route (success, refusal, cancellation, a peer's failure and a frame's return among them), the Language Library *MUST NOT* terminate abnormally (by an unrecoverable failure, an uncaught exception, an abort or an arithmetic-overflow trap) in reachable runtime Language Library code.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-dp1,DP1>>, <<case-dp2,DP2>>)
+
+[[req-wire-native-bounded-runtime-work]]
+.Native runtime calls do setup-bounded work (`+req~wire-native-bounded-runtime-work~1+`)
+[.specitem,oft-sid="req~wire-native-bounded-runtime-work~1",oft-title="Runtime calls on a native route perform setup-data-bounded work independent of peer traffic",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On every path of a native route (success, refusal, cancellation, a peer's failure and a frame's return among them), the Language Library *MUST* bound work per runtime call by setup data alone (fixed slot examinations, loop iterations and drain counts independent of peer traffic volume, with lock-free retries that depend on same-process thread progress alone and that a peer cannot stall).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-dp3,DP3>>, <<case-dp4,DP4>>)
+
+[[req-wire-native-finite-deadlines]]
+.Native waits enforce finite logical deadlines (`+req~wire-native-finite-deadlines~1+`)
+[.specitem,oft-sid="req~wire-native-finite-deadlines~1",oft-title="Non-idle waits and bounded operations on a native route enforce finite logical deadlines",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On every path of a native route (success, refusal, cancellation, a peer's failure and a frame's return among them), the Language Library *MUST* enforce a finite logical deadline on every non-idle wait and bounded operation.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-dp5,DP5>>, <<case-dp6,DP6>>)
+
+[[req-wire-native-wait-monotonic-clock]]
+.Native logical deadlines use the monotonic clock (`+req~wire-native-wait-monotonic-clock~1+`)
+[.specitem,oft-sid="req~wire-native-wait-monotonic-clock~1",oft-title="Logical deadlines for waits and setup bounds on a native route use the monotonic clock",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, the Language Library *MUST* measure logical deadlines for non-idle waits and setup bounds against the monotonic clock.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-dp7,DP7>>, <<case-dp8,DP8>>)
+
+[[req-wire-native-rpc-ttl-wall-clock]]
+.Native RPC TTL deadlines use wall time (`+req~wire-native-rpc-ttl-wall-clock~1+`)
+[.specitem,oft-sid="req~wire-native-rpc-ttl-wall-clock~1",oft-title="RPC TTL deadlines on a native route use wall time",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, the Language Library *MUST* measure RPC TTL deadlines against wall time.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-dp9,DP9>>, <<case-dp10,DP10>>)
+
+[[req-wire-native-deadline-acceptance-events]]
+.Native bounded operations complete on acceptance or expiry (`+req~wire-native-deadline-acceptance-events~1+`)
+[.specitem,oft-sid="req~wire-native-deadline-acceptance-events~1",oft-title="Bounded operations on a native route complete only on explicit acceptance events or deadline expiry",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, the Language Library *MUST* govern every non-idle wait and bounded operation by explicit acceptance events before its logical deadline expires.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-dp11,DP11>>, <<case-dp12,DP12>>)
+
+[[req-wire-native-non-waiting-acquisition]]
+.Native acquisition does not wait where forbidden (`+req~wire-native-non-waiting-acquisition~1+`)
+[.specitem,oft-sid="req~wire-native-non-waiting-acquisition~1",oft-title="Acquisition on a native route does not wait where non-waiting acquisition is required",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On every path of a native route, the Language Library *MUST NOT* wait during acquisition where non-waiting acquisition is required.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-dp13,DP13>>, <<case-dp14,DP14>>)
+
+[[req-wire-native-non-waiting-release]]
+.Native release does not wait where forbidden (`+req~wire-native-non-waiting-release~1+`)
+[.specitem,oft-sid="req~wire-native-non-waiting-release~1",oft-title="Release on a native route does not wait where non-waiting release is required",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On every path of a native route, the Language Library *MUST NOT* wait during release where non-waiting release is required.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-dp15,DP15>>, <<case-dp16,DP16>>)
+
+[[req-wire-native-pending-cleanup-isolated]]
+.Native pending cleanup isolated from runtime work (`+req~wire-native-pending-cleanup-isolated~1+`)
+[.specitem,oft-sid="req~wire-native-pending-cleanup-isolated~1",oft-title="Pending cleanup on a native route is isolated from active runtime calls and waits",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, the Language Library *MUST* isolate pending cleanup so active runtime calls and waits do not block on pending cleanup completion.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-dp17,DP17>>)
+
+[[req-wire-native-clock-failure-fail-closed]]
+.Native clock-read failure fails closed as expiry (`+req~wire-native-clock-failure-fail-closed~1+`)
+[.specitem,oft-sid="req~wire-native-clock-failure-fail-closed~1",oft-title="Clock-read failures on a native route fail closed as deadline expiry",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when reading a deadline clock fails, the Language Library *MUST* treat the affected deadline as expired.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp18,DP18>>)
+
+[[req-wire-native-idle-waits-wake-safe]]
+.Idle waits on a native route remain wake-safe (`+req~wire-native-idle-waits-wake-safe~1+`)
+[.specitem,oft-sid="req~wire-native-idle-waits-wake-safe~1",oft-title="Idle waits on a native route remain wake-safe",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, the Language Library *MUST* keep every idle wait wake-safe so wakeups, cancellation and shutdown are observed without deadlock.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-dp19,DP19>>)
+
+[[req-wire-native-qos-overflow-bounded-or-refused]]
+.Native overflow waits bounded by a logical deadline (`+req~wire-native-qos-overflow-bounded-or-refused~1+`)
+[.specitem,oft-sid="req~wire-native-qos-overflow-bounded-or-refused~1",oft-title="QoS overflow waits on a native route are bounded by a finite logical deadline unless refused immediately",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when a QoS overflow occurs without immediate refusal, the Language Library *MUST* bound the resulting overflow wait by a finite logical deadline.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-dp20,DP20>>)
+
+[[req-wire-native-isolated-peer-failure]]
+.Survivors see peer failure only through bounded outcomes (`+req~wire-native-isolated-peer-failure~1+`)
+[.specitem,oft-sid="req~wire-native-isolated-peer-failure~1",oft-title="Survivors on a native route observe peer failure solely through bounded outcomes or reported peer loss or restart",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, the Language Library *MUST* isolate peer-failure handling so survivors observe a peer's failure solely as silence, deadline misses, call errors or reported peer loss or peer restart.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp21,DP21>>)
+
+[[req-wire-native-peer-failure-no-heap]]
+.Native peer-failure handling uses no heap (`+req~wire-native-peer-failure-no-heap~1+`)
+[.specitem,oft-sid="req~wire-native-peer-failure-no-heap~1",oft-title="Peer-failure handling on a native route performs no heap acquisition or release on native or heap-free paths",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when handling a peer's failure, the Language Library *MUST NOT* perform any heap allocation or deallocation on native or heap-free paths.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp22,DP22>>)
+
+[[req-wire-native-peer-failure-no-peer-waiting-release]]
+.Native peer-failure handling performs no peer-waiting release (`+req~wire-native-peer-failure-no-peer-waiting-release~1+`)
+[.specitem,oft-sid="req~wire-native-peer-failure-no-peer-waiting-release~1",oft-title="Peer-failure handling on a native route performs no peer-waiting release",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when handling a peer's failure, the Language Library *MUST NOT* perform any release that waits on a peer.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp23,DP23>>)
+
+[[req-wire-native-peer-failure-keeps-infrastructure]]
+.Native peer-failure handling releases no permanent resources (`+req~wire-native-peer-failure-keeps-infrastructure~1+`)
+[.specitem,oft-sid="req~wire-native-peer-failure-keeps-infrastructure~1",oft-title="Peer-failure handling on a native route releases no routes, roles, tables, startup regions or permanent infrastructure",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when handling a peer's failure, the Language Library *MUST NOT* release routes, roles, tables, startup regions or permanent infrastructure.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp24,DP24>>)
+
+[[req-wire-native-peer-failure-no-backing-reclaim]]
+.Native peer-failure handling reclaims no peer backing (`+req~wire-native-peer-failure-no-backing-reclaim~1+`)
+[.specitem,oft-sid="req~wire-native-peer-failure-no-backing-reclaim~1",oft-title="Peer-failure handling on a native route does not reclaim peer-owned backing",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when handling a peer's failure, the Language Library *MUST NOT* reclaim peer-owned backing.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp25,DP25>>)
+
+[[req-wire-native-peer-failure-no-owner-revocation]]
+.Native peer-failure handling revokes no other owners (`+req~wire-native-peer-failure-no-owner-revocation~1+`)
+[.specitem,oft-sid="req~wire-native-peer-failure-no-owner-revocation~1",oft-title="Peer-failure handling on a native route does not revoke other owners",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when handling a peer's failure, the Language Library *MUST NOT* revoke any other owner's held storage ownership.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp26,DP26>>)
+
+[[req-wire-native-peer-failure-no-survivor-op-delay]]
+.Native peer-failure handling never delays survivor operations (`+req~wire-native-peer-failure-no-survivor-op-delay~1+`)
+[.specitem,oft-sid="req~wire-native-peer-failure-no-survivor-op-delay~1",oft-title="Peer-failure handling on a native route does not delay survivor operations",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when handling a peer's failure, the Language Library *MUST NOT* delay survivor operations.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp27,DP27>>)
+
+[[req-wire-native-peer-failure-no-accounting-delay]]
+.Native peer-failure handling never delays survivor accounting (`+req~wire-native-peer-failure-no-accounting-delay~1+`)
+[.specitem,oft-sid="req~wire-native-peer-failure-no-accounting-delay~1",oft-title="Peer-failure handling on a native route does not delay survivor accounting",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when handling a peer's failure, the Language Library *MUST NOT* delay survivor accounting.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp28,DP28>>)
+
+[[req-wire-native-peer-failure-no-health-delay]]
+.Native peer-failure handling never delays survivor health (`+req~wire-native-peer-failure-no-health-delay~1+`)
+[.specitem,oft-sid="req~wire-native-peer-failure-no-health-delay~1",oft-title="Peer-failure handling on a native route does not delay survivor health reporting",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+On a native route, when handling a peer's failure, the Language Library *MUST NOT* delay survivor health reporting.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: fault-injection, test (<<case-dp29,DP29>>)
+
+[[sec-native-deadlines-and-peer-isolation-verification]]
+==== Verification cases
+
+Each case below lists every item that names it, and each item's `Verification::` line links back to its cases.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-dp1]]DP1
+| test
+| Runtime execution across normal, refusal, cancellation, peer-failure, return, and boundary-value paths of a native route: no abnormal termination occurs, including on arithmetic overflow.
+| <<req-wire-native-no-runtime-panic,Native runtime library code never terminates abnormally>>
+
+| [[case-dp2]]DP2
+| review
+| Reachable runtime Language Library code on native routes contains no reachable abnormal-termination or unchecked arithmetic-overflow path.
+| <<req-wire-native-no-runtime-panic,Native runtime library code never terminates abnormally>>
+
+| [[case-dp3]]DP3
+| test
+| Under high or adversarial peer traffic volume on a native route: per-call slot examinations, loop iterations, drain counts, and lock-free retries stay bounded by setup data and unaffected by peer stalls.
+| <<req-wire-native-bounded-runtime-work,Native runtime calls do setup-bounded work>>
+
+| [[case-dp4]]DP4
+| review
+| Every runtime loop and retry path on a native route is bounded by setup data alone.
+| <<req-wire-native-bounded-runtime-work,Native runtime calls do setup-bounded work>>
+
+| [[case-dp5]]DP5
+| test
+| Non-idle waits and bounded operations across runtime paths of a native route complete or expire within a finite logical deadline.
+| <<req-wire-native-finite-deadlines,Native waits enforce finite logical deadlines>>
+
+| [[case-dp6]]DP6
+| review
+| Every non-idle wait and bounded operation on a native route enforces a finite logical deadline.
+| <<req-wire-native-finite-deadlines,Native waits enforce finite logical deadlines>>
+
+| [[case-dp7]]DP7
+| test
+| Non-idle waits and setup-bounded operations on a native route under wall-clock jumps: expiry follows monotonic elapsed time alone.
+| <<req-wire-native-wait-monotonic-clock,Native logical deadlines use the monotonic clock>>
+
+| [[case-dp8]]DP8
+| review
+| Wait and setup-bound deadlines on native routes use the monotonic clock.
+| <<req-wire-native-wait-monotonic-clock,Native logical deadlines use the monotonic clock>>
+
+| [[case-dp9]]DP9
+| test
+| RPC requests with TTLs on a native route: TTL expiry is evaluated against wall time.
+| <<req-wire-native-rpc-ttl-wall-clock,Native RPC TTL deadlines use wall time>>
+
+| [[case-dp10]]DP10
+| review
+| RPC TTL expiry checks on native routes read wall time.
+| <<req-wire-native-rpc-ttl-wall-clock,Native RPC TTL deadlines use wall time>>
+
+| [[case-dp11]]DP11
+| test
+| Non-idle waits and bounded operations on a native route complete only on a defined acceptance event or expire at their logical deadline.
+| <<req-wire-native-deadline-acceptance-events,Native bounded operations complete on acceptance or expiry>>
+
+| [[case-dp12]]DP12
+| review
+| Every bounded operation defines its explicit acceptance events and expiry path.
+| <<req-wire-native-deadline-acceptance-events,Native bounded operations complete on acceptance or expiry>>
+
+| [[case-dp13]]DP13
+| test
+| Required non-waiting acquisition calls on a native route under resource contention return immediately without blocking.
+| <<req-wire-native-non-waiting-acquisition,Native acquisition does not wait where forbidden>>
+
+| [[case-dp14]]DP14
+| review
+| Non-waiting acquisition paths on native routes contain no blocking wait.
+| <<req-wire-native-non-waiting-acquisition,Native acquisition does not wait where forbidden>>
+
+| [[case-dp15]]DP15
+| test
+| Required non-waiting release calls on a native route under resource contention return immediately without blocking.
+| <<req-wire-native-non-waiting-release,Native release does not wait where forbidden>>
+
+| [[case-dp16]]DP16
+| review
+| Non-waiting release paths on native routes contain no blocking wait.
+| <<req-wire-native-non-waiting-release,Native release does not wait where forbidden>>
+
+| [[case-dp17]]DP17
+| test
+| Active native-route calls and waits while pending cleanup work is outstanding proceed without blocking on pending cleanup completion.
+| <<req-wire-native-pending-cleanup-isolated,Native pending cleanup isolated from runtime work>>
+
+| [[case-dp18]]DP18
+| fault-injection, test
+| Injected monotonic or wall clock read failure during a bounded operation or wait on a native route fails closed as expired immediately.
+| <<req-wire-native-clock-failure-fail-closed,Native clock-read failure fails closed as expiry>>
+
+| [[case-dp19]]DP19
+| test
+| Idle waits on a native route under concurrent arrival, cancellation, and shutdown signals observe every wakeup without lost-wakeup deadlock.
+| <<req-wire-native-idle-waits-wake-safe,Idle waits on a native route remain wake-safe>>
+
+| [[case-dp20]]DP20
+| test
+| QoS queue overflow on a native route is either refused immediately without waiting or bounded by a finite logical deadline.
+| <<req-wire-native-qos-overflow-bounded-or-refused,Native overflow waits bounded by a logical deadline>>
+
+| [[case-dp21]]DP21
+| fault-injection, test
+| Peer stop, stall, exit, kill, and restart on a native route: survivors observe only silence, deadline misses, call errors, or reported peer loss or peer restart.
+| <<req-wire-native-isolated-peer-failure,Survivors see peer failure only through bounded outcomes>>
+
+| [[case-dp22]]DP22
+| fault-injection, test
+| Peer stop, stall, exit, kill, and restart on a native route: zero heap acquisitions or releases occur on native or heap-free paths during peer-failure handling.
+| <<req-wire-native-peer-failure-no-heap,Native peer-failure handling uses no heap>>
+
+| [[case-dp23]]DP23
+| fault-injection, test
+| Peer stall or kill on a native route: local release paths complete without waiting on any peer.
+| <<req-wire-native-peer-failure-no-peer-waiting-release,Native peer-failure handling performs no peer-waiting release>>
+
+| [[case-dp24]]DP24
+| fault-injection, test
+| Peer stop, stall, exit, kill, and restart on a native route: routes, roles, tables, startup regions, and permanent infrastructure remain intact and allocated.
+| <<req-wire-native-peer-failure-keeps-infrastructure,Native peer-failure handling releases no permanent resources>>
+
+| [[case-dp25]]DP25
+| fault-injection, test
+| Peer crash or kill while holding transmit slots or frames on a native route: the Language Library does not reclaim peer-owned backing.
+| <<req-wire-native-peer-failure-no-backing-reclaim,Native peer-failure handling reclaims no peer backing>>
+
+| [[case-dp26]]DP26
+| fault-injection, test
+| Peer crash or kill on a native route while surviving peers hold transmit slots or frames: no surviving owner's storage ownership is revoked.
+| <<req-wire-native-peer-failure-no-owner-revocation,Native peer-failure handling revokes no other owners>>
+
+| [[case-dp27]]DP27
+| fault-injection, test
+| Peer stop, stall, exit, kill, and restart on a native route: surviving peers' send and receive operations proceed without peer-failure-induced delay.
+| <<req-wire-native-peer-failure-no-survivor-op-delay,Native peer-failure handling never delays survivor operations>>
+
+| [[case-dp28]]DP28
+| fault-injection, test
+| Peer stop, stall, exit, kill, and restart on a native route: survivor accounting updates proceed without peer-failure-induced delay.
+| <<req-wire-native-peer-failure-no-accounting-delay,Native peer-failure handling never delays survivor accounting>>
+
+| [[case-dp29]]DP29
+| fault-injection, test
+| Peer stop, stall, exit, kill, and restart on a native route: survivor health reporting proceeds without peer-failure-induced delay.
+| <<req-wire-native-peer-failure-no-health-delay,Native peer-failure handling never delays survivor health>>
+|===
+
