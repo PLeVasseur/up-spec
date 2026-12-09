@@ -11,7 +11,7 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 #
-Feature: String representation of endpoint identfiers (UUri)
+Feature: String representation of endpoint identifiers (UUri)
 
   Scenario Outline:
     Developers using a uProtocol language library should be able to get the URI
@@ -86,7 +86,7 @@ Feature: String representation of endpoint identfiers (UUri)
       | "up://vcu.my_vin/101/2A/1/"           | missing resource ID                                   |
       | "//vcu.my-vin/10ABCD/1/A1FB"          | legacy three-segment format with packed instance ID   |
       | "//vcu.my_vin/101/1/1/A/unexpected"   | too many path segments                                |
-      | "xy://vcu.my_vin/101/1/1/A"           | unsupported schema                                    |
+      | "xy://vcu.my_vin/101/1/1/A"           | unsupported scheme                                    |
       | "//vcu.my_vin/101/1/1/A?foo=bar"      | URI with query                                        |
       | "//vcu.my_vin/101/1/1/A#foo"          | URI with fragment                                     |
       | "//VCU.my-vin/101/1/1/A"              | server-based authority with upper-case letters        |

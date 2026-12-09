@@ -1,0 +1,144 @@
+# ********************************************************************************
+#  Copyright (c) 2026 Contributors to the Eclipse Foundation
+#
+#  See the NOTICE file(s) distributed with this work for additional
+#  information regarding copyright ownership.
+#
+#  This program and the accompanying materials are made available under
+#  the terms of the Apache License Version 2.0 which is available at
+#  https://www.apache.org/licenses/LICENSE-2.0
+#
+#  SPDX-License-Identifier: Apache-2.0
+# *******************************************************************************/
+
+name: OpenFastTrace and AsciiDoc Checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '**/*.adoc'
+      - 'basics/**/*.feature'
+      - 'up-core-api/**'
+      - '.github/workflows/oft-and-asciidoc-check.yaml'
+  push:
+    branches: [main]
+    paths:
+      - '**/*.adoc'
+      - 'basics/**/*.feature'
+      - 'up-core-api/**'
+      - '.github/workflows/oft-and-asciidoc-check.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  oft-and-asciidoc:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install OpenFastTrace and Asciidoctor
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends asciidoctor default-jre-headless curl
+          # OpenFastTrace core alone cannot import .adoc files; the AsciiDoc importer
+          # plugin (fat JAR) must be on the same Java classpath. Both JARs are pinned.
+          OFT_VERSION="4.3.0"
+          OFT_SHA256="07d7dbd70e641612078946f3e554924d323de498ecf6e41f7b817ededf6c8a6c"
+          OFT_ASCIIDOC_VERSION="0.3.1"
+          OFT_ASCIIDOC_SHA256="d6e8c4592807c77b2b36947530eff85b8d2a6e7c119ae4d34be55d107fd04923"
+          OFT_DIR="${RUNNER_TEMP}/openfasttrace"
+          OFT_JAR="${OFT_DIR}/openfasttrace-${OFT_VERSION}.jar"
+          OFT_ASCIIDOC_JAR="${OFT_DIR}/openfasttrace-asciidoc-plugin-${OFT_ASCIIDOC_VERSION}-with-dependencies.jar"
+          mkdir -p "${OFT_DIR}/bin"
+          curl -fsSL --retry 3 -o "${OFT_JAR}" "https://github.com/itsallcode/openfasttrace/releases/download/${OFT_VERSION}/openfasttrace-${OFT_VERSION}.jar"
+          curl -fsSL --retry 3 -o "${OFT_ASCIIDOC_JAR}" "https://github.com/itsallcode/openfasttrace-asciidoc-plugin/releases/download/${OFT_ASCIIDOC_VERSION}/openfasttrace-asciidoc-plugin-${OFT_ASCIIDOC_VERSION}-with-dependencies.jar"
+          printf '%s  %s\n' "${OFT_SHA256}" "${OFT_JAR}" "${OFT_ASCIIDOC_SHA256}" "${OFT_ASCIIDOC_JAR}" | sha256sum -c -
+          printf '#!/usr/bin/env bash\nexec java -Xmx1024m -cp "%s:%s" org.itsallcode.openfasttrace.core.cli.CliStarter "$@"\n' "${OFT_JAR}" "${OFT_ASCIIDOC_JAR}" > "${OFT_DIR}/bin/oft"
+          chmod +x "${OFT_DIR}/bin/oft"
+          echo "${OFT_DIR}/bin" >> "${GITHUB_PATH}"
+
+      - name: Run OpenFastTrace structural-defect check (excluding frozen conformance/)
+        shell: bash
+        run: |
+          # Unmet downstream impl/utest coverage is expected in a specification-only
+          # repository and is NOT a failure here. Any structural tracing defect is.
+          set -euo pipefail
+          shopt -s nullglob
+          top_adoc=( *.adoc )
+          inputs=( "${top_adoc[@]}" basics safety up-core-api up-l1 up-l2 up-l3 )
+          for p in "${inputs[@]}"; do
+            if [ ! -e "${p}" ]; then
+              echo "ERROR: OpenFastTrace input '${p}' is missing."
+              exit 1
+            fi
+          done
+          out_file="${RUNNER_TEMP}/oft-trace.txt"
+          err_file="${RUNNER_TEMP}/oft-trace.err"
+          oft_rc=0
+          oft trace -c BLACK_AND_WHITE "${inputs[@]}" > "${out_file}" 2> "${err_file}" || oft_rc=$?
+          summary="$(grep -E '^(not ok|ok) - [0-9]+ total' "${out_file}" | tail -n 1 || true)"
+          echo "OpenFastTrace exit code ${oft_rc}; summary: ${summary:-<missing>}"
+          if [ -z "${summary}" ] || [ "${oft_rc}" -gt 1 ] || [ -s "${err_file}" ]; then
+            echo "ERROR: OpenFastTrace did not complete cleanly (missing summary line, exit code > 1, or stderr output)."
+            cat "${err_file}" || true
+            exit 1
+          fi
+          total="$(sed -E 's/^(not ok|ok) - ([0-9]+) total.*/\2/' <<< "${summary}")"
+          if [ "${total}" -lt 1 ]; then
+            echo "ERROR: OpenFastTrace imported zero specification items."
+            exit 1
+          fi
+          defects=0
+          if grep -nE '\[has [0-9]+ duplicates?\]' "${out_file}"; then
+            echo "ERROR: duplicate specification item IDs."
+            defects=1
+          fi
+          if grep -nE '^[[:space:]]+\[[^]]*\b(orphaned|outdated|predated|unwanted|ambiguous|duplicate)\b[^]]*\]' "${out_file}"; then
+            echo "ERROR: orphaned, outdated, predated, unwanted, ambiguous or duplicate trace links."
+            defects=1
+          fi
+          if grep -n '✘' "${out_file}"; then
+            echo "ERROR: broken or wrong-revision trace links."
+            defects=1
+          fi
+          bp_file="${RUNNER_TEMP}/oft-boundary-pointer.txt"
+          bp_err="${RUNNER_TEMP}/oft-boundary-pointer.err"
+          bp_rc=0
+          oft trace -c BLACK_AND_WHITE -t BoundaryPointer "${inputs[@]}" > "${bp_file}" 2> "${bp_err}" || bp_rc=$?
+          bp_summary="$(grep -E '^(not ok|ok) - [0-9]+ total' "${bp_file}" | tail -n 1 || true)"
+          echo "BoundaryPointer exit code ${bp_rc}; summary: ${bp_summary:-<missing>}"
+          if [ "${bp_rc}" -ne 0 ] || [ -s "${bp_err}" ] || ! grep -qE '^ok - [1-9][0-9]* total$' <<< "${bp_summary}"; then
+            echo "ERROR: BoundaryPointer items report defects or none were imported."
+            cat "${bp_file}" "${bp_err}" || true
+            defects=1
+          fi
+          if [ "${defects}" -ne 0 ]; then
+            exit 1
+          fi
+          echo "OpenFastTrace: 0 structural defects."
+
+      - name: Render all specification AsciiDoc files with Asciidoctor (-S secure --failure-level=WARN)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t adoc_files < <(find . -path './.git' -prune -o -path './conformance' -prune -o -name '*.adoc' -print | sort)
+          echo "Rendering ${#adoc_files[@]} AsciiDoc files..."
+          if [ "${#adoc_files[@]}" -lt 1 ]; then
+            echo "ERROR: no AsciiDoc files found."
+            exit 1
+          fi
+          failed=0
+          for f in "${adoc_files[@]}"; do
+            if ! asciidoctor -S secure --failure-level=WARN -o /dev/null "${f}"; then
+              echo "ERROR: ${f} failed to render cleanly."
+              failed=1
+            fi
+          done
+          exit "${failed}"
