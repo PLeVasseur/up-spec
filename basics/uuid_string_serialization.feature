@@ -18,7 +18,8 @@ Feature: String representation of uProtocol UUIDs
     string representation of a UUID instance as specified by uProtocol's UUID
     specification.
 
-    [utest->req~uuid-hex-and-dash~1]
+    [utest->req~uuid-hex-and-dash-write~1]
+    [utest->req~uuid-hex-and-dash-read~1]
 
     Given a UUID having MSB <uuid_msb> and LSB <uuid_lsb>
     When serializing the UUID to a hyphenated string
@@ -31,34 +32,29 @@ Feature: String representation of uProtocol UUIDs
 
   Scenario Outline:
     Developers using a uProtocol language library should not be able to create a UUID from a
-    hyphenated string that does not comply with uProtocol's UUID specification.
+    string that does not comply with the RFC 9562 hex-and-dash string syntax.
 
-    In particular, it should not be possible to create UUIDs having the wrong version
-    or variant identifier.
+    In particular, malformed strings with invalid length, non-hexadecimal characters,
+    missing or misplaced hyphens, or extraneous framing characters must be rejected.
 
-    [utest->req~uuid-hex-and-dash~1]
+    [utest->req~uuid-hex-and-dash-read~1]
 
     Given a UUID string representation <uuid_string>
     When deserializing the hyphenated string to a UUID
     Then the attempt fails
 
     Examples:
-      | uuid_string                          | reason for failure     |
-      | 00000000-0001-0000-8000-0000000000ab | wrong version (0b0000) |
-      | 00000000-0001-1000-8000-0000000000ab | wrong version (0b0001) |
-      | 00000000-0001-2000-8000-0000000000ab | wrong version (0b0010) |
-      | 00000000-0001-3000-8000-0000000000ab | wrong version (0b0011) |
-      | 00000000-0001-4000-8000-0000000000ab | wrong version (0b0100) |
-      | 00000000-0001-5000-8000-0000000000ab | wrong version (0b0101) |
-      | 00000000-0001-6000-8000-0000000000ab | wrong version (0b0110) |
-      | 00000000-0001-8000-8000-0000000000ab | wrong version (0b1000) |
-      | 00000000-0001-9000-8000-0000000000ab | wrong version (0b1001) |
-      | 00000000-0001-a000-8000-0000000000ab | wrong version (0b1010) |
-      | 00000000-0001-b000-8000-0000000000ab | wrong version (0b1011) |
-      | 00000000-0001-c000-8000-0000000000ab | wrong version (0b1100) |
-      | 00000000-0001-d000-8000-0000000000ab | wrong version (0b1101) |
-      | 00000000-0001-e000-8000-0000000000ab | wrong version (0b1110) |
-      | 00000000-0001-f000-8000-0000000000ab | wrong version (0b1111) |
-      | 00000000-0001-7000-0000-0000000000ab | wrong variant (0b00)   |
-      | 00000000-0001-7000-4000-0000000000ab | wrong variant (0b01)   |
-      | 00000000-0001-7000-c000-0000000000ab | wrong variant (0b11)   |
+      | uuid_string                                   | reason for failure           |
+      | ""                                            | empty string                 |
+      | 00000000-0001-7000-8010-101010101a1           | too short (35 characters)    |
+      | 00000000-0001-7000-8010-101010101a1aa         | too long (37 characters)     |
+      | 00000000-0001-7000-8010-101010101a1g          | non-hex character ('g')      |
+      | 00000000-0001-7000-8010-101010101z1a          | non-hex character ('z')      |
+      | 00000000000170008010101010101a1a              | missing all hyphens          |
+      | 000000000001-7000-8010-101010101a1a           | missing first hyphen         |
+      | 00000000-0001-7000-8010101010101a1a           | missing fourth hyphen        |
+      | 0000000-00001-7000-8010-101010101a1a          | misplaced first hyphen       |
+      | 00000000-0001-700-08010-101010101a1a          | misplaced third hyphen       |
+      | 00000000_0001_7000_8010_101010101a1a          | underscore instead of hyphen |
+      | {00000000-0001-7000-8010-101010101a1a}        | extra surrounding braces     |
+      | urn:uuid:00000000-0001-7000-8010-101010101a1a | unexpected urn:uuid prefix   |
