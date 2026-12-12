@@ -1,0 +1,639 @@
+= uProtocol Owned Transport Layer API: Overview, Capability, PrepareRoute and Send
+:toc: preamble
+:sectnums:
+
+The key words "*MUST*", "*MUST NOT*", "*REQUIRED*", "*SHALL*", "*SHALL NOT*", "*SHOULD*", "*SHOULD NOT*", "*RECOMMENDED*", "*MAY*", and "*OPTIONAL*" in this document are to be interpreted as described in https://www.rfc-editor.org/info/bcp14[IETF BCP14 (RFC2119 & RFC8174)]
+
+----
+SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+
+See the NOTICE file(s) distributed with this work for additional
+information regarding copyright ownership.
+
+This program and the accompanying materials are made available under
+the terms of the Apache License Version 2.0 which is available at
+https://www.apache.org/licenses/LICENSE-2.0
+
+SPDX-FileType: DOCUMENTATION
+SPDX-License-Identifier: Apache-2.0
+----
+
+Part of xref:README.adoc[uProtocol Owned Transport Layer API].
+
+== Overview
+
+The Owned transport transfers private single-owner buffers over copy-based transports: each side holds its own copy of a frame, and each frame has one owner at a time.
+
+[NOTE]
+====
+This chapter is the entry point for anyone who implements an _Owned transport_: a transport whose binding hands each payload over as a private copy, so that every frame has exactly one owner at a time and no two processes read the same storage.
+It plays, for Pluggable-Wire routes served by an Owned binding, the role that xref:../utransport.adoc[the Transport Layer API (UTransport)] plays for the classic API.
+Its sibling for Zero-Copy bindings is xref:../utransport-zerocopy/README.adoc[uProtocol Zero-Copy Transport Layer API].
+
+* *What an Owned transport is.*
+A _transport_ is what a Language Library builds over one binding, and an _Owned transport_ is one whose binding is an Owned binding (xref:../../basics/resources/modes-and-lifetimes.adoc#req-sdk-shared-vocabulary[shared transport, binding, wire and route vocabulary]).
+* *Two implementers.*
+A _Owned binding_ adapts the Language Library to one middleware.
+The Language Library owns routes, modes, wires, outcomes and the bookkeeping of ownership.
+Each item states whom it binds.
+* *Tags.*
+The items of this chapter carry these tags (xref:../../README.adoc#tracing[tags]):
++
+[cols="2,5",options="header"]
+|===
+| Tag | Items that carry it
+
+| `TransportLayerImplOwned` | duties of every Owned binding (`+req~utransport-owned-*+`)
+| `TransportLayerImplOwnedPush` | duties of an Owned binding for each route that it serves by push
+| `TransportLayerImplOwnedPull` | duties of an Owned binding for each route that it serves by pull
+| `FrameLanguageLibrary` | duties of the language library (`+req~sdk-*+`)
+|===
++
+An implementation that follows only the classic API takes on none of these items, and the classic API keeps its own contract beside Pluggable-Wire routes (xref:../payload-paths/classic-coexistence-and-crossings.adoc#req-sdk-owned-frame-classic-apis[classic APIs keep their contract beside Pluggable-Wire routes]).
+* *Words used here.*
+A [[term-owned-transfer]]_transfer_ is the point at which a payload passes between the Language Library's frame storage and the middleware's delivery mechanism: once on the sending side, by the sending binding, and once on the receiving side, by the receiving binding.
+_Staging_ is writing a payload's encoding into intermediate storage and then copying it into the storage that carries the frame.
+_Releasing_ a frame ends its holder's ownership and makes its storage available again to the part that provides it; releasing is not _deallocating_, which gives memory back to an allocator and which a release need not do (xref:../../basics/resources/README.adoc[Resources, Startup Memory, Heap Classes and Memory Providers]).
+* *Payload format is pluggable.*
+An Owned transport carries whatever the route's wire wrote: a native representation, a serialized encoding, or either of them wrapped in end-to-end protection.
+The binding carries opaque bytes; only an endpoint encodes or decodes (<<wire-formats-and-library-duties.adoc#pluggable-wires>>).
+====
+
+The Owned transport API is defined by the following class diagram, written in Mermaid class diagram notation.
+
+[mermaid]
+ifdef::env-github[[source,mermaid]]
+----
+classDiagram
+
+class OwnedBinding {
+  <<interface>>
+  capability() BindingCapability
+  prepareRoute(route: RouteDeclaration) PrepareOutcome
+  send(route: PreparedRoute, frame: OwnedFrame) SendOutcome
+  attachSink(route: PreparedRoute, sink: FrameSink) UStatus
+  activate(route: PreparedRoute) UStatus
+  detachSink(route: PreparedRoute) UStatus
+  receive(route: PreparedRoute) PullOutcome
+  teardownRoute(route: PreparedRoute)
+  teardownTransport() UStatus
+}
+
+class FrameSink {
+  <<interface>>
+  onFrame(frame: ReceivedFrame)
+}
+
+class OwnedFrame {
+  attributes() UAttributes
+  payload() PayloadRegion [0..1]
+  release()
+}
+
+class ReceivedFrame {
+  attributes() UAttributes
+  payload() PayloadRegion [0..1]
+  release()
+}
+
+class PrepareOutcome {
+  <<union>>
+  route: PreparedRoute
+  refusal: PrepareRefusal
+}
+
+class PrepareRefusal {
+  code: UCode
+  detail: RefusalDetail
+}
+
+class BindingCapability {
+  grants_shared_slots: Boolean
+  delivery_methods: DeliveryMethodSet
+  copy_operation: CopyOperation
+  overflow_policies: OverflowPolicySet
+}
+
+class RouteDeclaration {
+  addresses: RouteAddresses
+  wire: WireChoice
+  payload_bound: Size
+  queue_depth: Size
+  overflow_policy: OverflowPolicy
+  delivery_method: DeliveryMethod
+}
+
+class PullOutcome {
+  <<union>>
+  frame: ReceivedFrame
+  empty
+  error: UCode
+}
+
+class SendOutcome {
+  <<union>>
+  transferred
+  error: UCode
+}
+
+OwnedBinding ..> BindingCapability
+OwnedBinding ..> RouteDeclaration
+OwnedBinding ..> PrepareOutcome
+PrepareOutcome ..> PrepareRefusal
+OwnedBinding ..> FrameSink
+OwnedBinding ..> OwnedFrame
+OwnedBinding ..> ReceivedFrame
+OwnedBinding ..> PullOutcome
+OwnedBinding ..> SendOutcome
+----
+
+NOTE: `BindingCapability` and `RouteDeclaration` are schematic summaries of the fields governed by <<handoff-capability,Capability>> (including no shared-slot granting, delivery methods, per-route method, copy operation, push frame kind and overflow policies) and <<handoff-prepare-route,PrepareRoute>>.
+`PrepareRefusal` pairs the refusal `UCode` with a language-idiomatic `RefusalDetail` diagnostic naming the unserved declared setting or unkept backing property (and refused route or path detail where required).
+`OwnedFrame` is the sender's frame: its attributes and, where the frame has one, the payload that the route's wire wrote.
+`ReceivedFrame` is a frame that a binding hands to the Language Library.
+`PayloadRegion` is a bounded run of bytes inside a frame, absent where the frame has no payload and present with length zero where the payload is empty.
+`release()` ends the holder's ownership of a frame.
+A pull receive ends with one of three outcomes: a frame, an empty outcome, or an error that carries a `UCode`.
+The data types `UAttributes`, `UUri`, `UStatus` and `UCode` are defined in xref:../../basics/README.adoc[uProtocol Basic Types].
+
+[[handoff-lifecycle]]
+== Lifecycle and ownership flow
+
+NOTE: An Owned transport has an initialization mode, in which routes are declared, prepared and admitted and sinks are attached, and a runtime mode, in which traffic flows (xref:../../basics/resources/modes-and-lifetimes.adoc#req-sdk-mode-two-types[initialization and runtime have distinct types]).
+At every point below, each frame has exactly one owner (xref:../../basics/ownership.adoc#req-sdk-owned-frame-one-owner[frame storage has one owner]).
+A payload crosses two transfers, and each makes exactly one copy: copy 1 on sending and copy 2 on receiving.
+
+.Ownership of one frame on an Owned route
+....
+ INITIALIZATION MODE                          RUNTIME MODE
+ -------------------                          ------------
+ declare route -> prepareRoute -> admitted -> [push: attachSink] -> transition -> [push: activate]
+
+ SENDING SIDE
+   value (owner: application)
+     | route's wire encodes in place, no staging
+     v
+   OwnedFrame (owner: Language Library, sending)
+     | send(route, frame): send transfer, COPY 1 into middleware storage
+     v
+   [middleware delivery mechanism]   (owner of copy 1: middleware)
+   OwnedFrame stays with the Language Library, sending: released after a success, kept for the caller after an error
+
+ RECEIVING SIDE
+   [middleware delivery mechanism]
+     | receive transfer, COPY 2 into a private frame
+     v
+   ReceivedFrame (owner: Language Library, receiving)
+     | push: FrameSink.onFrame(frame)   or   pull: receive(route) -> frame | empty | error
+     v
+   value (owner: application), decoded by the route's wire at the receiving endpoint
+   ReceivedFrame.release() -> storage available to the binding again, at most once
+....
+
+[[handoff-binding-interface]]
+== The Owned binding interface
+
+NOTE: An Owned binding is written against the Language Library's Owned runtime contract.
+Each language library that offers Owned transports declares that contract as an interface of its own language.
+
+[[req-sdk-handoff-transport-interface-declared]]
+.Owned binding interface declared (`+req~sdk-handoff-transport-interface-declared~1+`)
+[.specitem,oft-sid="req~sdk-handoff-transport-interface-declared~1",oft-title="A Language Library that offers Owned transports declares the Owned binding interface",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+A Language Library that offers Owned transports *MUST* declare the Owned binding interface of <<handoff-binding-interface>> using the means of its own programming language.
+--
+
+[horizontal]
+Allocated to:: a Language Library that offers Owned transports
+Verification:: review (<<case-oif1,OIF1>>)
+
+[[handoff-capability]]
+=== Capability
+
+NOTE: A binding's capability is what the Language Library reads in initialization mode to decide whether a route can be served.
+Its counts, sizes, bounds, heap class and resource policy are stated under xref:../../basics/resources/README.adoc[Resources, Startup Memory, Heap Classes and Memory Providers] (xref:../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-binding-states-what-it-does[binding states truthfully] and xref:../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-binding-keeps-within-statement[binding keeps within]).
+
+[[req-utransport-owned-capability-cannot-lend]]
+.Owned binding declares no shared-slot granting (`+req~utransport-owned-capability-cannot-lend~1+`)
+[.specitem,oft-sid="req~utransport-owned-capability-cannot-lend~1",oft-title="An Owned binding declares in its capability that it cannot grant shared slots",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* declare in its capability that it cannot grant shared slots.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-ocap1,OCAP1>>)
+
+*Rationale.*
+A route that requires Zero-Copy is refused at setup on a binding that cannot grant shared slots (xref:../payload-paths/crossing-refusals-and-route-forms.adoc#admission[Admitted, or refused for a named reason]), so a zero-copy demand is never served by a copy.
+
+[[req-utransport-owned-capability-methods]]
+.Owned binding declares implemented delivery methods (`+req~utransport-owned-capability-methods~1+`)
+[.specitem,oft-sid="req~utransport-owned-capability-methods~1",oft-title="An Owned binding declares in its capability which delivery methods it implements",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* declare in its capability whether it implements push delivery, pull delivery or both.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-ocap2,OCAP2>>)
+
+[[req-utransport-owned-capability-route-method]]
+.Owned binding declares push or pull method (`+req~utransport-owned-capability-route-method~1+`)
+[.specitem,oft-sid="req~utransport-owned-capability-route-method~1",oft-title="An Owned binding declares, for each route that it serves, whether it serves it by push or by pull",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* declare, for each receive route that it prepares, whether it serves that route by push or by pull.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-ocap3,OCAP3>>)
+
+[[req-utransport-owned-capability-copy-operation]]
+.Owned binding declares payload copy operation (`+req~utransport-owned-capability-copy-operation~1+`)
+[.specitem,oft-sid="req~utransport-owned-capability-copy-operation~1",oft-title="An Owned binding declares in its capability the operation by which it copies a payload at a transfer",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* declare in its capability the operation by which it makes its copy of a payload at each transfer.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: review (<<case-ocap4,OCAP4>>)
+
+[[req-utransport-owned-capability-push-frame-kind]]
+.Owned binding declares push frame retention kind (`+req~utransport-owned-capability-push-frame-kind~1+`)
+[.specitem,oft-sid="req~utransport-owned-capability-push-frame-kind~1",oft-title="An Owned binding declares, for each push route, whether its deliveries pass borrowed frames or pass retained frames",oft-needs="impl,utest",oft-tags="TransportLayerImplOwnedPush"]
+--
+An Owned binding *MUST* declare, for each route that it serves by push, whether a call to the route's sink passes a borrowed frame or passes a retained frame.
+--
+
+[horizontal]
+Allocated to:: each Owned binding, for each route that it serves by push
+Verification:: test (<<case-ocap5,OCAP5>>)
+
+*Rationale.*
+A _borrowed_ frame is valid only for the call that passes it, and a _retained_ frame stays with the Language Library until the Language Library releases it (xref:../../basics/resources/modes-and-lifetimes.adoc#req-sdk-shared-vocabulary[shared transport, binding, wire and route vocabulary]); the Language Library has to know which one it gets before it can decide whether to keep a frame.
+
+[[req-utransport-owned-capability-overflow-policies]]
+.Owned capability declares supported overflow policies (`+req~utransport-owned-capability-overflow-policies~1+`)
+[.specitem,oft-sid="req~utransport-owned-capability-overflow-policies~1",oft-title="An Owned binding declares in its capability the overflow policies it serves",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* declare in its capability the set of xref:../../basics/operations.adoc#term-overflow-policy[overflow policies] that it serves (naming each supported canonical policy and any binding-specific extension policy that it defines).
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-ocap6,OCAP6>>)
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-ocap1]]OCAP1 | test | the capability that the binding reports, read for its shared-slot declaration | <<req-utransport-owned-capability-cannot-lend,Owned binding declares no shared-slot granting>>
+| [[case-ocap2]]OCAP2 | test | the capability that the binding reports, compared with the delivery operations that succeed on it | <<req-utransport-owned-capability-methods,Owned binding declares implemented delivery methods>>
+| [[case-ocap3]]OCAP3 | test | routes prepared for push and for pull, each prepared route's declared method read and exercised | <<req-utransport-owned-capability-route-method,Owned binding declares push or pull method>>
+| [[case-ocap4]]OCAP4 | review | the capability's statement of the copy operation, against the binding's send and receive paths | <<req-utransport-owned-capability-copy-operation,Owned binding declares payload copy operation>>
+| [[case-ocap5]]OCAP5 | test | push routes of the binding, each declared kind compared with the frame's validity after the call returns | <<req-utransport-owned-capability-push-frame-kind,Owned binding declares push frame retention kind>>
+| [[case-ocap6]]OCAP6 | test | the capability that the binding reports, read for its declared set of supported canonical and binding-specific extension overflow policies and compared with the overflow policies accepted in route preparation | <<req-utransport-owned-capability-overflow-policies,Owned capability declares supported overflow policies>>
+
+| [[case-oif1]]OIF1 | review | the Language Library's declaration of the interface, against each operation of the class diagram | <<req-sdk-handoff-transport-interface-declared,Owned binding interface declared>>
+|===
+
+[[handoff-prepare-route]]
+=== PrepareRoute
+
+NOTE: The Language Library calls this operation in initialization mode, once for each route that an application declares on the transport.
+What the Language Library compares and admits, and what each refusal names, is shown in xref:../payload-paths/crossing-refusals-and-route-forms.adoc#admission[Admitted, or refused for a named reason].
+
+[source]
+----
+prepareRoute(route: RouteDeclaration) : PrepareOutcome
+----
+
+.`prepareRoute` parameters
+[horizontal]
+`route` (`RouteDeclaration`):: The route's setup-fixed attributes: its addresses, its wire, its payload bound, its QoS (queue depth and overflow policy included) and its delivery method.
+`result` (`PrepareOutcome`):: Either the binding's `PreparedRoute` handle for the route, or a `PrepareRefusal` carrying the refusal `UCode` together with a language-idiomatic diagnostic (`RefusalDetail`) naming the unserved declared setting or unkept backing property (and refused route or path detail where required).
+
+[[req-utransport-owned-prepare-refuses-unserved]]
+.Owned binding refuses routes with unserved settings (`+req~utransport-owned-prepare-refuses-unserved~1+`)
+[.specitem,oft-sid="req~utransport-owned-prepare-refuses-unserved~1",oft-title="An Owned binding refuses, in route preparation, a route with a setting that it cannot serve",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* refuse, in route preparation, a route that declares a setting which the binding cannot serve.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-opre1,OPRE1>>)
+
+[[req-utransport-owned-prepare-refusal-names-setting]]
+.Owned route-preparation refusal names unserved setting (`+req~utransport-owned-prepare-refusal-names-setting~1+`)
+[.specitem,oft-sid="req~utransport-owned-prepare-refusal-names-setting~1",oft-title="A route-preparation refusal by an Owned binding names the setting",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding's refusal in route preparation *MUST* name the declared setting that the binding cannot serve.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-opre2,OPRE2>>)
+
+[[req-utransport-owned-prepare-unserved-invalid-argument]]
+.Owned unserved route setting fails invalid argument (`+req~utransport-owned-prepare-unserved-invalid-argument~1+`)
+[.specitem,oft-sid="req~utransport-owned-prepare-unserved-invalid-argument~1",oft-title="An Owned binding fails route preparation with invalid argument for an unserved declared setting",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* end a route-preparation refusal for a declared setting in `RouteDeclaration` that the binding cannot serve — including an unserved delivery method, xref:../../basics/operations.adoc#term-overflow-policy[overflow policy], alignment, payload bound, or queue depth — with `UCode.InvalidArgument`.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-opre5,OPRE5>>)
+
+[[req-utransport-owned-prepare-property-failed-precondition]]
+.Owned unkeepable backing property fails precondition (`+req~utransport-owned-prepare-property-failed-precondition~1+`)
+[.specitem,oft-sid="req~utransport-owned-prepare-property-failed-precondition~1",oft-title="An Owned binding fails route preparation with failed precondition when it cannot establish a required backing property",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* end a route-preparation refusal where the binding cannot establish or keep a required storage or middleware backing property in the current environment or state with `UCode.FailedPrecondition`.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-opre6,OPRE6>>)
+
+*Rationale.*
+A static capability mismatch against a declared route setting in `RouteDeclaration` reports `UCode.InvalidArgument`, whereas a runtime, mapping, backing-storage or binding-complement establishment failure (xref:../bindings/common.adoc#req-binding-common-complement-route-refusal-code[unestablishable complement refusal fails as failed precondition]) reports `UCode.FailedPrecondition`; in both cases the refusal still names the setting or property (<<req-utransport-owned-prepare-refusal-names-setting,Owned route-preparation refusal names unserved setting>>).
+
+[[req-utransport-owned-prepare-no-substitute]]
+.Owned binding never substitutes unserved route settings (`+req~utransport-owned-prepare-no-substitute~1+`)
+[.specitem,oft-sid="req~utransport-owned-prepare-no-substitute~1",oft-title="An Owned binding puts no other setting in place of one that it cannot serve",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST NOT* put another setting in place of a declared setting that it cannot serve.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-opre3,OPRE3>>)
+
+[[req-utransport-owned-prepare-wire-name-not-refused]]
+.Owned binding never refuses a wire name (`+req~utransport-owned-prepare-wire-name-not-refused~1+`)
+[.specitem,oft-sid="req~utransport-owned-prepare-wire-name-not-refused~1",oft-title="An Owned binding refuses no route for the name of its wire",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST NOT* refuse a route for the name of the wire that the route declares.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-opre4,OPRE4>>)
+
+*Rationale.*
+A binding refuses for what it cannot carry, such as a payload bound or an alignment, and not for a wire's name (xref:../payload-paths/crossing-refusals-and-route-forms.adoc#independent[a wire and a transport are chosen apart]).
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-opre1]]OPRE1 | test | routes declaring, in turn, a payload bound, a delivery method and a QoS setting that the binding cannot serve, each refused | <<req-utransport-owned-prepare-refuses-unserved,Owned binding refuses routes with unserved settings>>
+| [[case-opre2]]OPRE2 | test | each refusal of case OPRE1, read for the setting that it names | <<req-utransport-owned-prepare-refusal-names-setting,Owned route-preparation refusal names unserved setting>>
+| [[case-opre3]]OPRE3 | test | a route declaring a setting that the binding cannot serve, refused rather than prepared with another setting | <<req-utransport-owned-prepare-no-substitute,Owned binding never substitutes unserved route settings>>
+| [[case-opre4]]OPRE4 | test | two routes equal but for the name of their wire, both prepared alike | <<req-utransport-owned-prepare-wire-name-not-refused,Owned binding never refuses a wire name>>
+| [[case-opre5]]OPRE5 | test | routes declaring, in turn, an unserved delivery method, overflow policy, alignment, payload bound, and queue depth, each refused with `UCode.InvalidArgument` naming the setting | <<req-utransport-owned-prepare-unserved-invalid-argument,Owned unserved route setting fails invalid argument>>
+| [[case-opre6]]OPRE6 | test | a route whose declared settings are supported but whose required storage or middleware backing property cannot be established in the current environment, refused with `UCode.FailedPrecondition` naming the property | <<req-utransport-owned-prepare-property-failed-precondition,Owned unkeepable backing property fails precondition>>
+|===
+
+[[handoff-send]]
+=== Send
+
+NOTE: The Language Library calls this operation in runtime mode to hand one frame, whose payload the route's wire has already written, to the middleware.
+The frame stays owned by the Language Library: the binding reads it during the call, copies it once and keeps nothing afterwards.
+A send ends with one of two outcomes: transferred, or an error that carries a `UCode`.
+After an error the Language Library gives the frame back to the caller, unchanged, and the caller can send it again or release it (<<wire-formats-and-library-duties.adoc#req-sdk-handoff-send-failure-frame-kept,failed send keeps caller's frame>> and <<wire-formats-and-library-duties.adoc#req-sdk-handoff-send-failure-frame-unchanged,failed send leaves frame unchanged>>).
+Success means transferred, and neither delivered nor processed, as in xref:../utransport.adoc#send[Send] of the classic API.
+`send` is a nonblocking attempt: it never waits for capacity on the route (<<req-utransport-owned-send-no-wait,Owned send never waits for route capacity>>), and a send that finds the route full ends with `UCode.ResourceExhausted` (<<req-utransport-owned-send-full-refused,Full-route Owned send fails resource exhausted>>).
+Where a route's overflow policy waits, the waiting is done above the binding, by the Language Library's bounded synchronous wait or asynchronous operation, which repeats the attempt (xref:../../basics/operations.adoc#def-sdk-operation-vocabulary[message operation vocabulary]).
+
+[source]
+----
+send(route: PreparedRoute, frame: OwnedFrame) : SendOutcome
+----
+
+.`send` parameters
+[horizontal]
+`route` (`PreparedRoute`):: The route, as the binding prepared it.
+`frame` (`OwnedFrame`):: The frame to transfer: its attributes and, where it has one, the payload that the route's wire wrote.
+`result` (`SendOutcome`):: Transferred, or an error with the `UCode` that names its cause.
+
+[[req-utransport-owned-send-copies]]
+.Owned send copies payload at transfer (`+req~utransport-owned-send-copies~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-copies~1",oft-title="An Owned binding copies the payload at the sending transfer",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+At each sending transfer, an Owned binding *MUST* copy the frame's payload into storage of its own or of its middleware.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd1,OSND1>>)
+
+[[req-utransport-owned-send-one-copy]]
+.Owned send makes at most one copy (`+req~utransport-owned-send-one-copy~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-one-copy~1",oft-title="An Owned binding makes no more than one copy of the payload at the sending transfer",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+At each sending transfer, an Owned binding *MUST NOT* make more than one copy of the frame's payload.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test, review (<<case-osnd2,OSND2>>, <<case-osnd3,OSND3>>)
+
+[[req-utransport-owned-send-copies-length]]
+.Owned send copies exact payload length (`+req~utransport-owned-send-copies-length~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-copies-length~1",oft-title="An Owned binding copies exactly the frame's payload length",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+At each sending transfer, an Owned binding *MUST* copy exactly as many payload bytes as the frame's payload length.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd4,OSND4>>)
+
+[[req-utransport-owned-send-attributes-unchanged]]
+.Owned send transfers frame attributes unchanged (`+req~utransport-owned-send-attributes-unchanged~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-attributes-unchanged~1",oft-title="An Owned binding transfers each sent frame's attributes unchanged",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* transfer the `UAttributes` of each frame that the Language Library sends with no change to any attribute.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd5,OSND5>>)
+
+[[req-utransport-owned-send-payload-presence]]
+.Owned send preserves frame payload presence (`+req~utransport-owned-send-payload-presence~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-payload-presence~1",oft-title="An Owned binding carries whether each sent frame has a payload",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* carry, with each frame that the Language Library sends, whether the frame has a payload.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd6,OSND6>>)
+
+[[req-utransport-owned-send-empty-payload-present]]
+.Owned send preserves empty present payloads (`+req~utransport-owned-send-empty-payload-present~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-empty-payload-present~1",oft-title="An Owned binding carries a present payload of length zero as present",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST NOT* carry a sent frame whose payload is present with length zero as a frame without a payload.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd7,OSND7>>)
+
+*Rationale.*
+A payload of length zero is a value for some formats, while a frame without a payload carries no value at all (xref:../../basics/umessage.adoc#umessage-data-model[UMessage data model]); the two are told apart before any wire runs.
+
+[[req-utransport-owned-send-handed-over]]
+.Owned send reports success only after copy (`+req~utransport-owned-send-handed-over~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-handed-over~1",oft-title="An Owned binding reports a send as transferred only after its copy has been transferred",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* end a send with the transferred outcome only after its copy of the payload has been transferred to its middleware's delivery mechanism.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd8,OSND8>>)
+
+[[req-utransport-owned-send-failure-reported]]
+.Owned send reports error when untransferred (`+req~utransport-owned-send-failure-reported~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-failure-reported~1",oft-title="An Owned binding ends a send that it did not transfer with an error",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* end a send whose copy it did not transfer to its middleware's delivery mechanism with an error outcome.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd9,OSND9>>)
+
+[[req-utransport-owned-send-error-cause]]
+.Owned send error reports cause via UCode (`+req~utransport-owned-send-error-cause~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-error-cause~1",oft-title="An Owned binding names the cause of a send's error with its UCode",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* give each error outcome of a send a `UCode` that names the cause of the failure.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd10,OSND10>>)
+
+[[req-utransport-owned-send-overflow]]
+.Owned send applies nonwaiting overflow policy (`+req~utransport-owned-send-overflow~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-overflow~1",oft-title="An Owned binding applies the route's declared overflow policy, where it does not wait, to a send on a full route",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* apply the route's declared overflow policy, where that policy does not wait, to a send on a route that has no capacity for another frame.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd11,OSND11>>)
+
+*Rationale.*
+Where a route's overflow policy waits, the wait is made above the binding, by a bounded synchronous wait or an asynchronous operation of the Language Library that repeats the nonblocking attempt (xref:../../basics/operations.adoc#def-sdk-operation-vocabulary[message operation vocabulary]); the binding's send itself never waits (<<req-utransport-owned-send-no-wait,Owned send never waits for route capacity>>) and refuses a full route (<<req-utransport-owned-send-full-refused,Full-route Owned send fails resource exhausted>>).
+On a multi-receiver route under a canonical non-waiting overflow policy (`evict-oldest` or `refuse-newest`), evaluating overflow independently per receiver is consistent with the Zero-Copy multi-receiver rule (xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-multi-receiver-overflow[Multi-receiver non-waiting overflow applies per receiver]); this rationale note adds no separate Owned normative obligation beyond <<req-utransport-owned-send-overflow,Owned send applies nonwaiting overflow policy>>.
+
+[[req-utransport-owned-send-no-wait]]
+.Owned send never waits for route capacity (`+req~utransport-owned-send-no-wait~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-no-wait~1",oft-title="An Owned binding does not wait for route capacity in a send",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST NOT* wait for capacity on the route in a send.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test, review (<<case-osnd12,OSND12>>, <<case-osnd13,OSND13>>)
+
+*Rationale.*
+The binding's send is the nonblocking attempt underneath every operation of the Language Library (xref:../../basics/operations.adoc#term-nonblocking-attempt[nonblocking attempt]); a send made from within a sink call, or from a nonblocking attempt, therefore never waits.
+
+[[req-utransport-owned-send-full-refused]]
+.Full-route Owned send fails resource exhausted (`+req~utransport-owned-send-full-refused~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-full-refused~1",oft-title="An Owned binding refuses a send that finds the route full as resource exhausted",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* end a send that it does not transfer because the route has no capacity for another frame with an error that carries `UCode.ResourceExhausted`.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd14,OSND14>>, <<case-osnd15,OSND15>>, <<case-osnd16,OSND16>>)
+
+*Rationale.*
+A full route is transient, and the code is the one that the Language Library reports for a nonblocking send attempt on a full route (<<wire-formats-and-library-duties.adoc#req-sdk-owned-frame-send-full,full-route send fails as resource exhausted>>), so the Language Library keeps the binding's code unchanged.
+
+[[req-utransport-owned-send-no-receivers-transferred]]
+.Owned send with zero receivers ends transferred (`+req~utransport-owned-send-no-receivers-transferred~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-no-receivers-transferred~1",oft-title="An Owned binding ends a fault-free send on a prepared route with zero receivers as transferred",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST* end a fault-free send on a prepared, non-torn-down route with zero attached or connected receivers with the transferred outcome.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test (<<case-osnd20,OSND20>>)
+
+*Rationale.*
+When zero receivers are connected to a prepared route, no receiver lacks capacity, so the route's overflow policy is not triggered and pub/sub decoupling is preserved. Optional exact receiver-count reporting and per-receiver drop counters belong to binding-specific capability records rather than turning a zero-receiver send into an error.
+
+[[req-utransport-owned-send-no-write]]
+.Owned send never writes sender's frame (`+req~utransport-owned-send-no-write~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-no-write~1",oft-title="An Owned binding does not write the sender's frame",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST NOT* write the storage of a frame that the Language Library passes to its send operation.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: test, review (<<case-osnd17,OSND17>>, <<case-osnd18,OSND18>>)
+
+[[req-utransport-owned-send-no-access-after]]
+.Owned send drops sender frame access on return (`+req~utransport-owned-send-no-access-after~1+`)
+[.specitem,oft-sid="req~utransport-owned-send-no-access-after~1",oft-title="An Owned binding keeps no access to the sender's frame after its send operation returns",oft-needs="impl,utest",oft-tags="TransportLayerImplOwned"]
+--
+An Owned binding *MUST NOT* keep access to the storage of a frame that the Language Library passed to its send operation after that operation returns.
+--
+
+[horizontal]
+Allocated to:: each Owned binding
+Verification:: review (<<case-osnd19,OSND19>>)
+
+*Rationale.*
+The sender's frame has one owner, the Language Library, before, during and after the call (xref:../../basics/ownership.adoc#req-sdk-owned-frame-held-not-reached[held storage is not reached by others]); the binding's copy is what travels.
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-osnd1]]OSND1 | test | a frame sent and its sender's payload storage overwritten after the send returns, with the payload received as sent | <<req-utransport-owned-send-copies,Owned send copies payload at transfer>>
+| [[case-osnd2]]OSND2 | test | a send under an instrumented copy operation, counting one copy of the payload | <<req-utransport-owned-send-one-copy,Owned send makes at most one copy>>
+| [[case-osnd3]]OSND3 | review | the binding's send path, for any second copy | <<req-utransport-owned-send-one-copy,Owned send makes at most one copy>>
+| [[case-osnd4]]OSND4 | test | frames whose payload storage is larger than their payload length, each received with exactly the payload length | <<req-utransport-owned-send-copies-length,Owned send copies exact payload length>>
+| [[case-osnd5]]OSND5 | test | frames whose attributes set every common, publish, notification, request and response attribute, each received with attributes equal to those sent | <<req-utransport-owned-send-attributes-unchanged,Owned send transfers frame attributes unchanged>>
+| [[case-osnd6]]OSND6 | test | a frame with a payload and a frame without one, each received with the same presence | <<req-utransport-owned-send-payload-presence,Owned send preserves frame payload presence>>
+| [[case-osnd7]]OSND7 | test | a frame with a present payload of length zero, received as a frame with a present payload of length zero | <<req-utransport-owned-send-empty-payload-present,Owned send preserves empty present payloads>>
+| [[case-osnd8]]OSND8 | test | a send whose middleware transfer is held back, not reported as transferred until the transfer completes | <<req-utransport-owned-send-handed-over,Owned send reports success only after copy>>
+| [[case-osnd9]]OSND9 | test | sends during an injected middleware failure, each ending with an error outcome and none with the transferred outcome | <<req-utransport-owned-send-failure-reported,Owned send reports error when untransferred>>
+| [[case-osnd10]]OSND10 | test | sends during an injected middleware failure, each ending with an error whose `UCode` names that failure | <<req-utransport-owned-send-error-cause,Owned send error reports cause via UCode>>
+| [[case-osnd11]]OSND11 | test | sends on a full route under each overflow policy that does not wait and that the binding serves, each handled as the route declares | <<req-utransport-owned-send-overflow,Owned send applies nonwaiting overflow policy>>
+| [[case-osnd12]]OSND12 | test | a send on a full route whose overflow policy waits, returning within a bound that setup data fixes | <<req-utransport-owned-send-no-wait,Owned send never waits for route capacity>>
+| [[case-osnd13]]OSND13 | review | each path of the send operation, for any wait on route capacity | <<req-utransport-owned-send-no-wait,Owned send never waits for route capacity>>
+| [[case-osnd14]]OSND14 | test | a send on a full route whose overflow policy waits, and one on a full route whose overflow policy refuses the newest frame, each ending with `UCode.ResourceExhausted` without waiting | <<req-utransport-owned-send-full-refused,Full-route Owned send fails resource exhausted>>
+| [[case-osnd15]]OSND15 | test | a route filled by a concurrent sender between the caller's last successful send and its next one, the next send ending with `UCode.ResourceExhausted` without waiting | <<req-utransport-owned-send-full-refused,Full-route Owned send fails resource exhausted>>
+| [[case-osnd16]]OSND16 | test | a send on a full route made from within a sink call, ending with `UCode.ResourceExhausted` without waiting | <<req-utransport-owned-send-full-refused,Full-route Owned send fails resource exhausted>>
+| [[case-osnd17]]OSND17 | test | a sent frame's storage compared before and after the send | <<req-utransport-owned-send-no-write,Owned send never writes sender's frame>>
+| [[case-osnd18]]OSND18 | review | the binding's send path, for any write to the frame | <<req-utransport-owned-send-no-write,Owned send never writes sender's frame>>
+| [[case-osnd19]]OSND19 | review | the binding's send path, for any reference to the frame kept past the return | <<req-utransport-owned-send-no-access-after,Owned send drops sender frame access on return>>
+| [[case-osnd20]]OSND20 | test | a fault-free send on a prepared, non-torn-down route with zero attached or connected receivers, ending with the transferred outcome | <<req-utransport-owned-send-no-receivers-transferred,Owned send with zero receivers ends transferred>>
+|===
+
