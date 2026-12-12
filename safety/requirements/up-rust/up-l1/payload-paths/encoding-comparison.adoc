@@ -24,48 +24,54 @@ Part of xref:README.adoc[up-rust SEooC requirements: up-l1/payload-paths].
 [[sec-pp-encoding-check]]
 === The encoding comparison
 
-Payload encoding dispatch separates earlier admission checks from wire decoding: metadata admission and TTL checks run first, followed by exact numeric identifier matching against the route's declared wires.
-A wire receives only payloads carrying its own declared identifier (with identifier `0` reaching only a wire that declares `0`), and sent messages without a payload omit any encoding identifier.
+Payload encoding dispatch follows a strict ordered exit chain before any payload decoding or verification runs (metadata decoding remains governed separately by the binding's profile): earlier metadata-admission and TTL refusals exit first, followed by E2E unprotected-frame replacement and non-E2E tied non-`Ok` RPC response completion; for remaining admitted frames, numeric identifier matching selects the sole eligible wire—still subject to any remaining pre-wire checks such as protected-native preflight—and sent messages without a payload omit any encoding identifier.
 
-.Encoding comparison dispatch and refusal outcomes
-[cols="2,3,3,3",options="header"]
+.Ordered encoding-comparison exits and refusal outcomes
+[cols="1,2,3,3,3",options="header"]
 |===
-| Incoming / outgoing case | Pre-dispatch rule | Outcome | Governing rules
+| Exit | Incoming / outgoing case | Pre-dispatch rule | Outcome | Governing rules
 
-| Frame already refused earlier (metadata or TTL)
+| 1
+| Frame already refused earlier (metadata admission or TTL)
 | Skips encoding comparison and missing-payload checks
-| Keeps original refusal; zero extra counts
+| Keeps original refusal; zero extra counts; zero payload decode/verify calls (permitted metadata decoding accounted separately)
 | <<req-ssr-encoding-pre-refused-no-compare,No compare>>, <<req-ssr-encoding-pre-refused-no-missing-check,no missing check>>, <<req-ssr-encoding-pre-refused-one-count,no extra count>>
 
+| 2
 | E2E-protected receive route: non-E2E identifier (including inner wire) or absent payload
 | Checked before payload decode/verify; replaces ordinary mismatch and missing-payload handling
-| Refused and counted once solely as `+unprotected+`; zero mismatch count; zero wire decode/verify calls
+| Refused and counted once solely as `+unprotected+`; zero mismatch count; zero payload decode/verify calls (no RPC answer on a server request)
 | xref:../wires/e2e/native-protection-and-sets.adoc#def-ssr-e2e-unprotected-frame-refusal-set[Unprotected E2E refusal set], <<req-ssr-wire-encoding-checked,own encoding only>>
 
-| Non-E2E RPC response route: TTL-admitted tied non-`Ok` response (any identifier or absent)
-| Replaces payload encoding comparison and mismatch counting
-| Call completes with that non-`Ok` commstatus; zero mismatch count; zero wire decode/verify calls
+| 3
+| Non-E2E RPC response route: TTL-admitted tied non-`Ok` response (any identifier—matching or undeclared—or absent)
+| Skips encoding comparison and mismatch counting
+| Call completes with that non-`Ok` commstatus; zero mismatch count; zero payload decode/verify calls
 | xref:../../up-l2/api/rpc-server-requests.adoc#req-ssr-rpc-failed-response-completes[Non-E2E non-Ok response completion]
 
-| Admitted frame whose identifier matches a route wire (numeric, incl. `0`; on E2E routes, the E2E wire's identifier)
-| Checked strictly before wire decode/verify; no byte sniffing or trial decode/verify
-| Handed solely to the matching wire (`0` only to a wire declaring `0`)
+| 4
+| Remaining admitted frame (excluding Exit 3) whose numeric identifier matches a route wire (incl. `0`; on E2E routes, the E2E wire's identifier)
+| Checked strictly before wire payload decode/verify; no byte sniffing or trial decode/verify
+| Selects the *only eligible wire* (`0` only to a wire declaring `0`), subject to any remaining pre-wire checks (e.g., protected-native preflight checks 1–4); any remaining pre-wire check refusal stops before the wire runs
 | <<req-ssr-wire-encoding-checked,Own encoding only>>, <<req-ssr-encoding-compared-first,compare first>>, <<req-ssr-encoding-not-from-bytes,no byte inference>>, <<req-ssr-encoding-no-trial-wire-decode,no trial decode>>, <<req-ssr-encoding-no-trial-wire-verify,no trial verify>>, <<req-ssr-encoding-numeric-compare,numeric compare>>, <<req-ssr-encoding-zero-reaches-zero-wire-only,zero rule>>
 
-| Ordinary admitted non-E2E receive route: undeclared identifier (excluding tied non-`Ok` responses)
+| 5
+| Remaining admitted non-E2E receive frame with undeclared identifier (excluding Exits 1–3)
 | Never passed to any wire
-| Refused and counted exactly once under mismatch cause (combined effect of count, cause and at-most-once rules); tied `Ok` RPC response keeps call open and returns no direct result
+| Refused and counted exactly once under mismatch cause (combined effect of count, cause and at-most-once rules); tied `Ok` RPC response keeps call open and returns no direct result; RPC server request answers `+InvalidArgument+`
 | <<req-ssr-encoding-mismatch-refused,Mismatch refused>>, <<req-ssr-encoding-mismatch-counted,counted>>, <<req-ssr-encoding-mismatch-counted-cause,mismatch cause>>, <<req-ssr-encoding-mismatch-counted-once,at most once>>, <<req-ssr-encoding-rpc-refusal-not-end-call,call kept open>>, <<req-ssr-encoding-rpc-refusal-not-return-result,no result>>
 
+| Outgoing
 | Outgoing message without a payload
 | No payload bytes written
 | Sent with no payload encoding identifier
 | <<req-ssr-encoding-no-identifier-without-payload,No identifier without payload>>
 |===
 
-*Boundary example (identifier `0` and E2E routes).*
-Identifier `0` is compared numerically like any other identifier—it is never treated as "absent" or wildcarded, so a payload tagged `0` reaches a wire only if that wire declares `0`.
-On an E2E-protected route, frames that fail earlier checks (such as TTL) still stop before encoding comparison, whereas an admitted frame with a non-E2E identifier follows the E2E wire's unprotected-frame rules.
+*Boundary examples.*
+
+* *Identifier `0` and E2E routes:* Identifier `0` is compared numerically like any other identifier—never treated as absent or wildcarded—so a payload tagged `0` reaches a wire only if that wire declares `0`. On an E2E-protected route, frames failing earlier checks (Exit 1, such as TTL) stop before encoding comparison, whereas an admitted frame with a non-E2E identifier exits at Exit 2 (`+unprotected+`).
+* *Matching identifier stopped by protected-native preflight (`H = 48`, `E = 64`, `P = 56`):* On a protected native RPC response route with `H = 48`, `A = 8` and `N = 16` (`E = 64`), a response carrying the E2E wire's matching encoding identifier that passes metadata admission and TTL with outer extent `P = 56` selects the E2E wire as sole eligible wire at Exit 4, yet fails pre-wire protected-native preflight under `native shape` (outside `{48, 64}`) before any wire call occurs—leaving the E2E wire uninvoked (`0` verify/CRC calls), E2E and `+unprotected+` counters unchanged, and the RPC call open (xref:../../up-l2/api/rpc-response-admission-and-outcomes.adoc#case-rn5[RN5], xref:../../up-l2/api/rpc-response-admission-and-outcomes.adoc#case-rn9[RN9]).
 
 [[req-ssr-wire-encoding-checked]]
 .Wires receive only payloads matching their own encoding (`+req~ssr-wire-encoding-checked~1+`)
@@ -106,7 +112,7 @@ It identifies no type, and neither does a decoding that succeeds.
 
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 --
 
 [horizontal]
@@ -127,7 +133,7 @@ So an absent payload never becomes an empty input.
 A typed operation that requires a value has none to give for such a message, so it refuses the message by a result that names the cause.
 
 _Typed sending and receiving._
-A forwarder forwards a serialized payload without reading it, as xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes] state.
+A forwarder forwards a serialized payload without reading it, as xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes] state.
 
 [[req-ssr-encoding-pre-refused-no-compare]]
 .Pre-refused frames skip encoding comparison (`+req~ssr-encoding-pre-refused-no-compare~1+`)
@@ -135,7 +141,7 @@ A forwarder forwards a serialized payload without reading it, as xref:../../../.
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 For any frame already refused by an earlier admission or TTL check, the element *MUST NOT* perform the payload-encoding comparison (<<req-ssr-wire-encoding-checked,wires receive only payloads matching their own encoding>>) on that frame.
@@ -153,7 +159,7 @@ Verification:: test (<<case-pe9,PE9>>, <<case-pe10,PE10>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 For any frame already refused by an earlier admission or TTL check, the element *MUST NOT* perform the check of whether a typed operation that requires a value has one (<<payload-presence.adoc#req-ssr-encoding-missing-payload,value-requiring typed operations refuse absent payloads with missing_payload>>) on that frame.
@@ -171,7 +177,7 @@ Verification:: test (<<case-pe9,PE9>>, <<case-pe10,PE10>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 For a frame that a check made before the payload-encoding comparison refuses, the element *MUST NOT* record any payload-check count in addition to the one count of the check that refused that frame (xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-error-no-silent-loss[refused frames never silently lost], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-drop-no-silent-loss[dropped frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-evict-no-silent-loss[evicted frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-expire-no-silent-loss[expired frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-counted-once[each counted loss is counted at most once], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-counter-names-cause[each loss is counted under a named cause], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-retry-not-counted-drop[a retry is not counted as a drop] and xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-unobservable-not-counted[invisible losses are not counted as loss events] and xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-no-double-count[frames refused elsewhere are not counted twice]).
@@ -188,7 +194,7 @@ Verification:: test (<<case-pe10,PE10>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *A response to an RPC call.*
 For a response tied to an RPC call that is refused under <<req-ssr-encoding-mismatch-refused,frames with undeclared encoding identifiers are refused>> or <<payload-presence.adoc#req-ssr-encoding-missing-payload,value-requiring typed operations refuse absent payloads with missing_payload>>, the element *MUST NOT* end the call on that refusal.
@@ -205,7 +211,7 @@ Verification:: test (<<case-pe11,PE11>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *A response to an RPC call.*
 For a response tied to an RPC call that is refused under <<req-ssr-encoding-mismatch-refused,frames with undeclared encoding identifiers are refused>> or <<payload-presence.adoc#req-ssr-encoding-missing-payload,value-requiring typed operations refuse absent payloads with missing_payload>>, the element *MUST NOT* return that refusal's result directly to the call's caller.
@@ -222,7 +228,7 @@ Verification:: test (<<case-pe11,PE11>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *On sending.*
 When sending a message whose payload is absent, the element *MUST NOT* include a payload encoding identifier (xref:../../../../../up-l1/wires/README.adoc#encoding-identifier[the encoding identifier is the registry's]).
@@ -239,7 +245,7 @@ Verification:: test (<<case-pe1,PE1>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 The element *MUST* make the comparison of the frame's payload encoding identifier with the identifiers that the route's wires declare before it gives the payload to any wire of the route to decode or to verify, the end-to-end protection wire included.
@@ -257,7 +263,7 @@ The identifier is the only thing in a message that says which format its payload
 So the element compares it before any wire reads.
 
 _Typed sending and receiving._
-A forwarder forwards a serialized payload without reading it, as xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes] state.
+A forwarder forwards a serialized payload without reading it, as xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes] state.
 
 [[req-ssr-encoding-mismatch-refused]]
 .Frames with undeclared encoding identifiers are refused (`+req~ssr-encoding-mismatch-refused~1+`)
@@ -265,7 +271,7 @@ A forwarder forwards a serialized payload without reading it, as xref:../../../.
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 Where no wire of the route declares the frame's payload encoding identifier, the element *MUST* refuse the frame.
@@ -283,7 +289,7 @@ Verification:: test, fault-injection (<<case-pe15,PE15>>, <<case-pe16,PE16>>, <<
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 Where no wire of the route declares the frame's payload encoding identifier, the element *MUST* count the frame that it refuses (xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-error-no-silent-loss[refused frames never silently lost], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-drop-no-silent-loss[dropped frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-evict-no-silent-loss[evicted frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-expire-no-silent-loss[expired frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-counted-once[each counted loss is counted at most once], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-counter-names-cause[each loss is counted under a named cause], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-retry-not-counted-drop[a retry is not counted as a drop] and xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-unobservable-not-counted[invisible losses are not counted as loss events]).
@@ -301,7 +307,7 @@ Verification:: test (<<case-pe22,PE22>>, <<case-pe23,PE23>>, <<case-pe17,PE17>>,
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 When the element counts a frame that it refuses where no wire of the route declares the frame's payload encoding identifier, the element *MUST* record that count under a cause that names the mismatch (xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-error-no-silent-loss[refused frames never silently lost], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-drop-no-silent-loss[dropped frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-evict-no-silent-loss[evicted frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-expire-no-silent-loss[expired frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-counted-once[each counted loss is counted at most once], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-counter-names-cause[each loss is counted under a named cause], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-retry-not-counted-drop[a retry is not counted as a drop] and xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-unobservable-not-counted[invisible losses are not counted as loss events]).
@@ -319,7 +325,7 @@ Verification:: test (<<case-pe22,PE22>>, <<case-pe23,PE23>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 Where no wire of the route declares the frame's payload encoding identifier, the element *MUST* count the frame that it refuses at most once (xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-error-no-silent-loss[refused frames never silently lost], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-drop-no-silent-loss[dropped frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-evict-no-silent-loss[evicted frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-expire-no-silent-loss[expired frames are returned or counted], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-counted-once[each counted loss is counted at most once], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-counter-names-cause[each loss is counted under a named cause], xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-retry-not-counted-drop[a retry is not counted as a drop] and xref:../route-observation/loss-counting-and-reports.adoc#req-ssr-loss-unobservable-not-counted[invisible losses are not counted as loss events]).
@@ -337,7 +343,7 @@ Verification:: test (<<case-pe22,PE22>>, <<case-pe23,PE23>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 The element *MUST NOT* take a payload's encoding from its bytes.
@@ -354,7 +360,7 @@ Verification:: fault-injection, review (<<case-pe26,PE26>>, <<case-pe14,PE14>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 The element *MUST NOT* try one wire after another to decode a received payload.
@@ -371,7 +377,7 @@ Verification:: test (<<case-pe27,PE27>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 The element *MUST NOT* try one wire after another to verify a received payload.
@@ -388,7 +394,7 @@ Verification:: test (<<case-pe28,PE28>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 The element *MUST* compare a received frame's payload encoding identifier and the identifiers declared by the route's wires as numbers, and `0` as any other.
@@ -405,7 +411,7 @@ Verification:: test, fault-injection (<<case-pe29,PE29>>, <<case-pe30,PE30>>)
 --
 *Typed sending and receiving.*
 This item applies where a payload is written or read as a typed value, on a typed send and on a typed receive.
-It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never reads serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
+It does not apply where a payload is only carried (xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-serialized-no-reader[forwarding needs no payload encoding reader], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-serialized-no-reader[Streamer requires no serialized payload encoding reader], xref:../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-carrier-element-serialized-no-read[forwarding never inspects serialized payload bytes], xref:../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-serialized-no-read[Streamer never reads serialized payload bytes]).
 
 *Before a wire reads.*
 The element *MUST* give a received frame whose payload encoding identifier is `0` only to a wire of the route that declares `0` for an encoding that an applicable contract defines.
@@ -492,8 +498,8 @@ a| * <<req-ssr-encoding-pre-refused-no-compare,Pre-refused frames skip encoding 
 | [[case-pe10]]PE10
 | test
 a|
-* *Stimulus:* Record baseline TTL, encoding-mismatch, `+missing_payload+` and `+unprotected+` counters, then deliver TTL-expired frames—one with no payload and one with an undeclared encoding identifier—on both a non-E2E route and an E2E-protected route.
-* *Expected:* Each frame is refused at the TTL check, increments only the TTL-expiry counter by one, skips encoding comparison and missing-payload checking, reaches no wire, and adds zero payload-check counts.
+* *Stimulus:* Instrument wire payload decode and payload verify entry points separately from permitted metadata decoding, record baseline TTL, encoding-mismatch, `+missing_payload+` and `+unprotected+` counters, then deliver TTL-expired frames—one with no payload and one with an undeclared encoding identifier—on both a non-E2E route and an E2E-protected route.
+* *Expected:* Each frame is refused at the TTL check, increments only the TTL-expiry counter by one, skips encoding comparison and missing-payload checking, records zero payload decode or payload verify calls (with permitted metadata decoding accounted separately per the binding's profile, as in <<payload-presence.adoc#case-pp3,PP3>>), and adds zero payload-check counts.
 a| * <<req-ssr-encoding-pre-refused-no-compare,Pre-refused frames skip encoding comparison>> (Scope for this item: TTL-refused frame is given no encoding comparison.)
 * <<req-ssr-encoding-pre-refused-no-missing-check,Pre-refused frames skip missing-payload checks>> (Scope for this item: TTL-refused frame is given no missing-payload check.)
 * <<req-ssr-encoding-pre-refused-one-count,Pre-refused frames receive no extra payload-check count>> (Scope for this item: frame refused by an earlier check is counted once under that check's cause with no payload-check count.)
@@ -553,8 +559,8 @@ a| * <<req-ssr-encoding-mismatch-refused,Frames with undeclared encoding identif
 | [[case-pe18]]PE18
 | test
 a|
-* *Stimulus:* Record baseline `+unprotected+` and encoding-mismatch counters across E2E-protected receive routes (RPC client response, RPC server request, topic, notification), then deliver frames with non-E2E encoding identifiers (including inner-wire and other declared wire identifiers).
-* *Expected:* Each frame is refused as `+unprotected+` and increments only the `+unprotected+` counter by one, with zero encoding-mismatch counts and zero wire invocations.
+* *Stimulus:* Instrument wire payload decode and payload verify entry points separately from permitted metadata decoding, record baseline `+unprotected+` and encoding-mismatch counters across E2E-protected receive routes (RPC client response, RPC server request, topic, notification), then deliver frames with non-E2E encoding identifiers (including inner-wire and other declared wire identifiers).
+* *Expected:* Each frame is refused as `+unprotected+` and increments only the `+unprotected+` counter by one, with zero encoding-mismatch counts and zero payload decode or payload verify calls (accounting permitted metadata decoding separately per the binding's profile).
 a| * <<req-ssr-encoding-mismatch-refused,Frames with undeclared encoding identifiers are refused>>
 * <<req-ssr-encoding-mismatch-counted,Frames refused for encoding mismatch are counted>> (Scope for this item: the precedence that this item states.)
 
@@ -614,8 +620,8 @@ a|
 | [[case-pe26]]PE26
 | fault-injection
 a|
-* *Stimulus:* Deliver valid wire bytes for a route's declared wire tagged with an undeclared encoding identifier (and, on a two-wire route, valid wire-A bytes tagged with wire-B's identifier or an undeclared identifier).
-* *Expected:* Dispatch follows solely the declared numeric identifier—never payload bytes—refusing undeclared identifiers without invoking any wire and never rerouting by byte content.
+* *Stimulus:* On ordinary admitted non-E2E frames reaching numeric comparison (excluding pre-refused frames and non-E2E tied non-`Ok` RPC responses), deliver valid wire bytes for a route's declared wire tagged with an undeclared encoding identifier (and, on a two-wire route, valid wire-A bytes tagged with wire-B's identifier or an undeclared identifier); include bypass controls (a TTL-expired frame and a non-E2E tied non-`Ok` RPC response) with encoding-comparison instrumentation active.
+* *Expected:* For frames reaching numeric comparison, dispatch follows solely the declared numeric identifier—never payload bytes—refusing undeclared identifiers with zero payload decode/verify calls and never rerouting by byte content; bypass controls record zero encoding-comparison calls.
 | <<req-ssr-encoding-not-from-bytes,Payload encoding is never inferred from bytes>>
 
 | [[case-pe27]]PE27
@@ -643,8 +649,8 @@ a| * <<req-ssr-encoding-numeric-compare,Encoding identifiers compare numerically
 | [[case-pe30]]PE30
 | fault-injection
 a|
-* *Stimulus:* Inject frames across the numeric range of encoding identifiers (including `0`, boundary values and adjacent values to declared identifiers) on single-wire and multi-wire routes.
-* *Expected:* Every identifier is compared numerically with zero panics, zero off-by-one/wildcard matches, and exact routing to matching wires or clean refusal.
+* *Stimulus:* With encoding-comparison instrumentation active, inject frames admitted by earlier checks and reaching numeric comparison (excluding pre-refused frames and non-E2E tied non-`Ok` RPC responses) across the numeric range of encoding identifiers (including `0`, boundary values and adjacent values to declared identifiers) on single-wire and multi-wire routes; separately include bypass controls (a TTL-expired frame and a non-E2E tied non-`Ok` RPC response).
+* *Expected:* Every frame reaching numeric comparison is compared numerically with zero panics, zero off-by-one/wildcard matches, and exact selection of the sole eligible wire (subject to any remaining pre-wire checks) or clean refusal; every bypass control records an encoding-comparison invocation count of `0`.
 | <<req-ssr-encoding-numeric-compare,Encoding identifiers compare numerically, including identifier 0>>
 |===
 

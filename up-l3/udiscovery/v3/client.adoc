@@ -34,7 +34,7 @@ ifdef::env-github[[source,mermaid]]
 sequenceDiagram
 
 Client ->> uDiscoveryService: FindServices(uri: up://*/1234/FFFF/FF/0, recursive: false)
-uDiscoveryService -->> Client: FindServicesResponse(uris: [up://vehicle/1234/1/2/0])
+uDiscoveryService -->> Client: FindServicesResponse(uris: UUriBatch { uris: [up://vehicle/1234/1/2/0] })
 Note over Client: invoke method 1 at up://vehicle/1234/1/2/1
 ----
 
@@ -55,32 +55,33 @@ Each xref:../../../languages.adoc[uProtocol Language Library] *MUST* use the {up
 === FindServices()
 
 `FindServices()` locates service instances matching a search `UUri` by authority, instance ID and major version. The service type (`ue_type_id`, the type half of `ue_id`) is required and must not be the wildcard `0xFFFF`; the instance (`ue_instance_id`) may be the wildcard, so one search can span instances.
-How the service handles the `recursive` flag is specified in xref:service.adoc[uDiscovery Service].
+How the service handles the `recursive` flag and `authority_name` is specified in xref:service.adoc#lookup-scope-by-request-input[uDiscovery lookup scope rules].
+The client stub checks local argument errors first and propagates server-returned `PermissionDenied` and `NotFound` from the uDiscovery service handler (evaluated in validation → permission → lookup order per xref:service.adoc#_udiscovery_apis[uDiscovery APIs]).
 
 .FindServices() error outcomes
 [cols="2,1,2",options="header"]
 |===
 | Condition | Status (`UCode`) | Actor
 
-| Empty `UUri`
+| Empty `UUri` (absent or all-default zero-valued)
 | `InvalidArgument`
 | Language Library client stub
 
-| `recursive == true` without wildcard `*` in `authority_name`
+| `recursive == true` without wildcard `+*+` in `authority_name`
 | `InvalidArgument`
 | Language Library client stub
 
-| Wildcard service type (`ue_type_id = 0xFFFF`)
+| Invalid `UUri` or wildcard service type (`ue_type_id = 0xFFFF`)
 | `InvalidArgument`
-| uDiscovery service
+| uDiscovery service (propagated by stub)
 
-| Caller not permitted to query the service
+| Caller not permitted to invoke the API or query the service
 | `PermissionDenied`
-| Language Library client stub
+| uDiscovery service enforces; Language Library client stub returns `UCode.PermissionDenied`
 
-| No matching service found
+| No matching service found (after validation and authorization succeed)
 | `NotFound`
-| Language Library client stub
+| uDiscovery service detects; Language Library client stub returns `UCode.NotFound`
 |===
 
 [[dsn-discovery-findservices-mandatory-ue-id]]
@@ -91,7 +92,7 @@ When a caller invokes `FindServices()` with a search `UUri` whose service type p
 
 .Service type versus instance wildcard in FindServices()
 ====
-* `up://*/1234/FFFF/FF/0`: concrete type `0x1234`, wildcard instance. Valid; it finds every instance of service `0x1234`.
+* `up://*/1234/FFFF/FF/0` (with `recursive: false` for local knowledge only, or `recursive: true` to search along the branch up to the root): concrete type `0x1234`, wildcard instance. Valid; it finds every matching instance of service `0x1234` known to the searched nodes.
 * `up://*/FFFF/1/FF/0`: wildcard type, concrete instance. Rejected with `UCode.InvalidArgument`.
 * A search for type `0x0000` is valid: `0` names a real service type (uSubscription), not an omitted field.
 ====
@@ -103,13 +104,35 @@ When invoking `FindServices()`, the uProtocol Language Library client stub *MUST
 
 [.specitem,oft-sid="dsn~discovery-findservices-error-invalid-argument~2",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
-When invoking `FindServices()`, the uProtocol Language Library client stub *MUST* return `UCode.InvalidArgument` if `recursive==true` and the `authority_name` of the passed `UUri` is not the wildcard `*` (the xref:../../../basics/uri.adoc#pattern-matching[authority pattern predicate] compares for equality with `*`).
+When invoking `FindServices()`, the uProtocol Language Library client stub *MUST* return `UCode.InvalidArgument` if `recursive==true` and the `authority_name` of the passed `UUri` is not the wildcard `+*+` (the xref:../../../basics/uri.adoc#pattern-matching[authority pattern predicate] compares for equality with `+*+`).
 --
 
 [.specitem,oft-sid="dsn~discovery-findservices-error-empty-uri~1",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
-When invoking `FindServices()`, the uProtocol Language Library client stub *MUST* return `UCode.InvalidArgument` if the passed `UUri` is empty.
+When invoking `FindServices()`, the uProtocol Language Library client stub *MUST* return `UCode.InvalidArgument` if the passed `UUri` is empty (absent/unset or an all-default zero-valued `UUri`, as distinct from a valid local URI with empty `authority_name` or a valid URI with `ue_type_id = 0x0000`).
 --
+
+.Empty-URI boundary inputs at the `FindServices()` stub
+[cols="2,1,3",options="header"]
+|===
+| Input `UUri` | Empty? | Stub outcome
+
+| Absent / unset `uri` field
+| Yes
+| Rejected with `UCode.InvalidArgument`.
+
+| All-default `UUri` (`authority_name=""`, `ue_type_id=0`, `ue_instance_id=0`, `ue_version_major=0`, `resource_id=0`)
+| Yes (also violates `ue_instance_id >= 1`)
+| Rejected with `UCode.InvalidArgument`.
+
+| Local URI with empty `authority_name` (e.g. `up:/1234/FFFF/FF/0`)
+| No
+| Accepted by stub; searches local authority.
+
+| Concrete type zero with valid instance (e.g. `up:/0/1/4/0` or `up://*/0/FFFF/FF/0`)
+| No
+| Accepted by stub; searches for uSubscription (`ue_type_id = 0x0000`).
+|===
 
 [.specitem,oft-sid="dsn~discovery-findservices-error-permission-denied~2",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
@@ -136,11 +159,18 @@ When invoking `FindServices()`, the uProtocol Language Library client stub *MUST
 
 === GetServiceTopics()
 
-`GetServiceTopics()` returns a `GetServiceTopicsResponse` whose `topics` list holds one `ServiceTopicInfo` per matching topic. Each `ServiceTopicInfo` carries the topic URI (`topic`), its `UServiceTopic` metadata (`info`: minimum read permission level, message name and payload format) and the metadata's validity in seconds (`ttl`, where `0` means no expiry). The search `UUri` can use a wildcard `ue_id` or `resource_id`.
+`GetServiceTopics()` takes a `GetServiceTopicsRequest` carrying `topic` (`UUri`) and `recursive` (`bool`) in {discovery-proto-ref}, and returns a `GetServiceTopicsResponse` whose `topics` list holds one `ServiceTopicInfo` per matching topic. Each `ServiceTopicInfo` carries the topic URI (`topic`), its `UServiceTopic` metadata (`info`: minimum read permission level, message name and payload format) and the metadata's validity in seconds (`ttl`, where `0` means no expiry).
+
+*Wildcard support (contrasted with `FindServices()`):*
+The derived 32-bit `ue_id` packs `ue_type_id` (low 16 bits) and `ue_instance_id` (high 16 bits) (xref:../../../basics/name_number_registry.adoc[name and number registry]), and xref:../../../basics/uri.adoc#pattern-matching[UUri pattern matching] tests them independently.
+Unlike `FindServices()` (which rejects wildcard `ue_type_id = 0xFFFF`), `GetServiceTopics()` accepts any valid combination of wildcards across `ue_type_id` (`0xFFFF`), `ue_instance_id` (`0xFFFF`), `resource_id` (`0xFFFF`), `ue_version_major` (`0xFF`), and `authority_name` (`+*+`).
+
+*`recursive` flag handling:*
+As specified in xref:service.adoc#lookup-scope-by-request-input[uDiscovery lookup scope rules], callers requesting a recursive lookup must set `authority_name` to `+*+` (`+dsn~discovery-recursive-authority-wildcard~2+`). Unlike `FindServices()` (whose client stub rejects `recursive == true` without `+*+` with `UCode.InvalidArgument`), `GetServiceTopics()` defines no separate stub rejection for that combination; if a `GetServiceTopics()` request with `recursive == true` and a non-wildcard authority reaches the uDiscovery service, the service treats it as local-only (`+dsn~discovery-recursive-authority-wildcard-service~1+`).
 
 .A small GetServiceTopics() response
 ====
-Request topic `up:/1234/1/2/8000`. Response `topics`: one `ServiceTopicInfo` with `topic` = `up:/1234/1/2/8000`, `info` = the `UServiceTopic` for that topic, and `ttl` = `3600` (valid for one hour).
+Request `GetServiceTopics(topic: up:/1234/1/2/8000, recursive: false)`. Response `topics`: one `ServiceTopicInfo` with `topic` = `up:/1234/1/2/8000`, `info` = the `UServiceTopic` for that topic, and `ttl` = `3600` (valid for one hour).
 ====
 
 .GetServiceTopics() error outcomes
@@ -150,21 +180,21 @@ Request topic `up:/1234/1/2/8000`. Response `topics`: one `ServiceTopicInfo` wit
 
 | Invalid `UUri`
 | `InvalidArgument`
-| Language Library client stub
+| Language Library client stub (and uDiscovery service)
 
-| Caller not permitted to query the topic
+| Caller not permitted to invoke the API or query the topic
 | `PermissionDenied`
-| Language Library client stub
+| uDiscovery service enforces; Language Library client stub returns `UCode.PermissionDenied`
 
-| No matching topic found
+| No matching topic found (after validation and authorization succeed)
 | `NotFound`
-| Language Library client stub
+| uDiscovery service detects; Language Library client stub returns `UCode.NotFound`
 |===
 
 [[dsn-discovery-getservicetopics-wildcard-support]]
 [.specitem,oft-sid="dsn~discovery-getservicetopics-wildcard-support~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When a caller invokes `GetServiceTopics()` with a valid `UUri` containing a wildcard `ue_id` or wildcard `resource_id`, the uDiscovery service *MUST* return a `ServiceTopicInfo` entry (topic, `UServiceTopic` metadata and `ttl`) for every matching topic.
+When a caller invokes `GetServiceTopics()` with a valid `UUri` containing a wildcard `ue_type_id` (`0xFFFF`), a wildcard `ue_instance_id` (`0xFFFF`), both halves of `ue_id` wildcarded, and/or a wildcard `resource_id` (`0xFFFF`), the uDiscovery service *MUST* return a `ServiceTopicInfo` entry (topic, `UServiceTopic` metadata and `ttl`) for every matching topic the caller is authorized to view.
 --
 
 [.specitem,oft-sid="dsn~discovery-client-getservicetopics-error-notfound~1",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
@@ -187,13 +217,19 @@ When invoking `GetServiceTopics()`, the uProtocol Language Library client stub *
 .GetServiceTopics() URIs and their results
 ====
 .GetServiceTopics() Examples
-[#getservicetopics-examples, cols="1,3", options="header", width="80%"]
+[#getservicetopics-examples, cols="2,1,3", options="header", width="95%"]
 |===
-| URI | Description
+| URI | `recursive` | Description
 
-| `up:/1234/1/2/8000` | Return one `ServiceTopicInfo` for topic 8000 of instance 1 of service 1234 version 2.
+| `up:/1234/1/2/8000` | `false` | Return one `ServiceTopicInfo` for topic `0x8000` of instance `1` of service `0x1234` version `2` on the local authority.
 
-| `up:/1234/1/2/FFFF` | Return one `ServiceTopicInfo` for each topic of instance 1 of service 1234 version 2.
+| `up:/1234/1/2/FFFF` | `false` | Wildcard resource: return one `ServiceTopicInfo` for each topic of instance `1` of service `0x1234` version `2` on the local authority.
+
+| `up:/FFFF/1/2/8000` | `false` | Type-only wildcard (`ue_type_id = 0xFFFF`, concrete instance `1`): valid in `GetServiceTopics()` (unlike `FindServices()`, which rejects `ue_type_id = 0xFFFF`); returns topic `0x8000` of instance `1`, version `2` across all local service types.
+
+| `up:/1234/FFFF/2/8000` | `false` | Instance-only wildcard (concrete type `0x1234`, `ue_instance_id = 0xFFFF`): returns topic `0x8000` of service `0x1234` version `2` across all local instances.
+
+| `up://*/1234/FFFF/2/FFFF` | `true` | Recursive wildcard query (`authority_name = *` and `recursive = true`): searches local data first, then parent nodes up to the root, returning one merged `ServiceTopicInfo` per matching topic of service `0x1234` version `2`.
 
 |===
 ====

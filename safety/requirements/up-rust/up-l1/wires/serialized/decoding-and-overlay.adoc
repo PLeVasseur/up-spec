@@ -24,7 +24,7 @@ Part of xref:README.adoc[Serialized wires and owned values].
 [[sec-ssr-decoding-slot]]
 === Decoding and slot lifecycle
 
-Decoding writes into a reusable slot supplied by the element.
+Decoding writes into a reusable slot supplied by the element; at slot entry, the element hands decoding only a valid mutable reference to an initialized value (xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-decode-target-valid[decoding receives valid mutable initialized target reference]).
 Whether the decode succeeds or fails part-way, the slot never merges stale fields from an earlier message, never double-destroys a previous value, and never leaves a half-owned or invalid value behind.
 
 .Slot lifecycle outcomes during serialized decoding
@@ -129,13 +129,18 @@ Verification:: heap-window (<<case-sd4,SD4>>)
 Each serialized wire, apart from the end-to-end protection wire, answers for each duty of this item.
 
 *Decoding.*
-When a decode fails, each serialized wire, apart from the end-to-end protection wire, *MUST* leave a valid value in the slot.
+When a decode fails, each serialized wire, apart from the end-to-end protection wire, *MUST* leave the slot holding a valid value that is either the prior value unchanged (with its prior owner not ended) or a valid replacement value placed after the prior value ended exactly once—never a mixed value combining partly decoded fields with stale fields from the prior value.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: each serialized wire, apart from the end-to-end protection wire
 Verification:: test (<<case-sd5,SD5>>)
+
+*Rationale.*
+Requiring only a type-valid value would allow a slot that mixes a newly decoded first field with a stale second field from the previous message.
+The two permitted post-failure outcomes keep prior-owner identity and exactly-once ending observable.
+Separately, no partial value is delivered (xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-wire-serialized-decode-failure-not-delivered[failed decode delivers no partial value]), prior-value ending follows <<req-ssr-wire-decode-ends-previous-once,what the slot held before decoding ends>> and <<req-ssr-wire-decode-ends-previous-at-most-once,prior slot value ends at most once>>, and partial-acquisition cleanup is governed by <<req-ssr-wire-decode-failure-no-half-owned,a failed decode leaves nothing half-owned>>.
 
 [[req-ssr-wire-decode-failure-no-half-owned]]
 .A failed decode leaves nothing half-owned (`+req~ssr-wire-decode-failure-no-half-owned~1+`)
@@ -144,13 +149,17 @@ Verification:: test (<<case-sd5,SD5>>)
 Each serialized wire, apart from the end-to-end protection wire, answers for each duty of this item.
 
 *Decoding.*
-When a decode fails, each serialized wire, apart from the end-to-end protection wire, *MUST* leave nothing half-owned.
+When a decode fails, each serialized wire, apart from the end-to-end protection wire, *MUST* leave nothing half-owned by releasing every temporary resource or allocation that the wire's failed decode attempt acquired or resized.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: each serialized wire, apart from the end-to-end protection wire
 Verification:: test (<<case-sd6,SD6>>)
+
+*Rationale.*
+This item binds the wire for every temporary allocation or resize that its failed decode attempt made (matching xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-wire-serialized-decode-failure-released[a failed decode releases what it acquired]).
+Separately, the element's own slot-ownership rule (xref:../../runtime/value-ending-and-single-destruction.adoc#req-ssr-no-half-owned[failed decode leaves no half-owned value]) checks that every resource acquired or resized on the slot either belongs to the slot's valid remaining value (such as a retained pre-existing buffer belonging to an unchanged prior value) or was released at most once under the declared class; that element-side check does not waive the wire's own duty to release its newly acquired temporary allocations.
 
 [[sec-ssr-decoding-slot-verification]]
 ==== Verification cases
@@ -171,7 +180,7 @@ a|
 a|
 * Keep the route type and format fixed, with allocation available. Decode a valid input and, separately, an input that is no encoding of a value of the route's type, each into slots pre-populated with several distinct earlier values.
 * Expect the identical decoded value for the valid input every time, and the identical invalid-input refusal for the other input every time.
-* Separately, inject a failure at a declared allocation point while decoding the valid input; expect a resource refusal distinct from the invalid-input refusal, and on retry with allocation available, expect the same decoded value as before.
+* *Reachable returning allocation exhaustion:* Where decoding the valid input reaches a fallible declared allocation point whose policy (or required *Recoverable exhaustion*) returns an error, inject a failure there, expect a resource refusal (reported as `UCode.ResourceExhausted`, distinct from the invalid-input refusal), and on retry with allocation available expect the same decoded value as before. Otherwise (for a heap-free decoder or where no returning allocation failure is reachable), record why the exhaustion branch is unreachable and inspect the decode path.
 a|
 * <<req-ssr-wire-decode-input-only,A decode depends on its input alone>>
 
@@ -192,16 +201,18 @@ a|
 | [[case-sd5]]SD5
 | test
 a|
-* Pre-fill the slot with a value whose owner is tracked (its destruction is recorded by identity), then trigger a decode failure mid-input (for example, input truncated after an initial field).
-* Expect a returned refusal, no partly decoded value delivered, and a slot holding either the prior value unchanged with its owner not ended, or a valid value with the prior owner ended exactly once; then drop the slot and expect a well-formed value with no undefined state.
-* *Discriminating control:* A test decoder that leaves the first decoded field written over the prior value fails.
+* With resources available, pre-fill the slot with a value whose owner is tracked (its destruction is recorded by identity), then feed an input that forces a mid-decode failure after a valid initial field—for example, for two optional `uint32` fields, the bytes `08 01 10 80` (complete first field `08 01` followed by tag `10` and unfinished varint continuation byte `80`, rather than a clean cut after field 1 which can remain a valid encoding).
+* Expect a returned refusal, no partly decoded value delivered, and a slot holding either the prior value unchanged with its prior owner not ended, or a valid replacement value with the prior owner ended exactly once; then drop the slot and expect a well-formed value with no undefined state.
+* *Discriminating control:* A test decoder that leaves the first decoded field written over the prior value (producing a mixed valid-looking struct with stale second field) fails.
 a|
 * <<req-ssr-wire-decode-failure-valid-slot,Failed decode leaves a valid slot value>>
 
 | [[case-sd6]]SD6
 | test
 a|
-* Trigger a mid-input decode failure on an allocating or resource-owning type; expect every intermediate acquisition to be released cleanly with zero leaked or half-owned state.
+* Pre-populate the slot with a tracked prior value holding a pre-existing resource (`B_prior`, where the type owns resources).
+* *Reachable intermediate acquisition/resize:* Where the decoder can acquire or resize a temporary resource (`B_temp`) before failing (for example, decoding a field into a temporary buffer before encountering malformed tail `10 80`, or hitting a reachable fallible declared allocation failure after `B_temp` is acquired), trigger that failure and trace `B_prior` and `B_temp` separately: expect `B_temp` (the wire's failed attempt acquisition) to be released cleanly once with zero leaked or half-owned state, and expect `B_prior` either to stay intact in an unchanged prior slot value or to be released once under the declared route class if displaced by a valid replacement.
+* *Unreachable intermediate acquisition:* For a heap-free or fixed-storage decoder that acquires no intermediate resources on any failure path, record why no intermediate acquisition is reachable and inspect the failure path.
 a|
 * <<req-ssr-wire-decode-failure-no-half-owned,A failed decode leaves nothing half-owned>>
 
@@ -384,12 +395,74 @@ Verification:: test (<<case-sre1,SRE1>>)
 | [[case-sre1]]SRE1
 | test
 a|
-* Trigger each reachable encoding refusal (oversize and unrepresentable values) and decode malformed inputs. Expect every refusal returned as an error value with zero panics, and check at compile time that the error type has a constant size (this establishes the inline bound only).
-* In a direction that declares heap class `none`, also construct and drop each refusal error inside the heap window and expect zero allocations and frees; as a negative control, an error type holding a `+String+` message has a constant size yet is flagged by the heap window.
+* Trigger each reachable encoding refusal (oversize, unrepresentable values, and returned declared-allocation exhaustion where reachable) and each reachable decoding refusal (malformed inputs and returned declared-allocation exhaustion where reachable). Expect every refusal returned as an error value with zero panics, and check at compile time that the error type has a constant size (this establishes the inline bound only).
+* In a direction that declares heap class `none`, also construct and drop each refusal error inside the heap window and expect zero allocations and frees; as a negative control, construct and drop an error value holding a nonempty owned `+String+` (allocated with non-zero capacity inside the measured window, since an empty zero-capacity `+String+` allocates nothing) and verify it has a constant inline size yet is flagged by the heap window on both allocation and release.
 a|
 * <<req-ssr-wire-refusal-fixed-size-error,A serialized wire's refusal is a returned error>>
 * <<req-ssr-wire-refusal-error-fixed-size,Serialized wire refusal error has fixed size>>
 |===
+
+[[owning]]
+== Encoding, owning and heap use
+
+Format encoding, value ownership, and runtime heap use are three independent properties: no answer determines another.
+An owned decoded value need not allocate on the heap, and a serialized route with heap class `none` is not a native route.
+Heap use is itself three separate facts: whether a given decoded value actually owns heap storage, the heap class that the wire declares for each direction (which governs every reachable allocation and release for that type), and the route's class, which the element derives across all of the route's used parts—every used wire direction, the binding, every used allocation provider, and any admitted owned-value runtime adapter (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class derived from the wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[from the binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[from each provider], and xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[from admitted runtime adapters]).
+A heap-free wire or value does not by itself make the route heap-free.
+
+.Three independent payload properties
+[cols="2,4,3",options="header"]
+|===
+| Question | Separation rule | Governing rules
+
+| How are the bytes encoded?
+| Fixed by the serialized wire's single declared format and versioned specification.
+| <<format-and-encoding.adoc#req-ssr-wire-serialized-format,One declared format>>; <<format-and-encoding.adoc#req-ssr-wire-serialized-writes-format,writes stated format>>; <<format-and-encoding.adoc#req-ssr-wire-serialized-accepts-format,decodes format strictly>>
+
+| Who owns what a receiver reads?
+| A native route gives a read-only borrowed view tied to the frame lease; a serialized route decodes an owned value independent of input, frame, and wire.
+| xref:../../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-receive-view[Native receive view]; <<req-ssr-wire-decoded-value-owned,serialized owned decoded values>>; <<req-ssr-wire-decoded-value-static-refs,independent static or shared data>>
+
+| Does the route use the heap?
+| Whether a specific value owns heap storage, the wire's declared class per direction, and the route's class derived across used wire directions, binding, used providers and admitted adapters are separate facts, each checked by declarations, policies and heap-window verification.
+| xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[Route heap class]; xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-wire-declares[wire heap class]; <<allocation-and-guarantees.adoc#guarantees,allocation and stronger guarantees>>
+|===
+
+.Four values in five route configurations
+====
+The first four rows assume a single receive-only route (only the decode direction is used) with its binding, every used allocation provider, and any admitted owned-value runtime adapter all declaring heap class `none` (zero other allocating participants), so the route's derived class follows solely from the wire's decode direction; the fifth row drops the binding assumption.
+Each row separates actual heap ownership of the example value from the wire's declared decode heap class (which covers every reachable allocation and release permitted for that type) and the route's derived class, governed by <<req-ssr-wire-decoded-value-owned,owned decoded values>>, <<allocation-and-guarantees.adoc#guarantees,serialized allocation and guarantees>>, xref:../heap-claims-and-wire-boundary.adoc#sec-ssr-wire-heap-free-claims[heap-free wire claims], and xref:../../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-receive-view[native receive views].
+
+[cols="4,2,2,4",options="header"]
+|===
+| What a receiver reads | Owned? | Example value owns heap? | Wire decode class & route's derived class
+
+| A struct of two inline `u32` fields (no heap-owning handles), decoded into its slot
+| Yes
+| No
+| Wire decode `none` (claimed and verified by the heap window); route `none` under the stated receive-only assumption
+
+| A struct holding text or bytes in an inline fixed-capacity array (`[u8; 32]` plus length) inside the value
+| Yes
+| No
+| Wire decode `none` (claimed and verified by the heap window); route `none` under the stated receive-only assumption
+
+| A struct holding a nonempty heap-backed `Vec<u8>` or `String` (even if an empty zero-capacity instance allocates nothing, the wire's decode class covers every reachable allocation and release for the type)
+| Yes
+| Yes (this nonempty value)
+| Wire decode Class 3 (declared with allocator, domain, and five-part policy); route Class 3, admitted as ordinary ownership
+
+| A native value (two inline `u32` fields)
+| No (borrowed view of the frame)
+| No
+| Wire `none`; route `none` on a native route under the stated assumption
+
+| A native value on a route whose binding's middleware allocates under a complete Class 2 permit
+| No (borrowed view of the frame)
+| No
+| Wire `none`; route Class 2, admitted by the binding's permit (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-class2-permit[permit attached]) and reported as Class 2, not `none`
+|===
+====
 
 [[neutral-overlay]]
 == Overlay on the neutral serialized-wire contract
@@ -498,11 +571,11 @@ For example, the neutral rule on repeatable encoding is a recommendation for eve
 
 | <<req-ssr-wire-decode-input-only,A decode depends on its input alone>>
 | xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-wire-serialized-decode-input-only[Decode result or refusal depends solely on input]
-| Refines: same predicate under available allocation, plus independence from prior slot contents
+| Refines: states the same input-only predicate explicitly for the element's initialized slot and adds the ASIL B verification case (<<case-sd2,SD2>>)
 
 | <<req-ssr-wire-decode-failure-valid-slot,Failed decode leaves a valid slot value>>
 | xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-wire-serialized-decode-failure-not-delivered[Failed decode delivers no partial value]
-| Related, independently observable: the neutral item forbids delivering a partial value; the safety item adds that the slot still holds a valid value
+| Related, independently observable: the neutral item forbids delivering a partial value; the safety item adds that the slot still holds a valid value (unchanged prior or clean replacement)
 
 | <<req-ssr-wire-decode-failure-no-half-owned,A failed decode leaves nothing half-owned>>
 | xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-wire-serialized-decode-failure-released[A failed decode releases what it acquired]
@@ -546,66 +619,4 @@ For example, the neutral rule on repeatable encoding is a recommendation for eve
 The reservation rule concerns a length or count that the input states but whose bytes the input does not hold: a length prefix claiming 1 MiB followed by 10 bytes reserves nothing for the claimed megabyte. It does not cap a decoded value at its encoded size; a valid compact encoding can still decode to a larger in-memory value, such as a message of small integers decoded into fixed-width, aligned fields.
 The status-code items of xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#refusals[refusals and their status codes] bind no wire: they bind the SDK that reports a wire's refusal, for each serialized route that it offers, and this page does not restate them.
 * *Linking direction.* Safety items link to neutral items, never the other way (xref:../../../../../README.adoc[Safety and assurance view]); the neutral chapter names no safety item.
-
-[[owning]]
-== Encoding, owning and heap use
-
-Format encoding, value ownership, and runtime heap use are three independent properties: no answer determines another.
-An owned decoded value need not allocate on the heap, and a serialized route with heap class `none` is not a native route.
-Heap use is itself three separate facts: whether the value owns heap storage, the heap class that the wire declares for each direction, and the route's class, which the element derives across all of the route's parts (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class derived from the wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[from the binding] and xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[from each provider]).
-A heap-free wire or value does not by itself make the route heap-free.
-
-.Three independent payload properties
-[cols="2,4,3",options="header"]
-|===
-| Question | Separation rule | Governing rules
-
-| How are the bytes encoded?
-| Fixed by the serialized wire's single declared format and versioned specification.
-| <<format-and-encoding.adoc#req-ssr-wire-serialized-format,One declared format>>; <<format-and-encoding.adoc#req-ssr-wire-serialized-writes-format,writes stated format>>; <<format-and-encoding.adoc#req-ssr-wire-serialized-accepts-format,decodes format strictly>>
-
-| Who owns what a receiver reads?
-| A native route gives a read-only borrowed view tied to the frame lease; a serialized route decodes an owned value independent of input, frame, and wire.
-| xref:../../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-receive-view[Native receive view]; <<req-ssr-wire-decoded-value-owned,serialized owned decoded values>>; <<req-ssr-wire-decoded-value-static-refs,independent static or shared data>>
-
-| Does the route use the heap?
-| The value's ownership of heap storage, the wire's declared class per direction, and the route's class derived across wires, binding, providers and admitted adapters are separate facts, each checked by declarations, policies and heap-window verification.
-| xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[Route heap class]; xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-wire-declares[wire heap class]; <<allocation-and-guarantees.adoc#guarantees,allocation and stronger guarantees>>
-|===
-
-.Four values that a receiver reads
-====
-The first four rows assume that the binding and every allocation provider of the route declare heap class `none`, so the route's class follows from the wire; the fifth row drops that assumption.
-Each row contrasts ownership, the value's heap use, the wire's decode class and the route's derived class, governed by <<req-ssr-wire-decoded-value-owned,owned decoded values>>, <<allocation-and-guarantees.adoc#guarantees,serialized allocation and guarantees>>, xref:../heap-claims-and-wire-boundary.adoc#sec-ssr-wire-heap-free-claims[heap-free wire claims], and xref:../../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-receive-view[native receive views].
-
-[cols="4,2,2,4",options="header"]
-|===
-| What a receiver reads | Owned? | Value owns heap storage? | Wire's class, and the route's derived class
-
-| A message whose fields all have a fixed size, decoded into its slot
-| Yes
-| No
-| Wire `none`, claimed by the wire and verified by the heap window; route `none` under the stated assumption
-
-| A message with strings or sequences in fixed-capacity storage inside the value
-| Yes
-| No
-| Wire `none`, claimed by the wire and verified by the heap window; route `none` under the stated assumption
-
-| A message with strings or sequences in growable storage
-| Yes
-| Yes
-| Wire allocation (Class 3), declared with its policy; route Class 3, admitted as ordinary ownership
-
-| A native value
-| No (borrowed view of the frame)
-| No
-| Wire `none`; route `none` on a native route under the stated assumption
-
-| A native value on a route whose binding's middleware allocates under a complete Class 2 permit
-| No (borrowed view of the frame)
-| No
-| Wire `none`; route Class 2, admitted by the binding's permit (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-class2-permit[permit attached]) and reported as Class 2, not `none`
-|===
-====
 

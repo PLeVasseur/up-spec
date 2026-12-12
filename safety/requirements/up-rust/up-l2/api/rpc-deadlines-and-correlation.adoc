@@ -24,11 +24,16 @@ Part of xref:README.adoc[up-rust SEooC requirements: up-l2/api].
 [[sec-rpc-deadlines-and-completion]]
 == Call deadlines, tenure completion and slot return
 
-Every RPC call carries a logical deadline equal to its request's positive TTL (<<req-ssr-peer-rpc-ends,RPC calls always end>>), completing with an error by that deadline when the server vanishes or never answers (<<req-ssr-peer-rpc-unanswered-call-ends-with-error,unanswered RPC calls fail with error by TTL>>) or earlier when an accepted failure answer or exact receiver count reports failure (<<req-ssr-peer-rpc-reported-failure,answered call failures resolve immediately upon wire acceptance>>, <<req-ssr-peer-rpc-reported-count-failure,receiver-count call failures resolve immediately without awaiting TTL>>). Completion ends the call's tenure immediately without waiting for deferred release (<<req-ssr-peer-rpc-tenure-ended,accepted responses end call tenure against later responses>>, <<req-ssr-peer-rpc-completion-no-release-wait,RPC call completion never awaits owned-resource release>>), while the slot returns to the table only after the tenure has ended and nothing that the slot itself holds is pending release (<<req-ssr-peer-rpc-slot-returned,call slots return once pending release clears>>), and storage pending release stays charged wherever it is, with the slot or with a release service (<<req-ssr-peer-rpc-release-storage-charged,call-owned storage stays charged until release completes>>).
+Every RPC call follows a single logical deadline and three distinct lifetime transitions:
 
-A vanished server cannot release its client resources, so the client needs its own expiration path and a reusable call slot.
+* *Deadline (`D = request creation time + request TTL`):* every RPC request carries a positive wall-clock TTL; a response accepted at or before `D` is timely, one accepted strictly after `D` is refused, and an unanswered call ends with an expiry error by `D` (<<req-ssr-peer-rpc-ends,RPC calls always end>>, <<req-ssr-peer-rpc-unanswered-call-ends-with-error,unanswered RPC calls fail with error by TTL>>). An accepted failure answer or an exact zero-receiver report resolves the call immediately without waiting out its TTL (<<req-ssr-peer-rpc-reported-failure,answered call failures resolve immediately upon wire acceptance>>, <<req-ssr-peer-rpc-reported-count-failure,receiver-count call failures resolve immediately without awaiting TTL>>).
+* *Boundary example:* a request created at 100 ms with a 10 ms TTL has deadline `D = 110 ms`. A response that passes its own TTL admission and completes the call at 110 ms succeeds even if the caller wakes at 115 ms; arrival at 109 ms followed by completion attempted at 111 ms is too late and ends as expired.
+* *Three separate slot and storage transitions:*
+  1. *Logical completion* ends call tenure immediately against later responses without waiting for deferred release (<<req-ssr-peer-rpc-tenure-ended,accepted responses end call tenure against later responses>>, <<req-ssr-peer-rpc-completion-no-release-wait,RPC call completion never awaits owned-resource release>>).
+  2. *Slot return* gives the slot back to the call table only when **all three** hold: tenure has ended, the call's lease has dropped, and nothing held by the slot awaits release (<<req-ssr-peer-rpc-slot-returned,call slots return once pending release clears>>).
+  3. *Storage accounting* keeps storage awaiting release charged within admitted route capacity—and ineligible for reuse—until release completes, whether the slot or a release service holds it (<<req-ssr-peer-rpc-release-storage-charged,call-owned storage stays charged until release completes>>).
 
-Waiting out the TTL of a call whose failure is already known would only delay the error.
+A vanished server cannot release its client resources, so the client needs its own expiration path and a reusable call slot. Waiting out the TTL of a call whose failure is already known would only delay the error.
 
 .Items in this group
 [cols="2,5",options="header"]
@@ -70,9 +75,9 @@ a|
 .RPC calls always end (`+req~ssr-peer-rpc-ends~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-ends~1",oft-title="RPC calls always end",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
-The element *MUST* give every RPC call a deadline: the TTL of its request, counted from when the request was created.
+The element *MUST* give every RPC call a deadline `D` equal to the request's creation time plus the request's positive TTL.
 An RPC request's TTL is greater than 0 (xref:../../../../../basics/uattributes.adoc[UAttributes], `+dsn~up-attributes-request-ttl~2+`), and what the element does with a request whose TTL is 0 is stated in xref:../../up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-rpc-ttl-zero-client[client refuses zero-TTL requests before sending], xref:../../up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-rpc-ttl-zero-client-ttl-named[client zero-TTL refusal names the TTL], xref:../../up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-rpc-ttl-zero-server[server refuses zero-TTL requests before decoding], xref:../../up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-rpc-ttl-zero-server-not-delivered[server delivers no zero-TTL request to the application], xref:../../up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-rpc-ttl-zero-counted[server counts refused zero-TTL RPC requests], and, for its answer at a server, in <<rpc-server-requests.adoc#req-ssr-peer-rpc-undecodable-answered,an undecodable request is answered>>.
-A response completes the call only where the element accepts it before that TTL has passed (xref:../../up-l1/runtime/allocation-waits-clocks-and-qos.adoc#req-ssr-deadline-late-refused[completion accepted after the deadline is refused]).
+A response completes the call only where its acceptance event falls at or before `D` (equality included; xref:../../up-l1/runtime/allocation-waits-clocks-and-qos.adoc#req-ssr-deadline-late-refused[completion accepted after the deadline is refused]).
 --
 
 [horizontal]
@@ -202,9 +207,9 @@ Holding a call's outcome until what the call owned is released would only delay 
 [.specitem,oft-sid="req~ssr-peer-rpc-slot-returned~1",oft-title="A call's slot returns to the table once the call's tenure has ended and the slot holds nothing whose release is pending",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 In this item, "the call" is an RPC call, as <<req-ssr-peer-rpc-ends,RPC calls always end>> introduces it, and "the call's slot" is the slot that the call holds in the call table.
-The element *MUST* return the call's slot to the table once the call's tenure has ended and the slot holds nothing whose release is pending or in progress.
-A live call that still awaits its first response keeps its slot even while the slot holds nothing pending, because its tenure has not ended.
-What has already passed to a release service no longer pins the slot; it stays charged wherever it is under <<req-ssr-peer-rpc-release-storage-charged,call-owned storage stays charged until release completes>>.
+The element *MUST* return the call's slot to the table once all three conditions hold: the call's tenure has ended, the call's lease has dropped (xref:../../up-l1/runtime/lease-drops.adoc#req-ssr-rpc-completion-no-slot-return[completing an RPC call keeps its slot]), and the slot holds nothing whose release is pending or in progress.
+A live call that still awaits its first response keeps its slot even while the slot holds nothing pending, because its tenure has not ended; a completed call whose lease is still live also keeps its slot until the lease drops.
+What has already passed to a release service no longer pins the slot once tenure has ended and the lease has dropped; that transferred storage keeps its own charge under <<req-ssr-peer-rpc-release-storage-charged,call-owned storage stays charged until release completes>>.
 What the slot holds is released under these rules:
 
 * A decoded response or a retained owner that the call held is released under these rules:
@@ -259,7 +264,7 @@ Verification:: test (<<case-dc12,DC12>>)
 .Admitted route capacity includes storage pending release (`+req~ssr-peer-rpc-release-storage-in-capacity~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-release-storage-in-capacity~1",oft-title="The route's admitted capacity covers storage pending release, with the slot or with a release service",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
-The element *MUST* hold the storage that holds what a call held, until its release completes (<<req-ssr-peer-rpc-slot-returned,call slots return once pending release clears>>), within the route's admitted capacity, whether it stays with the call's slot or has passed to a release service.
+The element *MUST* include storage awaiting release in the route's admitted capacity until its release completes (<<req-ssr-peer-rpc-slot-returned,call slots return once pending release clears>>), whether the call's slot or a release service holds it.
 --
 
 [horizontal]
@@ -279,8 +284,8 @@ For DC1–DC4, DC6–DC14, DCR1 and CT1–CT14 (there is no DC5; identifiers are
 | [[case-dc1]]DC1
 | test
 a|
-* Setup: Drive the clock that the call's deadline uses from a controllable test clock. Create the request at time t0 with TTL T, so the deadline is t0 + T. The acceptance event is the element's completion of the call with a response that its wire check accepted. In separate runs: (a) a response arrives at t0 + T − 2 ms and its wire check accepts it at t0 + T − 1 ms; (b) a response is accepted with its acceptance event exactly at t0 + T; (c) a response arrives at t0 + T − 1 ms but its wire check accepts it only at t0 + T + 1 ms; (d) a response first arrives at t0 + T + 1 ms. In every run, let the caller observe the outcome only later, at t0 + T + 5 ms.
-* Expect: (a) and (b) complete the call with the response, because an acceptance event that does not fall after the deadline is accepted; (c) and (d) do not complete it, and the call ends with its expiry. The late observation in every run changes no outcome. The response frame's own TTL plays no part in the call's outcome.
+* Setup: Drive the wall clock that the call's deadline uses from a controllable test clock. Create the request at time `t0` with positive TTL `T`, so the deadline is `D = t0 + T`. The acceptance event is the element's completion of the call with a response that its wire check accepted. In runs (a)–(d), ensure each response frame passes its own response TTL admission check (varying the response's own TTL while keeping it valid at arrival): (a) a response arrives at `t0 + T - 2 ms` and its wire check accepts it at `t0 + T - 1 ms`; (b) a response is accepted with its acceptance event exactly at `D` (`t0 + T`); (c) a response arrives at `t0 + T - 1 ms` but its wire check accepts it only at `t0 + T + 1 ms`; (d) a response first arrives at `t0 + T + 1 ms`. Add control (e): before `D`, deliver a response whose own response TTL has already expired at arrival so it fails response TTL admission while the call remains pending. In every run, let the caller observe the outcome only later, at `t0 + T + 5 ms`.
+* Expect: (a) and (b) complete the call with the response, because acceptance at or before `D` (equality included) is timely; (c) and (d) do not complete it, and the call ends with an expiry error. In (e), the expired response fails response admission and does not complete the call, which stays pending until a valid response or `D`. Late caller observation changes no outcome, and a valid response's own TTL never moves `D`.
 a|
 * <<req-ssr-peer-rpc-ends,RPC calls always end>>
 
@@ -288,7 +293,7 @@ a|
 | test
 a|
 * Setup: A call whose request the Streamer did not forward and did not answer.
-* Expect: still pending at its TTL, and ending then.
+* Expect: still pending until its TTL, ending at its TTL with an expiry error and returning no success.
 a|
 * <<req-ssr-peer-rpc-unanswered-call-ends-with-error,Unanswered RPC calls fail with error by TTL>>
 
@@ -357,8 +362,8 @@ a|
 | [[case-dc12]]DC12
 | test
 a|
-* Setup: A call ended by a response, by its TTL, by its cancellation, by a peer's failure and at once for want of a server, while what it owned is pending release, in two variants: what it owned stays with its slot, or has passed to a release service. Also a live call still awaiting its first response, whose slot holds nothing pending.
-* Expect: the storage is charged and not reused in both variants. With the slot variant the slot is returned only once nothing it holds is pending. With the release-service variant the slot is returned once the tenure has ended, while the transferred storage stays charged. The live call keeps its slot.
+* Setup: Across each call-ending path (accepted response, TTL expiry, cancellation, peer failure and immediate no-server failure), exercise four distinct slot-lifetime cases: (a) an empty completed call whose lease remains live, then drops; (b) a completed call whose lease has dropped while owned storage remains held by its slot awaiting release; (c) a completed call whose lease has dropped after owned storage has transferred to a release service; and (d) a live call still awaiting its first response whose slot holds nothing pending.
+* Expect: In (a), logical completion alone leaves the slot charged and unavailable for reuse while the lease stays live, and dropping the lease returns the slot once. In (b), the slot is not returned until slot-held release completes, and the storage remains charged and unreused until release completes. In (c), once tenure has ended and the lease has dropped, the slot returns to the table while the transferred storage keeps its separate charge and is not reused until the release service finishes. In (d), the live call keeps its slot.
 a|
 * <<req-ssr-peer-rpc-slot-returned,Call slots return once pending release clears>>
 * <<req-ssr-peer-rpc-release-storage-not-reused,Call-owned storage awaits release completion before reuse>>

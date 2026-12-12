@@ -41,13 +41,14 @@ Build the item's timing argument in three steps: stay inside the supported confi
 
 .Worked example: why an omitted protocol delay breaks an FTTI budget
 ====
-An ASIL B RPC client sends requests through a Streamer to a server. The item's FTTI is 100 ms and the request TTL is 50 ms. The assumed bounds are: the client's thread observes a call's end within 4 ms, the application reads the result within 5 ms, and the item's reaction takes 30 ms. Times are measured from the request's message ID.
+An ASIL B RPC client sends requests through a Streamer to a server. The item's FTTI is 100 ms and the request TTL is 50 ms. Times are measured from the request's creation, where the call's deadline starts (xref:../../../requirements/up-rust/up-l2/api/rpc-deadlines-and-correlation.adoc#req-ssr-peer-rpc-ends[RPC calls always end]), and the fault is assumed to occur at that same instant. The assumed bounds are three separate stages: from the call's deadline, the element ends the call and the client's thread observes the end within 4 ms; the application then reads the result within a further 5 ms; and the item's reaction takes a further 30 ms.
 
-* *Case 1, gate enabled, request corrupted on the forward path:* the request reaches the server, whose E2E wire refuses the corrupt request without an answer. The client learns nothing until the call's TTL ends it, which happens at the latest at 50 ms + 1 ms of TTL resolution (<<aou-seooc-allow-ttl-resolution,TTL resolution>>). It then observes the end within 4 ms (<<aou-seooc-allow-rpc-failure-observation,failure observation>>). The total is 51 + 4 + 5 + 30 = 90 ms, a margin of 10 ms.
+* *Case 1, gate enabled, request corrupted on the forward path:* the request reaches the server, whose E2E wire refuses the corrupt request without an answer. The client learns nothing until the call's deadline ends it, 50 ms after creation: the deadline is the request's TTL counted from creation, with no rounding allowance added, and a response accepted after it no longer completes the call. The client then observes the end within 4 ms (<<aou-seooc-allow-rpc-failure-observation,failure observation>>). The total is 50 + 4 + 5 + 30 = 89 ms, a margin of 11 ms.
 * *Case 2, gate closed before the request arrives:* the Streamer drops the request at admission, so it never reaches the server, and it gives the best-effort `+Unavailable+` answer (<<aou-seooc-allow-gated-route-rpc-client,RPC client gated-route view>>).
 ** *2a, the answer is accepted* (a client without the E2E wire, with the reverse route available): the call ends as soon as the answer arrives, well inside the budget.
-** *2b, no answer is accepted* (an E2E client refuses the unprotected answer, or the reverse route cannot carry it): the call ends at its TTL exactly as in case 1, so the total is again 90 ms (<<aou-seooc-allow-gated-e2e-rpc-ttl-end,gated E2E RPC TTL end>>).
-* *The omitted delay:* a budget that sums only nominal transport latency and compute, about 40 ms here, leaves out the 55 ms between the request and the observed end of a silent call. With it included, the worst case (cases 1 and 2b) fits inside 100 ms (<<aou-seooc-timing-bounds-fit-ftti,bounds fit FTTI>>). With a 70 ms TTL instead it would not (71 + 4 + 5 + 30 = 110 ms), and the budget or the design would have to change.
+** *2b, no answer is accepted* (an E2E client refuses the unprotected answer, or the reverse route cannot carry it): the call ends at its deadline exactly as in case 1, so the total is again 89 ms (<<aou-seooc-allow-gated-e2e-rpc-ttl-end,gated E2E RPC TTL end>>).
+* *The omitted delay:* a budget that sums only nominal transport latency and compute, about 40 ms here, leaves out the 54 ms between the request's creation and the observed end of a silent call. With it included, the worst case (cases 1 and 2b) fits inside 100 ms (<<aou-seooc-timing-bounds-fit-ftti,bounds fit FTTI>>). With a 70 ms TTL instead it would not (70 + 4 + 5 + 30 = 109 ms), and the budget or the design would have to change.
+* *Frame expiry is a different rule:* the extra millisecond of <<aou-seooc-allow-ttl-resolution,TTL resolution>> bounds when an expired frame is refused, measured from the time that its message ID records. It does not move a call's deadline, so it belongs in a separate budget line for routes whose reaction depends on frame expiry.
 ====
 
 === Supported configuration scheduling envelope
@@ -205,17 +206,19 @@ ASIL:: B
 --
 The integrator *SHALL* declare each route's deadline.
 
-In this item, declaring a route's deadline means recording, in the item's timing budget, the route's deadline decision, by route kind:
+In this item, declaring a route's deadline means recording, in the item's timing budget, the deadline decision for each of the route's receive endpoints:
 
-* a route on which the item relies on silence detection, and every detector route of the E2E wire, records a positive deadline, which its QoS declaration configures;
-* a route that needs no silence detection records that decision as an explicit `+event_only()+` in its QoS declaration, which configures no deadline;
-* no route records both.
+* every detector route of the E2E wire records a positive deadline, which its QoS declaration configures; `+event_only()+` is not a choice for it;
+* on any other receive endpoint, one on which the item relies on silence detection records a positive deadline, and one that needs no silence detection records that decision as an explicit `+event_only()+` in its QoS declaration, which configures no deadline;
+* no endpoint records both;
+* a route that only sends has no receive endpoint to monitor and needs no deadline.
 
-What setup checks of these choices, in each strict state, is stated in <<timing-watchdogs-and-monitors.adoc#aou-seooc-route-timing-declared,ASIL receive and E2E response deadline or event-only>> and <<e2e-senders-and-declarations.adoc#aou-seooc-e2e-detector-deadline,E2E detector routes declare a positive FTTI deadline>>.
+This record belongs to the item's timing budget. Whether setup admits the QoS declarations that it describes, in each strict state, is stated in <<timing-watchdogs-and-monitors.adoc#aou-seooc-route-timing-declared,ASIL non-detector and E2E response deadline or event-only>> and <<e2e-senders-and-declarations.adoc#aou-seooc-e2e-detector-deadline,E2E detector routes declare a positive FTTI deadline>>.
 --
 
 *Violation:*
 
+* A deadline decision missing from, or wrong in, the item's timing budget is *undetectable* by the element as a record; setup sees only the QoS declarations themselves, under the items linked above.
 * A reaction that misses the item's interval is *undetectable* by the element.
 * A route that declares a deadline and a reaction budget, where its detection bound exceeds that budget or no finite detection bound is established for it, and a declared servicing period longer than its transport's servicing bound, are *refused at setup* in the Enforce and Locked states, and reported as a forbidden finding in the Report state (xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-refused[Enforce state refuses over-budget detection bound] and xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-reported[Report state reports over-budget detection bound] and xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-finding-not-refused[Report state never refuses detection-bound finding]; xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-refused[Enforce and Locked refuse long servicing periods], xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-reported[Report state flags long servicing periods as forbidden] and xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-not-refused[Report state does not refuse long servicing periods]).
 
@@ -229,13 +232,17 @@ ASIL:: B
 The integrator *SHALL* declare each route's TTL.
 
 A TTL is a per-message attribute, and deadline monitoring belongs to a receive endpoint; neither is a single route setting (xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-settings-scope-definitions[per-message, per-route and per-endpoint QoS definitions]).
-Declaring a route's TTL therefore means recording, for the safety argument, the TTL values or bounds that the route's messages carry: one value where all its messages share it, or the shortest and longest where they differ, since the shortest bounds how soon a message can expire and the longest how long a stale one can still be delivered.
+Declaring a route's TTL therefore means recording, for the safety argument, the TTL values or bounds that the route's messages carry: whether a zero TTL can occur, and the shortest and longest positive TTL, if any.
+The shortest positive TTL gives the earliest nominal expiry, and the longest positive TTL bounds how long a stale message with a positive TTL can still be delivered.
+A message whose TTL is zero never expires (<<aou-seooc-allow-ttl-zero-never-expires,budget allows for zero TTL never expiring>>), so where zero can occur, no TTL bounds every stale delivery; where every message carries zero, nothing on the route expires.
+For example, a publish route whose messages carry 0, 10 and 50 ms records that zero occurs, 10 ms as the earliest nominal expiry and 50 ms as the bound only for its positive-TTL messages.
+On an RPC request route a zero TTL is no admissible value: it is refused, as that item states.
 --
 
 *Violation:*
 
+* A TTL value or bound missing from, or wrong in, the item's timing budget is *undetectable* by the element: the element judges each message by the TTL that the message carries, not by the budget's record.
 * A reaction that misses the item's interval is *undetectable* by the element.
-* A route that declares a deadline and a reaction budget, where its detection bound exceeds that budget or no finite detection bound is established for it, and a declared servicing period longer than its transport's servicing bound, are *refused at setup* in the Enforce and Locked states, and reported as a forbidden finding in the Report state (xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-refused[Enforce state refuses over-budget detection bound] and xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-reported[Report state reports over-budget detection bound] and xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-finding-not-refused[Report state never refuses detection-bound finding]; xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-refused[Enforce and Locked refuse long servicing periods], xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-reported[Report state flags long servicing periods as forbidden] and xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-not-refused[Report state does not refuse long servicing periods]).
 
 [horizontal]
 ASIL:: B
@@ -249,8 +256,8 @@ The integrator *SHALL* declare each route's wait timeouts.
 
 *Violation:*
 
+* A wait timeout missing from, or wrong in, the item's timing budget is *undetectable* by the element as a record: the element bounds each wait by the timeout configured for that wait, not by the budget's record, and neither the deadline monitor nor the servicing-period check inspects the record.
 * A reaction that misses the item's interval is *undetectable* by the element.
-* A route that declares a deadline and a reaction budget, where its detection bound exceeds that budget or no finite detection bound is established for it, and a declared servicing period longer than its transport's servicing bound, are *refused at setup* in the Enforce and Locked states, and reported as a forbidden finding in the Report state (xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-refused[Enforce state refuses over-budget detection bound] and xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-reported[Report state reports over-budget detection bound] and xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-finding-not-refused[Report state never refuses detection-bound finding]; xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-refused[Enforce and Locked refuse long servicing periods], xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-reported[Report state flags long servicing periods as forbidden] and xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-not-refused[Report state does not refuse long servicing periods]).
 
 [horizontal]
 ASIL:: B
@@ -265,7 +272,7 @@ The integrator *SHALL* declare the reaction budget that each route needs.
 *Violation:*
 
 * A reaction that misses the item's interval is *undetectable* by the element.
-* A route that declares a deadline and a reaction budget, where its detection bound exceeds that budget or no finite detection bound is established for it, and a declared servicing period longer than its transport's servicing bound, are *refused at setup* in the Enforce and Locked states, and reported as a forbidden finding in the Report state (xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-refused[Enforce state refuses over-budget detection bound] and xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-reported[Report state reports over-budget detection bound] and xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-finding-not-refused[Report state never refuses detection-bound finding]; xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-refused[Enforce and Locked refuse long servicing periods], xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-reported[Report state flags long servicing periods as forbidden] and xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-not-refused[Report state does not refuse long servicing periods]).
+* Where a route declares both a deadline and a reaction budget, setup compares the two, as stated under <<aou-seooc-route-deadline-declared,the integrator declares each route's deadline>>; a reaction budget that is missing or too generous for the item is *undetectable* by the element.
 
 [horizontal]
 ASIL:: B

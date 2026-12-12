@@ -14,7 +14,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 A forwarding route receives each frame on its ingress leg and forwards it to its egress leg while keeping payload bytes, payload presence (including zero-length payloads), and encoding identifiers unchanged—with no automatic negotiation, no transcoding, no intermediate staging, and at most one payload copy per hop.
-Serialized payloads are carried opaquely without requiring a decoder or inspecting payload bytes, A native frame held under the <<term-held-view-conditions,held-view conditions>> is read in place into a Zero-Copy egress; a native frame that crosses upward or from an unknown level is instead copied once, race-free, through a source-access mechanism (xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-single-direct-copy[upward or unknown crossing: at most one copy]). Either way setup checks that the ingress initialized-extent fact covers the egress requirement, without normalizing, zeroing, or re-encoding bytes.
+Serialized payloads are carried opaquely without requiring a decoder or inspecting payload bytes.
+For a native frame forwarded into a Zero-Copy egress, two questions are separate: how the source is read, and how the destination is filled.
+A native frame held under the <<term-held-view-conditions,held-view conditions>> is read in place, at its ingress address, and that read fills the egress slot with at most one copy; a native frame that crosses upward or from an unknown level is read through a source-access mechanism instead and copied once, race-free, into the slot (xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-single-direct-copy[upward or unknown crossing: at most one copy]).
+Either way setup checks that the ingress initialized-extent fact covers the egress requirement, without normalizing, zeroing, or re-encoding bytes.
 
 Part of xref:README.adoc[uP-L2: uStreamer].
 
@@ -23,29 +26,21 @@ Part of xref:README.adoc[uP-L2: uStreamer].
 
 .Streamer forwarding route pipeline
 [#streamer-route-pipeline]
-[mermaid]
-ifdef::env-github[[source,mermaid]]
-----
-flowchart LR
-    SETUP["Setup: exact source addresses, exact physical service on each Zero-Copy leg, QoS of both legs checked"] -->|activation| CAP
-    CAP{"Egress capacity available before take?"} -->|yes| ING
-    CAP -->|no| PARK{"Room in the route's retained budget?"}
-    PARK -->|yes| PK["Frame parked; resent while the gate is enabled and before expiry"]
-    PARK -->|no| OV["Egress overflow policy applied, every drop counted, ingress not blocked beyond its route budget"]
-    ING["Ingress binding takes a frame"] --> GATE{"Route gate enabled?"}
-    GATE -->|no| X0["Dropped at admission and counted"]
-    GATE -->|yes| RSV{"Address reserved by a route?"}
-    RSV -->|no| X1["Refused and counted"]
-    RSV -->|yes| CHK{"Per-frame checks: egress leg limits, token length, positive TTL, encoding filter, named native representation"}
-    CHK -->|fails| X2["Refused, counted once on its route under the cause that names the check"]
-    CHK -->|passes| MD{"Egress metadata reusable?"}
-    MD -->|yes| RC{"Reuse the bytes or convert them"}
-    RC --> PL
-    MD -->|no| CV{"Specified conversion?"}
-    CV -->|yes| PL
-    CV -->|no| X3["Refused, cause named"]
-    PL["Payload: bytes and encoding identifier unchanged, no transcoding, at most one copy per hop"] --> EGR["Egress binding sends the frame"]
-----
+====
+After setup has checked exact source addresses, the exact physical service on each Zero-Copy leg and the QoS of both legs, and after activation, one frame on a route goes through these logical steps.
+The numbers show what each step depends on, not a mandated order of the individual checks within a step.
+
+. *Capacity before take.* The Streamer checks egress capacity before it takes a frame from the ingress (<<egress-metadata-and-invariants.adoc#req-up-streamer-capacity-before-take,capacity before take>>), and never lets a full egress block the ingress beyond the route's declared budget (<<egress-metadata-and-invariants.adoc#req-up-streamer-no-ingress-block,no ingress block>>).
+. *Route identification and admission.* A frame from an address that no route reserved belongs to no route: it is refused and counted Streamer-wide (<<route-config-and-safety.adoc#req-up-streamer-config-unreserved-refused,unreserved address refused>>). A frame on a route whose gate is not enabled is dropped at admission and counted (<<workers-and-route-gates.adoc#req-up-streamer-gated-frames-dropped,dropped at admission>>). Only an admitted frame of an identified route has a route budget to be parked in.
+. *Per-frame checks.* Egress leg limits, token length, envelope representability, a positive TTL, the encoding filter and a named native representation. A failing frame is refused and counted once on its route (<<per-frame-checks-and-filters.adoc#sec-per-frame-checks-and-refusal-counting,per-frame checks>>).
+. *Metadata.* Eligible metadata is reused or converted; for ineligible metadata the Streamer applies a specified conversion, or refuses the frame under a named cause only where no specified conversion exists (<<egress-metadata-and-invariants.adoc#sec-egress-metadata-handling,egress metadata>>).
+. *Payload and send.* Payload bytes and encoding identifier stay unchanged, with no transcoding and at most one copy per hop, and the egress binding sends the frame.
+
+Two branches leave this path:
+
+* *No egress capacity (found by the check of step 1).* The Streamer parks a frame only after step 2 has identified its route and admitted it, and only within that route's retained budget (<<egress-metadata-and-invariants.adoc#req-up-streamer-park-within-budget,park within budget>>), or, beyond that budget, applies the egress route's overflow policy and counts every drop (<<egress-metadata-and-invariants.adoc#req-up-streamer-overflow-policy,overflow policy>>). A parked frame is resent only while its route's gate stays enabled, before its TTL expires and within the per-hop retry bound (<<loss-accounting-and-rpc-errors.adoc#sec-loss-accounting-and-bounded-retry,bounded parked retry>>); when the gate closes, every parked frame is counted as dropped.
+* *Failed send.* A transient failure parks the frame for a resend where the budget has room; otherwise the frame is discarded and counted under the send-failure cause (<<loss-accounting-and-rpc-errors.adoc#req-up-streamer-discard-only-listed,listed discard causes>>).
+====
 
 [[sec-forwarding-routes-and-byte-identity]]
 === Forwarding route definitions, byte identity, and single-copy forwarding
@@ -55,22 +50,22 @@ The first item defines forwarding routes, their legs, hops, and the forwarder ro
 .Byte-identity and single-copy forwarding contract
 [cols="2,3,3",options="header"]
 |===
-| Forwarding case | Required Streamer & primitive behavior | Rules
+| Forwarding case | Required behavior, by actor | Rules
 
 | Vocabulary & roles
-| Defines forwarding route, ingress/egress legs, Zero-Copy vs byte-only egress, hop, and forwarder role (traced as documentation-only `uman` definition).
+| Both actors (definitions only). Defines forwarding route, ingress/egress legs, Zero-Copy vs byte-only egress, hop, and forwarder role (traced as documentation-only `uman` definition).
 | <<req-up-streamer-carrier-route,Forwarding route definitions>>
 
 | Byte & identifier identity
-| Preserves payload bytes and encoding identifiers unchanged across every hop; performs no automatic negotiation and no transcoding.
+| The Streamer, on its own routes: preserves payload bytes and encoding identifiers unchanged across every hop; performs no automatic negotiation and no transcoding. These four links are Streamer-only items.
 | <<req-up-streamer-byte-identity,Bytes unchanged>>, <<req-up-streamer-identifier-identity,IDs unchanged>>, <<req-up-streamer-no-automatic-negotiation,No negotiation>>, <<req-up-streamer-no-transcoding,No transcoding>>
 
 | Serialized input -> byte-only egress
-| Zero intermediate staging: passes ingress bytes directly at their arrival address.
+| The Streamer and the forwarding primitives, each for its own part: zero intermediate staging; ingress bytes passed directly at their arrival address.
 | <<req-up-streamer-carrier-one-payload-copy,At most one copy>>, <<req-up-streamer-carrier-no-staging,Streamer no staging>>, <<req-up-streamer-carrier-byte-egress-direct,Streamer direct pass>>, <<req-up-streamer-carrier-element-no-staging,Primitives no staging>>, <<req-up-streamer-carrier-element-byte-egress-direct,Primitives direct pass>>
 
 | Serialized input -> Zero-Copy egress
-| Single opaque copy directly into the egress slot—at most once, nowhere outside the slot, and zero intermediate staging.
+| The Streamer and the forwarding primitives, each for its own part: a single opaque copy directly into the egress slot—at most once, nowhere outside the slot, and zero intermediate staging.
 | <<req-up-streamer-carrier-lending-copy-into-loan,Streamer slot copy>>, <<req-up-streamer-carrier-lending-copy-once,Streamer copy once>>, <<req-up-streamer-carrier-lending-no-other-copy,Streamer slot only>>, <<req-up-streamer-carrier-element-lending-copy-into-loan,Primitives slot copy>>, <<req-up-streamer-carrier-element-lending-copy-once,Primitives copy once>>, <<req-up-streamer-carrier-element-lending-no-other-copy,Primitives slot only>>
 |===
 
@@ -674,7 +669,12 @@ Verification:: test (<<case-nf1,NF1>>)
 * agreed type layout, ABI, alignment and initialized validity;
 * only where the ports of the route's binding write shared state both ways: the egress's level equal to the service's recorded level.
 
-Both actors' in-place rules below refer to this list. A frame that fails it, such as one crossing upward or from an unknown level, takes the copy path of the setup extent check.
+Both actors' in-place rules below refer to this list. Failing it selects nothing by itself; what happens depends on which condition fails:
+
+* *Writer below the egress's level or at an unknown level* (an upward or unknown-level crossing, xref:../../up-l1/wires/native/in-place-and-bounds.adoc#def-p1-neutral-integrity-level[integrity level and upward crossing]): the frame takes the separately admitted single-copy path of xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-single-direct-copy[upward or unknown crossing: at most one copy], subject to that path's own source-access and xref:../../up-l1/wires/native/in-place-and-bounds.adoc#sec-native-in-place-copies[copy-route admission and validation] prerequisites, and to the setup extent check below.
+* *Any other condition* (expired storage tenure, no synchronization against concurrent writes, or disagreeing type layout, ABI, alignment or initialized validity): a byte copy does not repair it, because a copy establishes neither a valid source nor a compatible representation. The frame is neither read in place nor copied under these items; whether the route is admitted at all is decided by the native validation prerequisites linked above.
+
+For example, a frame written at the egress's own level by a writer whose ABI disagrees with the egress's is not an upward crossing: it fails the fourth condition, and copying its bytes would only move an incompatible representation, so it takes neither path.
 
 [[req-up-streamer-carrier-native-held-in-place]]
 .Forwarder reads held native frame in place (`+req~up-streamer-carrier-native-held-in-place~1+`)
@@ -909,7 +909,8 @@ a|
 a|
 On a route of the Streamer:
 
-* A held native frame forwarded from an ingress whose delivered-initialized extent covers the outer extent into an egress of the iceoryx2 profile: the route admitted at setup; one copy of the outer extent into the egress's slot; the egress binding's complement written; the frame published.
+* A held native frame forwarded from an ingress whose delivered-initialized extent covers the outer extent into an egress of the iceoryx2 profile, with the ingress view's address and lifetime traced and every read of payload bytes recorded with its source address. Pass when: the route is admitted at setup; the only read of the payload is at the ingress view's address while the view is live; that read is the source of the single write of the outer extent into the egress's slot (the one copy that fills the destination); the egress binding's complement is written; and the frame is published.
+* A control that first copies the payload into a staging buffer and then from there into the slot: fails, because the egress write's source is not the ingress view's address.
 | <<req-up-streamer-carrier-native-held-in-place,Forwarder reads held native frame in place>>
 
 | [[case-nf3]]NF3
@@ -917,7 +918,8 @@ On a route of the Streamer:
 a|
 On a forwarding route (both on a route of the Streamer and on a forwarding route that the Language Library's forwarding primitives carry without the Streamer):
 
-* A held native frame forwarded from an ingress whose delivered-initialized extent covers the outer extent into an egress of the iceoryx2 profile: the route admitted at setup; one copy of the outer extent into the egress's slot; the egress binding's complement written; the frame published.
+* A held native frame forwarded from an ingress whose delivered-initialized extent covers the outer extent into an egress of the iceoryx2 profile, with the ingress view's address and lifetime traced and every read of payload bytes recorded with its source address. Pass when: the route is admitted at setup; the only read of the payload is at the ingress view's address while the view is live; that read is the source of the single write of the outer extent into the egress's slot; the egress binding's complement is written; and the frame is published.
+* A control that first copies the payload into a staging buffer and then from there into the slot: fails, because the egress write's source is not the ingress view's address.
 | <<req-up-streamer-carrier-element-native-held-in-place,Forwarding primitives read held native frames in place>>
 
 | [[case-nf4]]NF4

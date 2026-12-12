@@ -12,8 +12,9 @@
 // SPDX-FileType: DOCUMENTATION
 // SPDX-License-Identifier: Apache-2.0
 
-Each protected sending role owns an exclusive, non-cloneable E2E value holding one 48-bit sending counter (starting at `0`, never wrapping, guarded by a non-blocking try-lock) and one 80-bit incarnation (48-bit start value followed by 32-bit initialization entropy).
-RPC server E2E values echo client counters and incarnations rather than reading a start value or entropy, while every sending role's derivation tuple is fixed at setup (excluding per-call RPC response reply-to sinks and optional Publish sinks).
+Each of the three sequence-originating sending roles (a publisher, a notifier, and an RPC client on its request route) owns an exclusive, non-cloneable E2E value holding one 48-bit sending counter (starting at `0`, never wrapping, guarded by a non-blocking try-lock) and one 80-bit incarnation (48-bit start value followed by 32-bit initialization entropy).
+An echo-only RPC server originates neither: its E2E value echoes each request's counter and incarnation and reads no start value or entropy.
+Every sending role's derivation tuple is fixed at setup (excluding per-call RPC response reply-to sinks and optional Publish sinks).
 
 Part of xref:README.adoc[E2E wire safety requirements].
 
@@ -135,7 +136,8 @@ Verification:: compile-fail (<<case-ss3,SS3>>)
 
 === Counter lifecycle, consumption boundary, and try-lock
 
-A sending counter advances only when an encode crosses the consumption boundary inside the try-lock: pre-consumption refusals leave the counter untouched, whereas post-consumption failures consume that sequence number so the receiver observes one lost frame.
+A sending counter advances only when an encode crosses the consumption boundary inside the try-lock: pre-consumption refusals leave the counter untouched, whereas post-consumption failures consume that counter value so that it is never reused.
+The sender's advance is independent of delivery. A consumed counter whose frame never arrives is a missing counter at the receiver: it opens a gap and counts as pending once a later frame from the same incarnation skips it, and counts as lost only once the receiver's window passes it or the reference incarnation changes; a missing tail with no later frame is not counted (<<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>, <<diagnostic-figures.adoc#req-ssr-e2e-figures-pending,E2E wire tracks pending-frame figures per declared sender>>).
 
 .Sending-counter consumption boundary and state transitions
 [cols="2,2,2,2,2",options="header"]
@@ -162,9 +164,9 @@ A sending counter advances only when an encode crosses the consumption boundary 
 
 | In-encoder failure after counter consumption, or post-encode transmission failure / retry
 | After consumption
-| Remains advanced (`c + 1`); next encode uses `c + 1`
-| One lost frame at counter `c`
-| <<req-ssr-e2e-counter-per-encode,Counter advances per encode>>
+| Remains advanced (`c + 1`). Where `c + 1 < 2^48`, the next encode uses `c + 1`; where `c` was `2^48 - 1`, the counter is now exhausted and the next encode is refused by name without emitting a frame
+| Counter `c` is missing at the receiver: pending, with one gap, once a later frame skips it; lost once the window passes it or the reference changes; uncounted if no later frame follows
+| <<req-ssr-e2e-counter-per-encode,Counter advances per encode>>; <<req-ssr-e2e-counter-limit-refused,encode at limit refused>>
 |===
 
 [[req-ssr-e2e-counter-starts-zero]]
@@ -293,9 +295,11 @@ Verification:: test (<<case-ss10,SS10>>)
 
 [[req-ssr-e2e-counter-per-encode]]
 .E2E counter advances by one on each encode (`+req~ssr-e2e-counter-per-encode~1+`)
-[.specitem,oft-sid="req~ssr-e2e-counter-per-encode~1",oft-title="The E2E counter advances by one per encode, so a failed or retried send shows at the receiver as one lost frame",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+[.specitem,oft-sid="req~ssr-e2e-counter-per-encode~1",oft-title="The E2E counter advances by one per consumed encode, so a failed or retried send never reuses a counter value",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
 --
-Once an encode of a sequence-originating E2E value acquires the try-lock and passes the `< 2^48` limit check (<<req-ssr-e2e-concurrent-encode-no-counter-advance,refused overlapping encodes never advance the E2E counter>>, <<req-ssr-e2e-counter-limit-refused,an encode at 2^48^ is refused>>), the E2E wire *MUST* consume that counter and advance the E2E value's counter by one (leaving it at the exhausted `2^48` state in the two 32-bit halves after encoding `2^48 - 1`), so any in-encoder failure after counter consumption or any post-encode send failure or retry shows at the receiver as one lost frame.
+Once an encode of a sequence-originating E2E value acquires the try-lock and passes the `< 2^48` limit check (<<req-ssr-e2e-concurrent-encode-no-counter-advance,refused overlapping encodes never advance the E2E counter>>, <<req-ssr-e2e-counter-limit-refused,an encode at 2^48^ is refused>>), the E2E wire *MUST* consume that counter and advance the E2E value's counter by one (leaving it at the exhausted `2^48` state in the two 32-bit halves after encoding `2^48 - 1`), so that a counter value consumed by an encode that fails in the encoder after consumption, or whose send fails or is retried, is never reused.
+
+The advance is independent of delivery: the receiver sees such a consumed counter as missing, which its figures show as pending and as a gap once a later frame skips it, and as lost only once its window passes the counter or the reference incarnation changes (<<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>).
 --
 
 [horizontal]
@@ -420,7 +424,7 @@ Verification:: test (<<case-ssc1,SSC1>>)
 [.specitem,oft-sid="req~ssr-e2e-server-no-start-value~1",oft-title="An RPC server's E2E value reads no start value",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
 --
 *RPC servers.*
-An RPC server's E2E value *MUST NOT* read a start value: its responses echo their requests' counters and incarnations (<<rpc-method-headers.adoc#req-ssr-e2e-rpc-echo,E2E RPC routes use the method header>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-server-id,E2E responses carry the server data ID>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-source-id-echoed,E2E responses echo request ID as Source ID>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-counter-echoed,E2E responses echo the request counter>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-incarnation-echoed,E2E responses echo the request incarnation>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-type,E2E responses carry message type response>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-result,E2E responses carry the response result>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-commstatus,E2E responses carry the response commstatus code>> and <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-coverage,E2E response CRC covers type, result, and commstatus>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-result,E2E response CRC covers the response result>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-commstatus,E2E response CRC covers the response commstatus code>>).
+An RPC server's E2E value *MUST NOT* read a start value: its responses echo their requests' counters and incarnations (<<rpc-method-headers.adoc#req-ssr-e2e-rpc-echo,E2E RPC routes use the method header>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-server-id,E2E responses carry the server data ID>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-source-id-echoed,Responses echo request data ID as Source ID>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-counter-echoed,E2E responses echo the request counter>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-incarnation-echoed,E2E responses echo the request incarnation>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-type,E2E responses carry message type response>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-result,E2E responses carry the response result>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-commstatus,E2E responses carry the response commstatus code>> and <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-coverage,E2E response CRC covers type, result, and commstatus>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-result,E2E response CRC covers the response result>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-commstatus,E2E response CRC covers the response commstatus code>>).
 --
 
 [horizontal]
@@ -433,7 +437,7 @@ Verification:: test (<<case-ss15,SS15>>)
 [.specitem,oft-sid="req~ssr-e2e-server-no-entropy~1",oft-title="An RPC server's E2E value reads no entropy",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
 --
 *RPC servers.*
-An RPC server's E2E value *MUST NOT* read entropy: its responses echo their requests' counters and incarnations (<<rpc-method-headers.adoc#req-ssr-e2e-rpc-echo,E2E RPC routes use the method header>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-server-id,E2E responses carry the server data ID>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-source-id-echoed,E2E responses echo request ID as Source ID>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-counter-echoed,E2E responses echo the request counter>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-incarnation-echoed,E2E responses echo the request incarnation>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-type,E2E responses carry message type response>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-result,E2E responses carry the response result>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-commstatus,E2E responses carry the response commstatus code>> and <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-coverage,E2E response CRC covers type, result, and commstatus>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-result,E2E response CRC covers the response result>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-commstatus,E2E response CRC covers the response commstatus code>>).
+An RPC server's E2E value *MUST NOT* read entropy: its responses echo their requests' counters and incarnations (<<rpc-method-headers.adoc#req-ssr-e2e-rpc-echo,E2E RPC routes use the method header>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-server-id,E2E responses carry the server data ID>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-source-id-echoed,Responses echo request data ID as Source ID>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-counter-echoed,E2E responses echo the request counter>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-incarnation-echoed,E2E responses echo the request incarnation>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-type,E2E responses carry message type response>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-result,E2E responses carry the response result>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-commstatus,E2E responses carry the response commstatus code>> and <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-coverage,E2E response CRC covers type, result, and commstatus>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-result,E2E response CRC covers the response result>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-commstatus,E2E response CRC covers the response commstatus code>>).
 --
 
 [horizontal]
@@ -448,7 +452,7 @@ Verification:: test (<<case-ss16,SS16>>)
 [.specitem,oft-sid="req~ssr-e2e-tuple-fixed~1",oft-title="The element refuses at setup a route that selects or proposes the E2E wire for a sending role whose derivation tuple is not fixed",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
 --
 *A tuple fixed at setup.*
-At setup, the element *MUST* refuse a route, or a setup attempt for a route, that selects or proposes the E2E wire for a sending role for which an input of the sending role's derivation tuple (as <<data-id-derivation.adoc#req-ssr-e2e-data-id,one data ID per sender and route>> and <<data-id-derivation.adoc#req-ssr-e2e-data-id-one-function,Sender data IDs derive from one four-input function>> give it for the role's kind of message) would be chosen for each message.
+At setup, the element *MUST* refuse a route, or a setup attempt for a route, that selects or proposes the E2E wire for a sending role for which an input of the sending role's derivation tuple (as <<data-id-derivation.adoc#req-ssr-e2e-data-id,one data ID per sender and route>> and <<data-id-derivation.adoc#req-ssr-e2e-data-id-one-function,Data IDs use four components plus explicit locality>> give it for the role's kind of message) would be chosen for each message.
 The fixed sink is such an input for a notification and an RPC request only; a response's sink, which is the caller's reply-to address, and the optional sink of a published message are not such inputs (<<req-ssr-e2e-tuple-response-sink-not-refused,response caller reply-to sinks avoid unfixed-tuple refusals>> and <<req-ssr-e2e-tuple-publish-sink-not-refused,a publisher's optional sink causes no unfixed-tuple refusal>>).
 --
 
@@ -491,7 +495,7 @@ Verification:: test (<<case-ss18,SS18>>)
 [.specitem,oft-sid="req~ssr-e2e-tuple-inputs-fixed-at-setup~1",oft-title="Each input of a sending role's derivation tuple is fixed at setup for the route",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
 --
 *A tuple fixed at setup.*
-For a sending role on a route that selects the E2E wire, the element *MUST* fix each input of the sending role's derivation tuple (<<data-id-derivation.adoc#req-ssr-e2e-data-id,one data ID per sender and route>> and <<data-id-derivation.adoc#req-ssr-e2e-data-id-one-function,Sender data IDs derive from one four-input function>>) at setup for the route.
+For a sending role on a route that selects the E2E wire, the element *MUST* fix each input of the sending role's derivation tuple (<<data-id-derivation.adoc#req-ssr-e2e-data-id,one data ID per sender and route>> and <<data-id-derivation.adoc#req-ssr-e2e-data-id-one-function,Data IDs use four components plus explicit locality>>) at setup for the route.
 --
 
 [horizontal]
@@ -530,7 +534,7 @@ Verification:: test (<<case-ss17,SS17>>)
 [.specitem,oft-sid="req~ssr-e2e-tuple-unfixed-no-e2e~1",oft-title="A sending role whose derivation tuple is not fixed at setup selects no E2E wire",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
 --
 *A tuple fixed at setup.*
-A sending role for which an input of its derivation tuple (as defined for the role's kind of message in <<data-id-derivation.adoc#req-ssr-e2e-data-id,one data ID per sender and route>> and <<data-id-derivation.adoc#req-ssr-e2e-data-id-one-function,Sender data IDs derive from one four-input function>>) would be chosen for each message *MUST NOT* select the E2E wire for that route.
+A sending role for which an input of its derivation tuple (as defined for the role's kind of message in <<data-id-derivation.adoc#req-ssr-e2e-data-id,one data ID per sender and route>> and <<data-id-derivation.adoc#req-ssr-e2e-data-id-one-function,Data IDs use four components plus explicit locality>>) would be chosen for each message *MUST NOT* select the E2E wire for that route.
 --
 
 [horizontal]
@@ -539,7 +543,7 @@ Allocated to:: the element, for refusing at setup a route whose sending role's d
 Verification:: test (<<case-ss19,SS19>>, <<case-ss20,SS20>>)
 
 *Related requirements (non-normative cross-references).*
-Setup-time fixing of each derivation-tuple input is governed by <<req-ssr-e2e-tuple-inputs-fixed-at-setup,sending-role derivation tuple inputs fix at setup>>; setup refusal of an unfixed-tuple route is governed by <<req-ssr-e2e-tuple-fixed,E2E sending roles without fixed tuples fail setup>>; and non-refusal of an RPC response's caller reply-to sink and a published message's optional sink (neither of which is a fixed-sink derivation input under <<data-id-derivation.adoc#req-ssr-e2e-data-id-one-function,Sender data IDs derive from one four-input function>>) is governed by <<req-ssr-e2e-tuple-response-sink-not-refused,response caller reply-to sinks avoid unfixed-tuple refusals>> and <<req-ssr-e2e-tuple-publish-sink-not-refused,a publisher's optional sink causes no unfixed-tuple refusal>>.
+Setup-time fixing of each derivation-tuple input is governed by <<req-ssr-e2e-tuple-inputs-fixed-at-setup,sending-role derivation tuple inputs fix at setup>>; setup refusal of an unfixed-tuple route is governed by <<req-ssr-e2e-tuple-fixed,E2E sending roles without fixed tuples fail setup>>; and non-refusal of an RPC response's caller reply-to sink and a published message's optional sink (neither of which is a fixed-sink derivation input under <<data-id-derivation.adoc#req-ssr-e2e-data-id-one-function,Data IDs use four components plus explicit locality>>) is governed by <<req-ssr-e2e-tuple-response-sink-not-refused,response caller reply-to sinks avoid unfixed-tuple refusals>> and <<req-ssr-e2e-tuple-publish-sink-not-refused,a publisher's optional sink causes no unfixed-tuple refusal>>.
 
 [[req-ssr-e2e-tuple-refusal-named]]
 .Unfixed E2E sending-tuple setup refusals are named (`+req~ssr-e2e-tuple-refusal-named~1+`)
@@ -638,8 +642,9 @@ a|
 | test
 a|
 * Test both sides of the counter-consumption boundary:
-** *Post-consumption in-encoder failure:* inject an inner-wire or storage failure after counter consumption on encode `c`, then encode again; expect the subsequent frame's counter to be `c + 1` so the receiver observes one lost frame.
-** *Post-encode transmission failure and retry:* complete encoding at counter `k`, fail transmission, and retry with a new encode; expect the retried frame's counter to be `k + 1` and the receiver to observe one lost frame.
+** *Post-consumption in-encoder failure:* with the receiver at a clean window whose highest delivered counter is `4`, inject an inner-wire or storage failure after counter consumption on encode `5`, then encode again; expect the next frame to carry counter `6`. On its delivery expect `gaps` `+1`, `pending` `1` and `lost` unchanged; then deliver `7` through `69` without `5`, and expect `lost` to increase by `1` when counter `5` leaves the window.
+** *Post-encode transmission failure and retry:* complete encoding at counter `k`, fail transmission, and retry with a new encode; expect the retried frame to carry counter `k + 1`, never `k` again.
+** *Failure at the last usable value:* set the counter to `2^48 - 1`, inject a failure after consumption, and expect the next encode to be refused by name as at the limit, with no frame emitted.
 ** *Pre-consumption refusal control:* trigger an overlapping encode (<<case-ss10,SS10>>) and a `2^48` limit refusal (<<case-ss9,SS9>>); confirm neither advances or wraps the counter.
 a|
 * <<req-ssr-e2e-counter-per-encode,E2E counter advances by one on each encode>>
@@ -654,7 +659,10 @@ a|
 | [[case-ss13]]SS13
 | test
 a|
-* Attempt to construct a non-server E2E value when the wall clock returns unreadable and again when the entropy source fails; expect construction refusal in both cases.
+* *Wall-clock start:* For a non-server E2E value whose deployment data selects the wall-clock start (for example a publisher, outside the strict ASIL RPC client restriction), make the wall clock unreadable; expect construction refusal.
+* *Integrator start:* For a strict-mode ASIL RPC client, whose start comes from a configured persistent integrator source, make that source unreadable; expect construction refusal.
+* *Entropy:* For a non-server E2E value with a readable start, make the entropy source fail; expect construction refusal.
+* *Positive control:* For a value whose deployment data selects an integrator-supplied start that is readable, make the unselected wall clock fail; expect construction to succeed.
 a|
 * <<req-ssr-e2e-construction-unreadable-refused,E2E construction fails without readable start or entropy>>
 

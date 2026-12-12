@@ -14,6 +14,7 @@
 
 Because E2E receiving judgment state is wider than a single atomic word, for stateful non-response reception (topics, notifications, and RPC request routes) the E2E wire keeps exactly one fixed-size slot per declared data ID inside caller-provided storage and updates its judgment fields strictly behind a non-blocking try-lock.
 Each slot separates its lock-protected judgment fields from independently atomic per-sender diagnostic figures in the same storage: arriving frames that find a slot held fail immediately as `contended` without blocking or corrupting judgment state, atomically incrementing the `contended` figure directly on the losing decode path so readers observe it even before the lock holder releases the slot.
+Before any slot is selected or locked, the wire refuses a corrupt frame, an undeclared data ID or an identity mismatch, so those refusals touch no slot lock (<<case-rs11,RS11>>).
 The E2E wire accepts no route context beyond the expected data ID (evaluating judgments strictly from its closed input set—including the outer `commstatus` passed alongside a client response for status comparison—and evaluating native shape selection from composition constants plus frame bytes), while RPC clients maintain zero receiving slots because responses validate directly against call tags.
 
 Part of xref:README.adoc[E2E wire safety requirements].
@@ -176,6 +177,7 @@ Verification:: test (<<case-rs6,RS6>>, <<case-rs7,RS7>>)
 [.specitem,oft-sid="req~ssr-e2e-contended-counted~1",oft-title="A frame that finds its slot held is counted as contended",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
 The E2E wire *MUST* atomically increment the sender's `contended` refusal figure directly on the losing decode path without taking the slot lock whenever a frame finds its slot held, making the increment visible to lock-free figure readers even before the lock holder releases the slot.
+The increment is the figure's saturating update (<<diagnostic-figures.adoc#req-ssr-e2e-figures-saturating,E2E figures saturate at 2^32 minus 1>>): at `2^32 - 1` the figure stays at its maximum.
 --
 
 [horizontal]
@@ -216,7 +218,7 @@ A split into a verify step and a commit step would either hold the slot's lock a
 
 [[req-ssr-e2e-judges-closed-input-set]]
 .E2E judgment uses only its closed input set (`+req~ssr-e2e-judges-closed-input-set~1+`)
-[.specitem,oft-sid="req~ssr-e2e-judges-closed-input-set~1",oft-title="The E2E wire bases its frame judgment on no input other than the frame bytes and length, the expected data ID, its own state and a client response's call tag",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+[.specitem,oft-sid="req~ssr-e2e-judges-closed-input-set~1",oft-title="The E2E wire bases its frame judgment on no input outside its closed input set: frame bytes and length, expected data ID, own state with any composition constants, and a client response's call tag and outer commstatus",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
 The E2E wire *MUST NOT* base its frame judgment on any input other than the acquired frame payload bytes and their declared length `P`, the expected data ID given to the E2E wire (<<req-ssr-e2e-no-route-context,E2E wire takes no route context beyond ID>>), its own state (together with the native protection composition's constants where applicable under <<req-ssr-e2e-constants-selector,E2E wire evaluates shape selectors from composition constants>>), and — for a response at a client — the call's tag and the response frame's outer `commstatus` passed alongside it for status-agreement verification (<<rpc-method-headers.adoc#req-ssr-e2e-client-acceptance,E2E client accepts responses meeting all acceptance conditions>> and <<rpc-method-headers.adoc#req-ssr-e2e-client-refuses-other,E2E client refuses responses failing any acceptance condition>>).
 --
@@ -279,8 +281,8 @@ a|
 * *Artifact:* Receiving-slot storage types, E2E receive entry-point signatures, shape-selector inputs, and RPC client receive paths.
 * *Accept when:*
 ** stateful non-response reception (topics, notifications, RPC requests) allocates *exactly one* fixed-size slot per declared data ID in caller-provided storage (rejecting both 0 and >1 slots per declared ID), while RPC clients allocate *zero* receiving slots and validate responses strictly against call tags (with no per-sender window/replay figures);
-** no route context beyond the expected data ID reaches the E2E wire, and frame judgments read strictly from the closed input set (acquired frame payload bytes, declared length `P`, expected data ID, wire state, composition constants, and for client responses the call tag and outer `commstatus` passed alongside it); and
-** native shape selection evaluates solely from composition constants `(E, H, N, A)`, declared length `P`, and—when `P = E = H` on a response route—the `(result, status)` fields in the frame's bytes (never caller-supplied branch choices), distinguishing identical-extent pairs such as `NR2` vs `NR4`/`NR6`.
+** no route context beyond the expected data ID reaches the E2E wire, and frame judgments read strictly from the closed input set (acquired frame payload bytes, declared length `P` (the payload length in the frame's physical header; `H` is the header extent, `I` the inner offset and `E` the Value outer extent, as defined in <<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>), expected data ID, wire state, composition constants, and for client responses the call tag and outer `commstatus` passed alongside it); and
+** native shape selection evaluates solely from composition constants `(E, H, N, A)`, declared length `P`, and—when `P = E = H` on a response route—the `(result, status)` fields in the frame's bytes (never caller-supplied branch choices), distinguishing identical-extent pairs: for a type of size zero with `I = H`, so that `E = H`, the zero-sized Value response of <<protected-native-responses.adoc#case-nr2,NR2>> takes the value branch by its `(0, 0)` pair, while the header-only Control of <<protected-native-responses.adoc#case-nr4,NR4>> and Failed of <<protected-native-responses.adoc#case-nr6,NR6>> take the header-only branch by theirs.
 a|
 * <<req-ssr-e2e-receiver-state,E2E wire stores receiving state per declared ID>>
 * <<req-ssr-e2e-receiver-one-slot,E2E wire keeps one receiving slot per ID>>
@@ -337,7 +339,8 @@ a|
 | [[case-rs8]]RS8
 | test
 a|
-* Hold the slot's try-lock on thread 1, deliver a contended frame on thread 2, and *before thread 1 releases the lock*, verify both that thread 2 returned `contended` leaving lock-protected judgment fields unchanged and that reading the sender's figures without the lock already observes the atomic `contended` counter incremented by `1`.
+* With the sender's `contended` figure below `2^32 - 1`, hold the slot's try-lock on thread 1, deliver a contended frame on thread 2, and *before thread 1 releases the lock*, verify both that thread 2 returned `contended` leaving lock-protected judgment fields unchanged and that reading the sender's figures without the lock already observes the atomic `contended` counter incremented by `1`.
+* *At the cap:* Set the figure to `2^32 - 1` through a test hook and repeat; expect thread 2 to return `contended` immediately and the figure to stay at `2^32 - 1`.
 a|
 * <<req-ssr-e2e-contended-counted,Frames finding held slots count as contended>>
 
@@ -359,7 +362,7 @@ a|
 | test
 a|
 * *Identity mismatch under contention (ED1/ED5 controls):* Using <<expected-data-id-and-setup.adoc#case-ed1,ED1>>'s two declared sender IDs (`A` and `B`), hold the try-locks on *both* slots `A` and `B` and deliver a frame from admitted source `B` (expected data ID `B`) whose E2E header carries declared ID `A` with valid framing, valid CRC, and valid method fields where applicable; expect refusal as `identity mismatch` without touching either try-lock, leaving both slots' judgment state unchanged and never refusing as `contended`. Repeat with <<expected-data-id-and-setup.adoc#case-ed5,ED5>>'s earlier failure controls—a bad CRC (expect `corrupt`) and an undeclared header data ID (expect `undeclared data ID`)—confirming neither touches slot locks.
-* *Client outer-`commstatus` input boundary:* On an RPC client response path, deliver two responses with identical protected E2E payload bytes, length, expected server ID, and call tag, differing only in the frame's outer `commstatus` (one matching the protected header status, one mismatched); expect the matching response to be accepted and the mismatched response to be refused without adding any route context.
+* *Client outer-`commstatus` input boundary:* Prepare two responses with identical protected E2E payload bytes, length, expected server ID and call tag, differing only in the frame's outer `commstatus` (one matching the protected header status, one mismatched). Either invoke the client's E2E wire judgment directly for each, with the same pending call tag, or, on one live call, deliver the mismatched copy first and confirm that it is refused and leaves the call open, then deliver the matching copy and confirm that it is accepted (an accepted response can close the call, so the matching copy is never delivered first). In both forms no route context is added.
 a|
 * <<req-ssr-e2e-no-route-context,E2E wire takes no route context beyond ID>>
 * <<req-ssr-e2e-judges-closed-input-set,E2E judgment uses only its closed input set>>

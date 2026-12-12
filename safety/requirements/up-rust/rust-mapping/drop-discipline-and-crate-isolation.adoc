@@ -38,7 +38,7 @@ By contrast, per-message leases and in-flight asynchronous operations are bounde
 | <<req-ssr-streamer-handles-no-drop-glue,Streamer runtime and handles have no drop glue>>; <<req-ssr-streamer-handles-static-only,Streamer runtime type holds only 'static data>>; <<req-ssr-streamer-gate-handles-static-only,Streamer gate handles hold only 'static data>>; <<req-ssr-streamer-counter-handles-static-only,Streamer counter handles hold only 'static data>>; <<req-ssr-streamer-handles-inert-proved,Streamer handles proved 'static index-only>>; <<req-ssr-streamer-handles-no-drop-glue-proved,Streamer handles proved free of drop glue>>
 
 | Per-message leases and deferred releases
-| Gives back only its own slot, at most once, and releases no route, role, table or startup region. The element's own drop work does not block or panic. On a non-waiting release route, drop submits any possibly waiting release lock-free to a release service; on an allocating route that does not require non-waiting release, destruction may wait in the policy-named allocation domain.
+| Gives back only its own slot, at most once, and releases no route, role, table or startup region. The element's own drop work does not block or panic. On a route that declares allocation and requires non-waiting release, drop submits any possibly waiting owned-value release lock-free to a release service (distinct from a binding's deferred return of a retained frame under xref:../up-l1/bindings/lifecycle/deferred-return-transfer.adoc#req-ssr-binding-drop-deferred-handoff[wait-prone retained frame deferred return]); on an allocating route that does not require non-waiting release, destruction may wait in the policy-named allocation domain.
 | xref:../up-l1/runtime/lease-drops.adoc#req-ssr-release-lease-drop[Lease gives back its slot and nothing more]; xref:../up-l1/runtime/deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff[Non-waiting drop submits waiting releases to service]
 
 | In-flight asynchronous operations
@@ -50,13 +50,15 @@ By contrast, per-message leases and in-flight asynchronous operations are bounde
 === Element runtime handle drop discipline
 
 Dropping a long-lived runtime handle is unconditionally inert: a handle holding a reference count such as `+Arc+` could tear down shared runtime infrastructure or trigger heap deallocation when the last handle drops, violating the unconditional runtime-handle no-drop rule and permanent runtime retention (unlike per-message leases on an allocating serialized route, where owned payload destruction may release route-permitted allocations).
-Permitted handle fields are restricted to primitive integer indices/generations, zero-sized markers (such as `PhantomData`), and `&'static` references to static or `const` data—excluding raw pointers to non-static, stack, or heap storage, owned heap allocations, and non-`'static` borrows.
-Because a struct containing a raw pointer (for example `*mut HeapSlot`) satisfies both `T: 'static` and `core::mem::needs_drop` returning `false` in Rust, the compile-time representation gate pairs per-field static/index marker checks with `const` `core::mem::needs_drop` assertions.
+Permitted handle fields are restricted to primitive integer indices/generations, zero-sized markers (such as `PhantomData`), and `&'static` references whose backing storage originates strictly from `static`/`const` items or admitted sealed startup storage (xref:../../../../basics/resources/startup-memory.adoc#req-sdk-memory-static[startup placement])—excluding raw pointers, owned heap allocations, leaked heap allocations (such as `Box::leak`), and non-`'static` borrows.
+Because a struct containing a raw pointer (for example `*mut HeapSlot`) satisfies both `T: 'static` and `core::mem::needs_drop` returning `false` in Rust, the compile-time representation gate pairs per-field `StaticIndexField` checks with `const` `core::mem::needs_drop` assertions.
+Because a Rust `&'static T` field type alone cannot distinguish `static`/`const` or admitted sealed startup storage from leaked heap (`Box::leak`), every handle carrying a `&'static` reference also keeps its fields private and restricts construction to crate-internal constructors whose reference origins are verified by review.
 
-.Worked example: accepted handle versus raw-pointer handle
+.Worked example: accepted handle, raw-pointer handle, and same-type leaked-heap origin
 ====
-* *Accepted:* `struct RouteHandle { table: &'static RouteTable, slot: u32, gen: u32 }` — every field implements the sealed `StaticIndexField` check (`&'static` reference or primitive index/generation) and calling `core::mem::needs_drop` for `RouteHandle` returns `false` at compile time.
-* *Rejected:* `struct BadHandle { ptr: *mut HeapSlot }` — although `BadHandle: 'static` holds and calling `core::mem::needs_drop` for `BadHandle` returns `false` in Rust, the raw-pointer field fails the field-level `StaticIndexField` compile gate because raw pointers can alias non-static or heap storage.
+* *Accepted:* `struct RouteHandle { table: &'static RouteTable, slot: u32, generation: u32 }` with private fields constructed only from a `static` table or admitted sealed startup storage. Both compile-time checks pass on `RouteHandle`: a `const` assertion confirming `core::mem::needs_drop` for `RouteHandle` is `false`, and a compile-time `StaticIndexField` check over every field (`&'static RouteTable`, `u32`, `u32`); constructor review verifies the `&'static RouteTable` origin.
+* *Rejected at compile time (wrong field type):* `struct BadHandle { ptr: *mut HeapSlot }` — although `BadHandle: 'static` holds and calling `core::mem::needs_drop` for `BadHandle` returns `false`, the raw-pointer field fails the `StaticIndexField` compile gate because raw pointers can alias non-static or heap storage.
+* *Rejected by constructor encapsulation and origin review (same type, disallowed origin):* passing `Box::leak(Box::new(table))` as `table: &'static RouteTable` produces the exact same Rust type and satisfies both `StaticIndexField` and `!core::mem::needs_drop`, yet is disallowed because its backing storage is leaked heap rather than `static`/`const` or admitted sealed startup storage; private fields block external construction and review rejects any internal constructor using leaked heap.
 ====
 
 [[req-ssr-release-inert-drop]]
@@ -145,7 +147,7 @@ a|
 .Runtime handle types hold only 'static data (`+req~ssr-handles-static-only~1+`)
 [.specitem,oft-sid="req~ssr-handles-static-only~1",oft-title="A runtime-mode handle type of the element holds only `+'static+` data and indices",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
-The element *MUST* have every element runtime-mode handle type hold only `+'static+` data and indices (primitive integer indices/generations, zero-sized markers and `&'static` references to static or `const` data—excluding raw pointers to non-static, stack or heap storage, owned heap allocations and non-`'static` borrows).
+The element *MUST* have every element runtime-mode handle type hold only `+'static+` data and indices (primitive integer indices/generations, zero-sized markers, and `&'static` references restricted via private fields and crate-internal constructors to `static`/`const` items or admitted sealed startup storage—excluding raw pointers, owned heap allocations, leaked heap allocations, and non-`'static` borrows).
 The element runtime-mode handle types are:
 
 * the transport runtime;
@@ -158,13 +160,13 @@ Where a composition includes the Streamer, the Streamer enforces the matching `+
 [horizontal]
 ASIL:: B
 Allocated to:: the element
-Verification:: gate (<<case-eh1,EH1>>)
+Verification:: gate, review (<<case-eh1,EH1>>)
 
 [[req-ssr-handles-inert-proved]]
 .Runtime handle types proved 'static index-only (`+req~ssr-handles-inert-proved~1+`)
 [.specitem,oft-sid="req~ssr-handles-inert-proved~1",oft-title="The element proves at compile time that each runtime-mode handle type holds only `+'static+` data and indices",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
-The element *MUST* have it proved at compile time, for each element runtime-mode handle type, that every field holds only permitted `+'static+` data and indices (primitive integer indices/generations, zero-sized markers and `&'static` references, ruling out raw pointers to non-static or heap storage, owned heap allocations and non-`'static` borrows).
+The element *MUST* have it proved at compile time, for each element runtime-mode handle type, that every field has only a permitted `+'static+` data or index type (primitive integer indices/generations, zero-sized markers, or `&'static` references—ruling out raw pointers, owned heap allocations, and non-`'static` borrows; storage origin of any `&'static` field is enforced separately by constructor encapsulation and origin review under <<req-ssr-handles-static-only,Runtime handle types hold only 'static data>>).
 The element runtime-mode handle types are:
 
 * the transport runtime;
@@ -199,11 +201,11 @@ Verification:: gate (<<case-eh3,EH3>>)
 | Case | Method | What it shows | Items
 
 | [[case-eh1]]EH1
-| gate
+| gate, review
 a|
-* Build-time compile gate executing both `const` `core::mem::needs_drop` assertions (confirming `false` for each type) and exhaustive field-level `StaticIndexField` checks over every element runtime handle type (transport runtime, each activated L2 handle, each forwarding route) in element-only builds, and over both element handles and Streamer handles (via `SH1`–`SH6`) in composed builds.
-* Negative compile-fail fixture confirming compilation fails if drop glue, a raw pointer (`*const`/`*mut`), an owned heap allocation, or a non-`'static` borrow is introduced into any handle type.
-* Pass when compilation succeeds for all handle types and every negative fixture fails to compile.
+* *gate:* Build-time compile gate executing both `const` `core::mem::needs_drop` assertions (confirming `false` for each type) and exhaustive field-level `StaticIndexField` checks over every element runtime handle type (transport runtime, each activated L2 handle, each forwarding route) in element-only builds, and over both element handles and Streamer handles (via `SH1`–`SH6`) in composed builds, plus negative compile-fail fixtures confirming compilation fails if drop glue, a raw pointer (`*const`/`*mut`), an owned heap allocation, or a non-`'static` borrow is introduced into any handle type.
+* *review:* Artifact: field visibility and every constructor of every runtime handle type that contains a `&'static` field. Accept when fields are private, no public constructor accepts an arbitrary external `&'static` reference without provenance guarantee, and every crate-internal constructor supplies `&'static` references strictly from `static`/`const` items or admitted sealed startup storage (never leaked heap).
+* *Discriminating same-type negative control:* a fixture constructing a handle from `Box::leak(Box::new(...))` has the same `&'static` field type as an accepted handle and passes the type gate, yet fails encapsulation/origin review because its storage origin is leaked heap.
 a|
 * <<req-ssr-release-inert-drop,Dropping a runtime handle does nothing>>
 * <<req-ssr-handles-static-only,Runtime handle types hold only 'static data>>
@@ -211,12 +213,12 @@ a|
 | [[case-eh2]]EH2
 | gate
 a|
-* Build-time compile gate executing field-level `const`/trait representation checks (e.g., a sealed `StaticIndexField` check implemented solely for primitive indices/generations, ZST markers and `&'static` references—not raw pointers) for:
+* Build-time compile gate executing field-level `const`/trait representation checks (a sealed `StaticIndexField` check implemented solely for primitive indices/generations, ZST markers and `&'static` references—not raw pointers) for:
 ** the transport runtime type;
 ** each activated L2 handle type;
 ** each forwarding route type;
 ** in composed builds including the Streamer, the Streamer's runtime type and each of its gate and counter handle types via `SH5`.
-* Pass when every representation check compiles and negative fixtures adding raw pointers or non-`'static` borrows fail to compile (because `T: 'static` alone would allow raw pointers).
+* Pass when every representation check compiles and negative fixtures adding raw pointers, owned heap types, or non-`'static` borrows fail to compile (because `T: 'static` alone would allow raw pointers). Storage origin of `&'static` fields is not distinguishable by field type alone and is verified by `EH1` review (same-type `Box::leak` negative control).
 a|
 * <<req-ssr-handles-inert-proved,Runtime handle types proved 'static index-only>>
 
@@ -254,43 +256,43 @@ Verification:: gate (<<case-sh1,SH1>>)
 .Streamer runtime type holds only 'static data (`+req~ssr-streamer-handles-static-only~1+`)
 [.specitem,oft-sid="req~ssr-streamer-handles-static-only~1",oft-title="The Streamer's runtime type holds only `+'static+` data and indices",oft-needs="impl,utest",oft-tags="SafetyStreamer"]
 --
-The Streamer *MUST* have its runtime type hold only `+'static+` data and indices.
+The Streamer *MUST* have its runtime type hold only `+'static+` data and indices (primitive integer indices/generations, zero-sized markers, and `&'static` references restricted via private fields and crate-internal constructors to `static`/`const` items or admitted sealed startup storage—excluding raw pointers, owned heap allocations, leaked heap allocations, and non-`'static` borrows).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the Streamer, for its runtime type
-Verification:: gate (<<case-sh2,SH2>>)
+Verification:: gate, review (<<case-sh2,SH2>>)
 
 [[req-ssr-streamer-gate-handles-static-only]]
 .Streamer gate handles hold only 'static data (`+req~ssr-streamer-gate-handles-static-only~1+`)
 [.specitem,oft-sid="req~ssr-streamer-gate-handles-static-only~1",oft-title="The Streamer's gate handles hold only `+'static+` data and indices",oft-needs="impl,utest",oft-tags="SafetyStreamer"]
 --
-The Streamer *MUST* have each of its gate handles hold only `+'static+` data and indices.
+The Streamer *MUST* have each of its gate handles hold only `+'static+` data and indices (primitive integer indices/generations, zero-sized markers, and `&'static` references restricted via private fields and crate-internal constructors to `static`/`const` items or admitted sealed startup storage—excluding raw pointers, owned heap allocations, leaked heap allocations, and non-`'static` borrows).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the Streamer, for its gate handles
-Verification:: gate (<<case-sh3,SH3>>)
+Verification:: gate, review (<<case-sh3,SH3>>)
 
 [[req-ssr-streamer-counter-handles-static-only]]
 .Streamer counter handles hold only 'static data (`+req~ssr-streamer-counter-handles-static-only~1+`)
 [.specitem,oft-sid="req~ssr-streamer-counter-handles-static-only~1",oft-title="The Streamer's counter handles hold only `+'static+` data and indices",oft-needs="impl,utest",oft-tags="SafetyStreamer"]
 --
-The Streamer *MUST* have each of its counter handles hold only `+'static+` data and indices.
+The Streamer *MUST* have each of its counter handles hold only `+'static+` data and indices (primitive integer indices/generations, zero-sized markers, and `&'static` references restricted via private fields and crate-internal constructors to `static`/`const` items or admitted sealed startup storage—excluding raw pointers, owned heap allocations, leaked heap allocations, and non-`'static` borrows).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the Streamer, for its counter handles
-Verification:: gate (<<case-sh4,SH4>>)
+Verification:: gate, review (<<case-sh4,SH4>>)
 
 [[req-ssr-streamer-handles-inert-proved]]
 .Streamer handles proved 'static index-only (`+req~ssr-streamer-handles-inert-proved~1+`)
 [.specitem,oft-sid="req~ssr-streamer-handles-inert-proved~1",oft-title="The Streamer proves at compile time that its runtime type and its gate and counter handles hold only `+'static+` data and indices",oft-needs="impl,utest",oft-tags="SafetyStreamer"]
 --
-The Streamer *MUST* have it proved at compile time, for its runtime type and for each of its gate and counter handles, that every field holds only permitted `+'static+` data and indices (primitive integer indices/generations, zero-sized markers and `&'static` references, ruling out raw pointers to non-static or heap storage, owned heap allocations and non-`'static` borrows).
+The Streamer *MUST* have it proved at compile time, for its runtime type and for each of its gate and counter handles, that every field has only a permitted `+'static+` data or index type (primitive integer indices/generations, zero-sized markers, or `&'static` references—ruling out raw pointers, owned heap allocations, and non-`'static` borrows; storage origin of any `&'static` field is enforced separately by constructor encapsulation and origin review under <<req-ssr-streamer-handles-static-only,Streamer runtime type holds only 'static data>>, <<req-ssr-streamer-gate-handles-static-only,Streamer gate handles hold only 'static data>>, and <<req-ssr-streamer-counter-handles-static-only,Streamer counter handles hold only 'static data>>).
 --
 
 [horizontal]
@@ -320,40 +322,40 @@ Verification:: gate (<<case-sh6,SH6>>)
 | [[case-sh1]]SH1
 | gate
 a|
-* Build-time compile gate whose `const` assertions check that calling `core::mem::needs_drop` returns `false` for the Streamer's runtime type and for every gate and counter handle type. The `+'static+` data and index-only representation is checked separately per handle family in `SH2`–`SH4` and across the full set in `SH5`.
+* Build-time compile gate whose `const` assertions check that calling `core::mem::needs_drop` returns `false` for the Streamer's runtime type and for every gate and counter handle type. The `+'static+` data and index-only representation and storage origin are checked separately per handle family in `SH2`–`SH4` and across the full type gate in `SH5`.
 * Pass when compilation succeeds proving zero drop glue across all listed types.
 a|
 * <<req-ssr-streamer-handles-no-drop-glue,Streamer runtime and handles have no drop glue>>
 
 | [[case-sh2]]SH2
-| gate
+| gate, review
 a|
-* Build-time compile gate running the field-level `StaticIndexField` representation check (rejecting raw pointers, owned heap fields and non-`'static` borrows) on the Streamer's runtime type.
-* Pass when compilation succeeds proving permitted `+'static+` data and index-only representation.
+* *gate:* Build-time compile gate running the field-level `StaticIndexField` representation check (rejecting raw pointers, owned heap fields and non-`'static` borrows) on the Streamer's runtime type.
+* *review:* Artifact: field visibility and every constructor of the Streamer's runtime type carrying a `&'static` field. Accept when fields are private and every `&'static` reference originates strictly from `static`/`const` items or admitted sealed startup storage (never leaked heap, verified against the same-type `Box::leak` negative control).
 a|
 * <<req-ssr-streamer-handles-static-only,Streamer runtime type holds only 'static data>>
 
 | [[case-sh3]]SH3
-| gate
+| gate, review
 a|
-* Build-time compile gate running the field-level `StaticIndexField` representation check (rejecting raw pointers, owned heap fields and non-`'static` borrows) on each Streamer gate handle type.
-* Pass when compilation succeeds proving permitted `+'static+` data and index-only representation.
+* *gate:* Build-time compile gate running the field-level `StaticIndexField` representation check (rejecting raw pointers, owned heap fields and non-`'static` borrows) on each Streamer gate handle type.
+* *review:* Artifact: field visibility and every constructor of each Streamer gate handle type carrying a `&'static` field. Accept when fields are private and every `&'static` reference originates strictly from `static`/`const` items or admitted sealed startup storage (never leaked heap, verified against the same-type `Box::leak` negative control).
 a|
 * <<req-ssr-streamer-gate-handles-static-only,Streamer gate handles hold only 'static data>>
 
 | [[case-sh4]]SH4
-| gate
+| gate, review
 a|
-* Build-time compile gate running the field-level `StaticIndexField` representation check (rejecting raw pointers, owned heap fields and non-`'static` borrows) on each Streamer counter handle type.
-* Pass when compilation succeeds proving permitted `+'static+` data and index-only representation.
+* *gate:* Build-time compile gate running the field-level `StaticIndexField` representation check (rejecting raw pointers, owned heap fields and non-`'static` borrows) on each Streamer counter handle type.
+* *review:* Artifact: field visibility and every constructor of each Streamer counter handle type carrying a `&'static` field. Accept when fields are private and every `&'static` reference originates strictly from `static`/`const` items or admitted sealed startup storage (never leaked heap, verified against the same-type `Box::leak` negative control).
 a|
 * <<req-ssr-streamer-counter-handles-static-only,Streamer counter handles hold only 'static data>>
 
 | [[case-sh5]]SH5
 | gate
 a|
-* Build-time compile gate running the field-level `StaticIndexField` representation checks (plus negative compile-fail checks for raw pointers and non-`'static` borrows) covering the Streamer's runtime type, each gate handle type, and each counter handle type.
-* Pass when all representation checks compile in every build configuration and negative fixtures fail to compile.
+* Build-time compile gate running the field-level `StaticIndexField` representation checks (plus negative compile-fail checks for raw pointers, owned heap fields, and non-`'static` borrows) covering the Streamer's runtime type, each gate handle type, and each counter handle type.
+* Pass when all representation checks compile in every build configuration and negative fixtures fail to compile. Storage origin of `&'static` fields is not distinguishable by field type alone and is verified by `SH2`–`SH4` constructor/origin review (same-type `Box::leak` negative control).
 a|
 * <<req-ssr-streamer-handles-inert-proved,Streamer handles proved 'static index-only>>
 
@@ -373,29 +375,36 @@ Across packages and targets built together, Cargo builds a shared dependency wit
 A crate declaring zero Cargo features and whose normal runtime dependency graph contains only similarly closed `+no_std+`, no-`+alloc+` crates cannot be tainted with `+std+` or heap allocation via Cargo feature unification from any sibling package; separate build-input and `+#[cfg(...)]+` checks guard against non-feature build inputs (such as custom `--cfg` flags or build scripts).
 Code requiring `+std+` — such as async runtimes, Protobuf codecs, or the Streamer's deployment-data parser — stays in separate crates outside this boundary.
 
-.Crate isolation matrix (normal runtime dependency graph)
-[cols="2,2,2,2,3",options="header"]
+.Crate isolation matrix (governed runtime and build dependency graph)
+[#crate-isolation-matrix,cols="2,2,2,2,3",options="header"]
 |===
-| Crate | `no_std` / no `alloc` / no features | Permitted normal runtime dependencies (allowlist) | Additional bans | Governing rules
+| Crate | `no_std` / no `alloc` / no features | Permitted normal, target-specific normal, and build dependencies (host-only `dev-dependencies` excluded) | Additional bans | Governing rules
 
 | Element safety crate
-| Yes (`+no_std+`, no `+alloc+`, zero features)
-| None (empty normal dependency set)
+| Yes (`+no_std+`, no `+alloc+`, zero explicit or implicit features)
+| Normal & target-specific normal: empty; build-dependencies: empty; host-only `+[dev-dependencies]+`: outside governed runtime/build set
 | Runtime path confined to this crate
 | <<req-ssr-crate-isolated,The safety crate cannot be tainted>>; <<req-ssr-crate-no-std,The safety crate is no_std>>; <<req-ssr-crate-no-alloc,the safety crate uses no alloc>>; <<req-ssr-crate-no-dependencies,the safety crate has no dependencies>>; <<req-ssr-crate-no-features,the safety crate declares no Cargo features>>
 
 | E2E wire crate
-| Yes (`+no_std+`, no `+alloc+`, zero features)
-| At most the element runtime crate (empty set also allowed if self-contained)
+| Yes (`+no_std+`, no `+alloc+`, zero explicit or implicit features)
+| Normal & target-specific normal: empty or at most the element runtime crate; build-dependencies: empty; host-only `+[dev-dependencies]+`: outside governed runtime/build set
 | No `+unsafe+` code; no 64-bit atomics
 | <<req-ssr-e2e-crate-isolated,The E2E wire's crate cannot be tainted>>; <<req-ssr-e2e-crate-dependencies,E2E wire crate depends only on runtime crate>>; <<req-ssr-e2e-crate-no-unsafe,The E2E wire's crate has no unsafe code>>; <<req-ssr-e2e-crate-no-atomic64,E2E wire crate uses no 64-bit atomics>>
 
 | ASIL Streamer crate
-| Yes (`+no_std+`, no `+alloc+`, zero features)
-| At most the element safety crate (bindings/wires linked by final binary; empty set also allowed if self-contained)
+| Yes (`+no_std+`, no `+alloc+`, zero explicit or implicit features)
+| Normal & target-specific normal: empty or at most the element safety crate (bindings/wires linked by final binary); build-dependencies: empty; host-only `+[dev-dependencies]+`: outside governed runtime/build set
 | No 64-bit atomics; no classic/`+std+`/heap taint; the `+std+` loader only parses deployment data, and the ASIL crate validates the parsed result
 | <<req-ssr-crate-streamer-isolated,ASIL Streamer isolates route table in own crate>>; <<req-ssr-streamer-crate-dependencies,ASIL Streamer crate depends only on safety crate>>; <<req-ssr-streamer-crate-no-atomic64,ASIL Streamer crate uses no 64-bit atomics>>; <<req-ssr-streamer-loader-parse-only,The Streamer's std loader only parses deployment data>>; <<req-ssr-streamer-validation-in-crate,Streamer validates deployment data in ASIL crate>>
 |===
+
+*Outcomes by Cargo dependency section (across all three isolated crates):*
+
+* *Normal `+[dependencies]+`:* must stay within the crate's allowlist in the third column of the <<crate-isolation-matrix,crate isolation matrix>>; any other entry fails, and an `optional = true` entry creates an implicit Cargo feature that fails the zero-feature check even when `+[features]+` is empty.
+* *Target-specific normal `target.'cfg'.dependencies`:* governed identically to normal `+[dependencies]+`; any crate outside the allowlist fails.
+* *Build `+[build-dependencies]+` and `target.'cfg'.build-dependencies`:* must be empty/absent so no build-script dependency graph can pull code or emit unchecked `cfg` flags.
+* *Host-only `+[dev-dependencies]+` and `target.'cfg'.dev-dependencies`:* outside the governed runtime and build dependency set (host tests only, never linked into library or ASIL binary builds; isolated by Cargo feature resolver v2 and zero crate features).
 
 [[sec-safety-crate-isolation]]
 === Safety crate isolation
@@ -448,7 +457,7 @@ Verification:: gate (<<case-sc2,SC2>>)
 .The safety crate has no dependencies (`+req~ssr-crate-no-dependencies~1+`)
 [.specitem,oft-sid="req~ssr-crate-no-dependencies~1",oft-title="The safety crate has no dependencies",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
-The element *MUST* have the safety crate, the one crate that holds its runtime path (<<req-ssr-crate-isolated,the safety crate cannot be tainted>>), have no dependencies.
+The element *MUST* have the safety crate, the one crate that holds its runtime path (<<req-ssr-crate-isolated,the safety crate cannot be tainted>>), have no normal runtime dependencies, no target-specific normal dependencies, and no build-dependencies (host-only `+[dev-dependencies]+`, which are never linked into library or target builds, are outside this governed dependency set).
 --
 
 [horizontal]
@@ -478,8 +487,9 @@ Verification:: gate (<<case-sc4,SC4>>)
 | [[case-sc1]]SC1
 | gate
 a|
-* Build-time manifest, sysroot, and module-ownership gate on the safety crate.
-* Pass when (1) `Cargo.toml` has empty/absent `+[features]+` and normal `+[dependencies]+` (including target-specific normal dependencies), (2) the crate builds cleanly on a bare `core`-only sysroot providing neither `+alloc+` nor `+std+`, and (3) a workspace crate-ownership/module-mapping check confirms every element runtime-path module and symbol lives inside the safety crate with no runtime-path logic residing in any other crate.
+* Build-time manifest, sysroot, build-script, all-configuration `+#[cfg(...)]+`, and module-ownership gate on the safety crate (matching the all-configuration structural scope of `ST9`–`ST11`).
+* Pass when (1) `cargo metadata` reports zero effective Cargo features (neither explicit `+[features]+` nor implicit optional-dependency features) and empty normal, target-specific normal, and build dependencies, (2) the crate builds cleanly on a bare `core`-only sysroot providing neither `+alloc+` nor `+std+`, (3) a build-script audit and all-configuration `+#[cfg(...)]+` source scan confirm no `build.rs` or conditional-compilation branch (including any path selected only in a second supported configuration or custom `--cfg` profile) can enable `+std+` or `+alloc+`, and (4) a workspace crate-ownership/module-mapping check confirms every element runtime-path module and symbol lives inside the safety crate with no runtime-path logic residing in any other crate.
+* *Discriminating second-configuration check:* a fixture gating `extern crate alloc;` behind a `cfg(target_os = "linux")` attribute (inactive on a bare-metal build but selected in a second supported target configuration) fails the all-configuration scan.
 a|
 * <<req-ssr-crate-isolated,The safety crate cannot be tainted>>
 
@@ -495,16 +505,17 @@ a|
 | [[case-sc3]]SC3
 | gate
 a|
-* Build-time manifest gate inspecting the safety crate's `Cargo.toml` and resolved normal runtime dependency graph (including target-specific normal dependencies; host-only `+[dev-dependencies]+` are outside the runtime dependency graph).
-* Pass when normal `+[dependencies]+` is empty/absent and the resolved normal runtime dependency closure contains zero external crates.
+* Build-time manifest and Cargo metadata gate inspecting the safety crate's `Cargo.toml` and resolved dependency graph across all four Cargo dependency classes.
+* Pass when (1) normal `+[dependencies]+` is empty/absent, (2) target-specific normal `target.'cfg'.dependencies` is empty/absent, and (3) `+[build-dependencies]+` (including target-specific build dependencies) is empty/absent; host-only `+[dev-dependencies]+` are outside the governed runtime and build dependency set and do not fail this gate.
 a|
 * <<req-ssr-crate-no-dependencies,The safety crate has no dependencies>>
 
 | [[case-sc4]]SC4
 | gate
 a|
-* Build-time manifest gate inspecting the safety crate's `Cargo.toml`.
-* Pass when `+[features]+` is empty/absent.
+* Build-time manifest and Cargo metadata gate inspecting the safety crate's effective Cargo feature definitions (`cargo metadata --no-deps` `package.features` and all dependency `optional` flags).
+* Pass when the effective feature map is empty (both `+[features]+` is empty/absent and no dependency declares `optional = true`).
+* *Discriminating implicit-feature check:* a fixture with no `+[features]+` table that declares an optional runtime dependency (`dep = { ..., optional = true }` without `dep:` syntax) still generates an implicit Cargo feature in `cargo metadata` and fails.
 a|
 * <<req-ssr-crate-no-features,The safety crate declares no Cargo features>>
 |===
@@ -524,7 +535,7 @@ Placing the E2E wire in its own crate keeps end-to-end protection optional while
 | <<req-ssr-e2e-crate-isolated,The E2E wire's crate cannot be tainted>>
 
 | Sysroot, features, and dependency closure
-| `+no_std+`, no `+alloc+`, zero Cargo features, depending solely on the element runtime crate.
+| `+no_std+`, no `+alloc+`, zero explicit or implicit Cargo features; normal and target-specific normal dependency set is empty or contains only the element runtime crate; no build-dependencies (host-only `+[dev-dependencies]+` excluded).
 | <<req-ssr-e2e-crate-no-std,The E2E wire's crate is no_std>>; <<req-ssr-e2e-crate-no-alloc,the E2E wire's crate uses no alloc>>; <<req-ssr-e2e-crate-no-features,the E2E wire's crate declares no Cargo features>>; <<req-ssr-e2e-crate-dependencies,E2E wire crate depends only on runtime crate>>
 
 | Safe 32-bit portability
@@ -588,7 +599,7 @@ Verification:: gate (<<case-ec3,EC3>>)
 .E2E wire crate depends only on runtime crate (`+req~ssr-e2e-crate-dependencies~1+`)
 [.specitem,oft-sid="req~ssr-e2e-crate-dependencies~1",oft-title="The E2E wire's crate depends only on the crate that holds the element's runtime path",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
-The E2E wire *MUST* give its own crate (<<req-ssr-e2e-crate-isolated,the E2E wire's crate cannot be tainted>>) no dependency other than the crate that holds the element's runtime path.
+The E2E wire *MUST* give its own crate (<<req-ssr-e2e-crate-isolated,the E2E wire's crate cannot be tainted>>) no normal runtime dependency or target-specific normal dependency other than the crate that holds the element's runtime path, and no build-dependencies (an empty normal dependency set is permitted if self-contained; host-only `+[dev-dependencies]+` are outside this governed dependency set).
 --
 
 [horizontal]
@@ -647,8 +658,8 @@ a|
 | [[case-ec3]]EC3
 | gate
 a|
-* Build-time manifest gate inspecting the E2E wire crate's `Cargo.toml` and resolved normal runtime dependency closure (including target-specific normal dependencies).
-* Pass when `+[features]+` is empty/absent and the normal runtime dependency set is a subset of `{element runtime crate}` (an empty set also passes if self-contained; any other normal dependency fails).
+* Build-time manifest and Cargo metadata gate inspecting the E2E wire crate's `Cargo.toml`, effective Cargo feature definitions (`cargo metadata --no-deps` `package.features`), and resolved dependency graph across all four Cargo dependency classes.
+* Pass when (1) the effective feature map is empty (neither explicit `+[features]+` nor implicit optional-dependency features—an optional runtime dependency on the element runtime crate with an empty `+[features]+` table still creates an implicit feature and fails), (2) normal `+[dependencies]+` and target-specific normal `target.'cfg'.dependencies` are each a subset of `{element runtime crate}` (an empty set also passes if self-contained), and (3) `+[build-dependencies]+` (including target-specific build dependencies) is empty/absent; host-only `+[dev-dependencies]+` are outside the governed runtime and build dependency set.
 a|
 * <<req-ssr-e2e-crate-no-features,The E2E wire's crate declares no Cargo features>>
 * <<req-ssr-e2e-crate-dependencies,E2E wire crate depends only on runtime crate>>
@@ -688,7 +699,7 @@ The separate `+std+` loader only parses deployment data and hands parsed inputs 
 | <<req-ssr-crate-streamer-isolated,ASIL Streamer isolates route table in own crate>>; <<req-ssr-crate-streamer-admission-isolated,ASIL Streamer isolates admission in own crate>>; <<req-ssr-crate-streamer-validation-isolated,ASIL Streamer isolates validation in own crate>>; <<req-ssr-crate-streamer-forwarding-loop-isolated,ASIL Streamer isolates forwarding loop in own crate>>
 
 | Sysroot, dependencies, and 32-bit target
-| `+no_std+`, no `+alloc+`, zero Cargo features, sole dependency on the safety crate, and no 64-bit atomics.
+| `+no_std+`, no `+alloc+`, zero explicit or implicit Cargo features; normal and target-specific normal dependency set is empty or contains only the safety crate; no build-dependencies (host-only `+[dev-dependencies]+` excluded); and no 64-bit atomics.
 | <<req-ssr-streamer-crate-no-std,The ASIL Streamer's crate is no_std>>; <<req-ssr-streamer-crate-no-alloc,the ASIL Streamer's crate uses no alloc>>; <<req-ssr-streamer-crate-no-features,the ASIL Streamer's crate declares no Cargo features>>; <<req-ssr-streamer-crate-dependencies,ASIL Streamer crate depends only on safety crate>>; <<req-ssr-streamer-crate-no-atomic64,ASIL Streamer crate uses no 64-bit atomics>>
 
 | External untaintability and `+std+` loader
@@ -787,7 +798,7 @@ Verification:: gate (<<case-st6,ST6>>)
 .ASIL Streamer crate depends only on safety crate (`+req~ssr-streamer-crate-dependencies~1+`)
 [.specitem,oft-sid="req~ssr-streamer-crate-dependencies~1",oft-title="The ASIL Streamer's crate depends on no crate other than the safety crate",oft-needs="impl,utest",oft-tags="SafetyStreamer"]
 --
-The Streamer *MUST* have the ASIL Streamer's crate, which holds its route table, admission, validation and forwarding loop (<<req-ssr-crate-streamer-isolated,ASIL Streamer isolates route table in own crate>>, <<req-ssr-crate-streamer-admission-isolated,ASIL Streamer isolates admission in own crate>>, <<req-ssr-crate-streamer-validation-isolated,ASIL Streamer isolates validation in own crate>> and <<req-ssr-crate-streamer-forwarding-loop-isolated,ASIL Streamer isolates forwarding loop in own crate>>) depend on no crate other than the safety crate (<<req-ssr-crate-isolated,the safety crate cannot be tainted>>).
+The Streamer *MUST* have the ASIL Streamer's crate, which holds its route table, admission, validation and forwarding loop (<<req-ssr-crate-streamer-isolated,ASIL Streamer isolates route table in own crate>>, <<req-ssr-crate-streamer-admission-isolated,ASIL Streamer isolates admission in own crate>>, <<req-ssr-crate-streamer-validation-isolated,ASIL Streamer isolates validation in own crate>> and <<req-ssr-crate-streamer-forwarding-loop-isolated,ASIL Streamer isolates forwarding loop in own crate>>) take no normal runtime dependency or target-specific normal dependency other than the safety crate (<<req-ssr-crate-isolated,the safety crate cannot be tainted>>), and no build-dependencies (an empty normal dependency set is permitted if self-contained; host-only `+[dev-dependencies]+` are outside this governed dependency set).
 So bindings and wires are linked by the binary that uses the ASIL Streamer's crate, not by that crate.
 --
 
@@ -920,16 +931,16 @@ a|
 | [[case-st6]]ST6
 | gate
 a|
-* Build-time manifest gate inspecting the ASIL Streamer crate's `Cargo.toml`.
-* Pass when `+[features]+` is empty/absent.
+* Build-time manifest and Cargo metadata gate inspecting the ASIL Streamer crate's effective Cargo feature definitions (`cargo metadata --no-deps` `package.features` and all dependency `optional` flags).
+* Pass when the effective feature map is empty (both `+[features]+` is empty/absent and no dependency declares `optional = true`; an optional runtime dependency on the safety crate with no explicit `+[features]+` table still generates an implicit Cargo feature and fails).
 a|
 * <<req-ssr-streamer-crate-no-features,The ASIL Streamer's crate declares no Cargo features>>
 
 | [[case-st7]]ST7
 | gate
 a|
-* Build-time manifest and Cargo metadata gate inspecting the ASIL Streamer crate's `Cargo.toml` and resolved normal runtime dependency closure (including target-specific normal dependencies).
-* Pass when the resolved normal runtime dependency set is a subset of `{safety crate}` (an empty set also passes if self-contained; bindings and wires are linked only by downstream binaries).
+* Build-time manifest and Cargo metadata gate inspecting the ASIL Streamer crate's `Cargo.toml` and resolved dependency graph across all four Cargo dependency classes.
+* Pass when (1) normal `+[dependencies]+` and target-specific normal `target.'cfg'.dependencies` are each a subset of `{safety crate}` (an empty set also passes if self-contained; bindings and wires are linked only by downstream binaries; any `optional = true` entry fails under `ST6`), and (2) `+[build-dependencies]+` (including target-specific build dependencies) is empty/absent; host-only `+[dev-dependencies]+` are outside the governed runtime and build dependency set.
 a|
 * <<req-ssr-streamer-crate-dependencies,ASIL Streamer crate depends only on safety crate>>
 

@@ -69,7 +69,7 @@ Verification:: test, review (<<case-sl1,SL1>>, <<case-sl2,SL2>>, <<case-sl3,SL3>
 *Rationale.*
 LoLa's assumptions of use ask that a proxy event not be unsubscribed, and its proxy not destroyed, while a sample that it provided is still held, and LoLa's note gives the reason: unsubscribing invalidates the memory that the sample points to (xref:../../../../../../up-l1/bindings/lola/profile-and-sample-envelope.adoc#lola-assumptions[LoLa's published assumptions of use], `+EventSubscriptionActiveWhileHoldingSamplePtr+`, its description and its note).
 
-A frame that the element retains on a native route is a view into that memory (xref:../../integrity/integrity-levels-and-views.adoc#req-ssr-integrity-zero-copy[Zero-Copy requires writer at or above reader], xref:../../integrity/integrity-levels-and-views.adoc#req-ssr-integrity-zero-copy-known-writer[Zero-copy requires a known writer level], xref:../../integrity/integrity-levels-and-views.adoc#req-ssr-integrity-zero-copy-native-only[only native routes grant shared-memory views] and xref:../../integrity/integrity-levels-and-views.adoc#req-ssr-integrity-zero-copy-all-conditions[no single view condition grants shared view alone]).
+A frame that the element retains on a native route is a view into that memory (xref:../../integrity/integrity-levels-and-views.adoc#req-ssr-integrity-zero-copy[Shared view requires writer at or above reader], xref:../../integrity/integrity-levels-and-views.adoc#req-ssr-integrity-zero-copy-known-writer[Zero-copy requires a known writer level], xref:../../integrity/integrity-levels-and-views.adoc#req-ssr-integrity-zero-copy-native-only[only native routes grant shared-memory views] and xref:../../integrity/integrity-levels-and-views.adoc#req-ssr-integrity-zero-copy-all-conditions[no single view condition grants shared view alone]).
 If the subscription ended first, safe code would hold a view of invalid memory, which xref:../../../rust-mapping/soundness-boundary.adoc#req-ssr-unsafe-sound-no-use-after-release[safe code cannot use released slots or frames] and xref:../../../rust-mapping/soundness-boundary.adoc#req-ssr-unsafe-sound-no-invalid-value-read[safe code cannot cause invalid value reads] forbid.
 
 LoLa addresses that assumption to its user, and the binding is that user.
@@ -142,15 +142,14 @@ a|
 * <<req-ssr-binding-lola-lifetime-no-caller-order,LoLa subscription lifetime ignores application frame return order>>
 |===
 
-[[case-tp1]]
-NOTE: Target-profile review case xref:foreign-boundary-and-targets.adoc#case-tp1[TP1] lives alongside its 17 target-profile requirements in xref:foreign-boundary-and-targets.adoc#sec-ssr-lola-targets-verification[Foreign boundary, errors and target profiles].
-
 [[sec-ssr-lola-callbacks]]
 === Callback validity and process exit
 
 The binding tracks the lifetime of each callable together with the addresses LoLa receives for it.
-A _no-use point_ is a point after which LoLa's published documentation for the revision used to build the binding guarantees that LoLa neither invokes nor reads the callable (<<req-ssr-binding-lola-callbacks,callable validity>>).
+A _no-use point_ is a point after which LoLa's published documentation for the revision used to build the binding guarantees that every concurrent or in-flight invocation and read has completed and that LoLa neither invokes nor reads the callable again (<<req-ssr-binding-lola-callbacks,callable validity>>).
 A published minimum validity, or what one LoLa revision is seen to do, is not a no-use point.
+
+For example, if an application deregisters a callback while a LoLa worker thread is already running that callback and reading its captured state, the deregistration return alone is not a no-use point unless LoLa's documentation guarantees that all in-flight invocations and reads have finished before deregistration returns; freeing the captured state while that invocation is still running would cause a use-after-free.
 
 .How long a callable stays valid
 [cols="3,3,3",options="header"]
@@ -334,8 +333,31 @@ Verification:: test, review (<<case-cb5,CB5>>, <<case-cb6,CB6>>)
 
 _Exit._
 The element offers no shutdown, and a process in runtime mode leaves by exit, crash or kill (xref:../../runtime/no-shutdown-and-setup-waits.adoc#req-ssr-mode-no-shutdown[no shutdown in runtime mode]).
-A direct call to `+std::process::exit+` or the C/{cpp} `+exit+` function runs exit handlers and the destructors of objects with static storage duration without destroying objects on any thread's stack, while other threads can still run; by contrast, returning from `+main+` destroys `+main+`'s local stack objects before static destructors run, `+quick_exit+` runs only `+at_quick_exit+` handlers, and `+_Exit+` or a terminating signal skips exit handlers and static destructors altogether (source: the {cpp} standard's working draft N4861, {cpp}20, [basic.start.term] and [support.start.term]; the standard library documentation, Rust 1.98.1, https://doc.rust-lang.org/1.98.1/std/process/fn.exit.html[`+std::process::exit+`], its description).
-A thread of LoLa that then called into state the binding had already destroyed would corrupt the process while it still shares memory with its peers.
+Because LoLa threads can still run during process teardown, any binding state reachable by those threads or their callables must outlive them regardless of which exit path runs or in what order destructors execute:
+
+[cols="2,4,3",options="header"]
+|===
+| Exit path | What runs while other threads can still run | Reachability risk and rule
+
+| `+std::process::exit+` or C/{cpp} `+exit+`
+| Exit handlers and destructors of objects with static storage duration run; objects on thread stacks are not destroyed.
+| Static destructors can tear down binding state while a LoLa thread still invokes a callback (<<req-ssr-binding-lola-exit-valid,validity through exit>>; <<req-ssr-binding-lola-exit-order-independent,destructor-order independence>>).
+
+| Return from `+main+`
+| Local stack objects in `+main+` are destroyed first, then exit handlers and static destructors run.
+| Both `+main+` locals and static objects can be destroyed while LoLa threads still reach them (<<req-ssr-binding-lola-exit-valid,validity through exit>>; <<req-ssr-binding-lola-exit-order-independent,destructor-order independence>>).
+
+| `+quick_exit+`
+| Only `+at_quick_exit+` handlers run; ordinary exit handlers and static destructors are skipped.
+| Any `+at_quick_exit+` handler that frees LoLa-reachable state races with running LoLa threads (<<req-ssr-binding-lola-exit-valid,validity through exit>>; <<req-ssr-binding-lola-exit-order-independent,destructor-order independence>>).
+
+| `+_Exit+` or terminating signal
+| Exit handlers and static destructors are skipped altogether.
+| Process ends abruptly; no destructor runs against live LoLa threads (<<req-ssr-binding-lola-exit-valid,validity through exit>>).
+|===
+
+Sources: the {cpp} standard's working draft N4861, {cpp}20, `[basic.start.term]` and `[support.start.term]`; the standard library documentation, Rust 1.98.1, https://doc.rust-lang.org/1.98.1/std/process/fn.exit.html[`+std::process::exit+`], its description.
+A thread of LoLa that called into state the binding had already destroyed would corrupt the process while it still shares memory with its peers.
 So what such a thread can reach outlives it, whatever the order of destruction.
 On Unix an exit from Rust code calls the C library's `+exit+`, and the lock with which a copy of the Rust runtime orders its own exits orders neither an exit from C or {cpp} code nor one from another copy of the Rust runtime (source: the standard library documentation, Rust 1.98.1, https://doc.rust-lang.org/1.98.1/std/process/fn.exit.html#safe-interop-with-c-code[`+std::process::exit+`], section Safe interop with C code).
 A program that calls `+exit+` more than once has undefined behaviour (source: the C standard's working draft N3096, C23, 7.24.4.4 The exit function).
@@ -459,4 +481,7 @@ a|
 * Accept when every wait has a bound; the deadline-free waits permitted for deferred-return release and allocation domains do not appear in such a callable.
 | <<req-ssr-binding-lola-callback-bounded,LoLa-invoked callable obeys runtime rules and bounded waits>>
 |===
+
+[[case-tp1]]
+NOTE: Target-profile review case xref:foreign-boundary-and-targets.adoc#case-tp1[TP1] lives alongside its 17 target-profile requirements in xref:foreign-boundary-and-targets.adoc#sec-ssr-lola-targets-verification[Foreign boundary, errors and target profiles].
 

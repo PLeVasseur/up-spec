@@ -26,14 +26,16 @@ Part of xref:README.adoc[uP-L1 transport runtime].
 |===
 | Ownership rule | Rule summary | Governing items
 
-| Single whole-ownership transfer
-| Both element and binding pass whole ownership of each ended value or owner to pending cleanup at most once.
+| Single whole-ownership transfer (pending cleanup)
+| When a release is submitted to pending cleanup (inline destruction makes no pending release submission), the element (for its release services and pending cleanup) and each binding (for its deferred return) pass whole ownership across their own boundary at most once—never duplicating ownership of the same value.
 | <<req-ssr-ownership-passed-once,Element passes once>>, <<req-ssr-ownership-passed-at-most-once-element,at most once>>, <<req-ssr-ownership-passed-once-binding,binding passes once>>
 
 | Charge restoration on completion
-| Sample/owner capacity charge is restored when actual release or return completes—never before—at most once per completed release; a single completion transition may commit completion and restore credit together, and a concurrent capacity query first sees restored credit only after that completion point.
+| Sample/owner capacity charge is restored at or after the completion commit point—never before—at most once per completed release. A query linearized before commit sees the charged balance; a query linearized at or after commit may see restored credit (a single transition may commit completion and restore credit together).
 | <<req-ssr-charge-restored-on-completion,Element restores>>, <<req-ssr-charge-not-restored-early-element,never early>>, <<req-ssr-charge-restored-on-completion-binding,binding restores>>
 |===
+
+NOTE: *Ownership transfer boundary and query linearization.* On an element pending-cleanup submission, the caller or route path holds the decoded value's ownership token before submission and transfers whole ownership once to the element's release service (leaving no alias on the route path). On a binding deferred return, the binding holds the retained frame-storage owner before submission and transfers whole ownership once to the deferred-return cleanup worker. When a concurrent capacity query spans the completion commit point, it is valid if it observes either the pre-commit charged balance or the post-commit `+1` balance—never restored credit before commit and never `+2`.
 
 NOTE: *Single shared-charge composition across element and binding.* For a binding deferred return whose route or shared-port charge is tracked in one shared ledger across both layers, the element and binding duties below compose to produce *exactly one* observable credit restoration when actual return completes (the binding completes its deferred return and updates/signals completion once, and the element reflects that single restoration—never crediting twice). Where element and binding maintain distinct per-layer slot/owner ledgers, each layer restores its own ledger's charge once upon completion.
 
@@ -167,7 +169,7 @@ Verification:: test (<<case-co12,CO12>>)
 [[sec-cleanup-ownership-verification]]
 === Verification cases
 
-Cases `CO7`–`CO12` use *Fixture C (stalled-release capacity-charge harness)*: stall both element and binding release services while pending releases hold route slots, observe route capacity charge while stalled, then unblock completion and re-check capacity charge and restoration counts.
+Cases `CO7`–`CO12` use *Fixture C (stalled-release capacity-charge harness, parameterized by ledger topology)*: hold all unrelated traffic fixed, stall both element and binding release services while pending releases hold route slots, observe route capacity charge while stalled, then unblock completion and re-check capacity charge and restoration counts under either (a) a single shared element/binding ledger or (b) distinct per-layer element and binding ledgers.
 
 [cols="1,1,6,3",options="header"]
 |===
@@ -216,16 +218,16 @@ a|
 | [[case-co6]]CO6
 | review
 a|
-* Artifact: binding deferred-return state-transition guards ahead of release-service enqueue—both (a) an exclusively owned or externally synchronized `Option::take` (identifying how exclusive `&mut` access is guaranteed before `take`) and (b) a synchronized cross-thread atomic claim (for example, an atomic `compare_exchange` from `Live` to `Claimed`).
-* Accept when: taking an owner for deferred return consumes its slot handle under proven exclusivity or atomic synchronization so double transfer is unreachable across threads.
+* Artifact: every implemented binding deferred-return claim path ahead of release-service enqueue (for example, an exclusively owned or externally synchronized `Option::take` proving `&mut` exclusivity, or a cross-thread atomic claim such as `compare_exchange` from `Live` to `Claimed` as valid alternatives).
+* Accept when: every implemented claim path proves either exclusive ownership or atomic single-claim commitment so double transfer is unreachable across threads.
 a|
 * <<req-ssr-ownership-passed-at-most-once-binding,Binding passes ownership to cleanup at most once>>
 
 | [[case-co7]]CO7
 | test
 a|
-* Setup: Fixture C, tracking one identified owner through both element and binding layers, unblocking the pending release, and issuing concurrent capacity queries before completion, upon completion, and across repeated post-completion polls.
-* Expect: capacity queries never see restored credit before completion, observe exactly one shared capacity delta (`+1`) upon completion (no double credit across element and binding), and observe zero further delta on repeat polls.
+* Setup: Fixture C (holding other traffic fixed), tracking one identified owner through both element and binding layers, unblocking the pending release, and issuing concurrent capacity queries before completion, spanning/at completion, and across repeated post-completion polls.
+* Expect: queries linearized before completion never see restored credit; at or after completion, (a) on a shared ledger both layers produce exactly one `+1` restoration overall with zero double credit, or (b) on separate per-layer ledgers paired queries observe exactly one `+1` restoration in each layer's own ledger with zero double change in either; repeated post-completion polls show zero further delta.
 a|
 * <<req-ssr-charge-restored-on-completion,Element restores sample charge when release completes>>
 
@@ -286,11 +288,22 @@ a|
 | <<req-ssr-cleanup-not-revoked,No revoke>>, <<req-ssr-cleanup-not-end-element,no early end>>, <<req-ssr-cleanup-not-free-backing-element,no backing free>>, <<req-ssr-cleanup-not-revoke-binding,binding no revoke>>
 |===
 
+[[sec-cleanup-replay-terms]]
+.Operational definitions: resume versus restart, steal, and replay
+====
+Each release submitted to pending cleanup carries a unique `(value_id, claim_id)` pair owned by the single cleanup operation that claimed it:
+
+* *Legal continuation (resume):* the original claiming cleanup operation resumes after its dependency unblocks under the same `(value_id, claim_id)` and completes once.
+* *Restart ("start again"):* initiating a second release or publication operation for the same `value_id` while the first is pending, paused, or partly completed.
+* *Steal:* a different worker, publisher, or observer taking ownership of a pending, paused, or partly completed `value_id` away from its assigned cleanup operation—including before the original worker enters the destructor.
+* *Replay:* re-executing or re-emitting a pending, paused, or partly completed release as a fresh destruction or fresh publication.
+====
+
 [[req-ssr-cleanup-not-replayed]]
 .Element never replays pending release as destruction (`+req~ssr-cleanup-not-replayed~1+`)
 [.specitem,oft-sid="req~ssr-cleanup-not-replayed~1",oft-title="The element never replays a pending, paused or partly completed release as a new destruction",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
-This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included (using the operation-identity terms in <<sec-cleanup-replay-terms,resume versus restart, steal, and replay>>).
 
 * The element *MUST NOT* replay a pending, paused or partly completed release as a new destruction.
 --
@@ -601,7 +614,7 @@ Verification:: test, review (<<case-cr31,CR31>>, <<case-cr32,CR32>>)
 [[sec-cleanup-replay-verification]]
 === Verification cases
 
-Cases `CR1`–`CR12` use *Fixture M (Miri pending/paused release harness)*: hold an element or binding release in pending, paused, and partly completed states while exercising concurrent timeouts, polls, retries and publication paths under Miri with Stacked Borrows / Tree Borrows checking.
+Cases `CR1`–`CR12` use *Fixture M (Miri pending/paused release harness)*: tag each submitted release with `(value_id, claim_id)` and its claiming worker identity, hold an element or binding release in pending, paused, and partly completed states while exercising concurrent timeouts, polls, retries and publication paths under Miri with Stacked Borrows / Tree Borrows checking, and record claiming-worker identity, destructor entry counts, and publication events (distinguishing legal continuation of the original `(value_id, claim_id)` from illegal restart, pre-entry or mid-flight steal, or replay).
 Cases `CR13`–`CR32` use *Fixture O (pending-release observer harness)*: pause an element or binding pending release behind its dependency, probe during ordinary polls *before* any timeout expires as well as *after* an external observer's deadline/timeout expires, and inspect ownership, storage reuse, completion reports, backing allocations and runtime infrastructure.
 
 [cols="1,1,6,3",options="header"]
@@ -612,7 +625,7 @@ Cases `CR13`–`CR32` use *Fixture O (pending-release observer harness)*: pause 
 | miri
 a|
 * Setup: Fixture M for element releases, triggering repeated timeout/retry paths while a release is pending, paused or partly completed.
-* Expect: zero UB under Miri and zero replayed destruction invocations (`+drop_count <= 1+`, at most one destructor entry per value).
+* Expect: zero UB under Miri, unchanged `(value_id, claim_id)` and claiming-worker identity across any legal resume, and zero replayed destruction invocations (`+drop_count <= 1+`, at most one destructor entry per value).
 a|
 * <<req-ssr-cleanup-not-replayed,Element never replays pending release as destruction>>
 
@@ -707,8 +720,8 @@ a|
 | [[case-cr13]]CR13
 | test
 a|
-* Setup: Fixture O on an element pending release, letting the observer time out and inspecting owner validity.
-* Expect: the timed-out observer revokes nothing; the pending-release owner remains valid until cleanup completes.
+* Setup: Fixture O on an element pending release, inspecting owner validity both (a) during ordinary polling before any timeout and (b) after the observer times out.
+* Expect: in both phases, neither an ordinary observer nor a timed-out observer revokes anything; the pending-release owner remains valid until cleanup completes.
 a|
 * <<req-ssr-cleanup-not-revoked,Element observer never revokes pending-release owner>>
 
@@ -755,8 +768,8 @@ a|
 | [[case-cr19]]CR19
 | test
 a|
-* Setup: Fixture O on an element pending release with allocator free hooks armed on the pending value's backing storage.
-* Expect: the timed-out observer triggers zero free calls on the pending release's backing storage.
+* Setup: Fixture O on an element pending release with allocator free hooks armed on the pending value's backing storage, probing both (a) during ordinary polling before any timeout and (b) after the observer times out.
+* Expect: in both phases, zero observer-induced free calls occur on the pending release's backing storage.
 a|
 * <<req-ssr-cleanup-not-free-backing-element,Element observer never frees pending-release backing>>
 
@@ -771,8 +784,8 @@ a|
 | [[case-cr21]]CR21
 | test
 a|
-* Setup: Fixture O on an element pending release with release traps armed on routes, tables, queues, workers and startup regions.
-* Expect: the timed-out observer triggers zero frees on any runtime infrastructure.
+* Setup: Fixture O on an element pending release with release traps armed on routes, tables, queues, workers and startup regions, probing both (a) during ordinary polling before any timeout and (b) after the observer times out.
+* Expect: in both phases, zero observer-induced frees occur on any runtime infrastructure.
 a|
 * <<req-ssr-cleanup-not-free-infra-element,Element observer never frees pending-release infrastructure>>
 
@@ -787,8 +800,8 @@ a|
 | [[case-cr23]]CR23
 | test
 a|
-* Setup: Fixture O on a binding deferred-return pending release, letting the observer time out and inspecting binding owner validity.
-* Expect: the timed-out observer revokes nothing; the binding pending-release owner remains valid until return completes.
+* Setup: Fixture O on a binding deferred-return pending release, inspecting binding owner validity both (a) during ordinary polling before any timeout and (b) after the observer times out.
+* Expect: in both phases, neither an ordinary observer nor a timed-out observer revokes anything; the binding pending-release owner remains valid until return completes.
 a|
 * <<req-ssr-cleanup-not-revoke-binding,Binding observer never revokes pending-release owner>>
 
@@ -835,8 +848,8 @@ a|
 | [[case-cr29]]CR29
 | test
 a|
-* Setup: Fixture O on a binding deferred-return pending release with allocator free hooks armed on the deferred return's backing storage.
-* Expect: the timed-out observer triggers zero free calls on the pending release's backing storage.
+* Setup: Fixture O on a binding deferred-return pending release with allocator free hooks armed on the deferred return's backing storage, probing both (a) during ordinary polling before any timeout and (b) after the observer times out.
+* Expect: in both phases, zero observer-induced free calls occur on the pending release's backing storage.
 a|
 * <<req-ssr-cleanup-not-free-backing-binding,Binding observer never frees pending-release backing>>
 
@@ -851,8 +864,8 @@ a|
 | [[case-cr31]]CR31
 | test
 a|
-* Setup: Fixture O on a binding deferred-return pending release with release traps armed on binding ports, nodes, services, arenas, workers and tables.
-* Expect: the timed-out observer triggers zero frees on any runtime infrastructure.
+* Setup: Fixture O on a binding deferred-return pending release with release traps armed on binding ports, nodes, services, arenas, workers and tables, probing both (a) during ordinary polling before any timeout and (b) after the observer times out.
+* Expect: in both phases, zero observer-induced frees occur on any runtime infrastructure.
 a|
 * <<req-ssr-cleanup-not-free-infra-binding,Binding observer never frees pending-release infrastructure>>
 

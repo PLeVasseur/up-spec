@@ -13,7 +13,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 Single-hop route counters observe only the local queue and transport boundary, whereas E2E diagnostic figures observe the full end-to-end stretch from sender encode to receiver decode.
-For each declared sender on stateful non-response routes, the E2E wire maintains per-sender atomic figures—each in its own distinct atomic object, readable without taking the slot lock, and saturating at `2^32 - 1`—covering lost, late, and pending frames, counter gaps, restarts, resyncs, and refusals by kind, along with per-sender join-point records and pre-adoption undelivered counts that distinguish proven exact counts from `unknown` without ever altering replay or recovery rules.
+For each declared sender on stateful non-response routes, the E2E wire maintains per-sender atomic figures—each in its own distinct atomic object, readable without taking the slot lock, and saturating at `2^32 - 1`—covering lost, late, and pending frames, counter gaps, restarts, resyncs, and refusals by kind, along with per-sender join-point records and the counts of frames not delivered and never arrived before adoption, which distinguish proven exact counts from `unknown` without ever altering replay or recovery rules.
 Bounded arrival-history storage, consistency publication, post-decode route-drop exclusions, and the shared verification table live in xref:arrival-history.adoc[Arrival history and route-drop exclusions].
 
 Part of xref:README.adoc[up-rust SEooC requirements: up-l1/wires/e2e].
@@ -37,7 +37,7 @@ Part of xref:README.adoc[up-rust SEooC requirements: up-l1/wires/e2e].
 | <<req-ssr-e2e-history-no-replay-change,History changes no replay>>; <<req-ssr-e2e-completeness-no-replay-change,completeness changes no replay>>; <<req-ssr-e2e-history-no-recovery-change,history changes no recovery>>; <<req-ssr-e2e-completeness-no-recovery-change,completeness changes no recovery>>
 
 | Immediate gap and adoption accounting
-| Each run of skipped counters increments `gaps` at most once and immediately when the skipping frame arrives; adopting an incarnation at counter `c` adds `c` to *not delivered before adoption*, reports *never arrived before adoption* as exact only when retained history proves it (else `unknown`, explicitly distinct from zero), keeps cumulative figures with any unknown contribution marked incomplete, and records the join incarnation and counter on the first frame.
+| Each run of skipped counters increments `gaps` at most once, and at once, when the frame that skips it is delivered (a refused frame opens no gap); adopting an incarnation at counter `c` adds `c` to *not delivered before adoption*, reports *never arrived before adoption* as exact only when retained history proves it (else `unknown`, explicitly distinct from zero), keeps cumulative figures with any unknown contribution marked incomplete, and records the join incarnation and counter on each sender's first accepted frame that establishes its reference incarnation (earlier rejected frames never set them).
 | <<req-ssr-e2e-gap-counted-at-once,Gap counted on skip>>; <<req-ssr-e2e-gap-counted-once,at most once>>; <<req-ssr-e2e-gap-counted-without-delay,immediately>>; <<req-ssr-e2e-adoption-not-delivered,adoption adds c>>; <<req-ssr-e2e-never-arrived-reported,exact only when proven>>; <<req-ssr-e2e-never-arrived-reported-at-adoption,reported at adoption>>; <<req-ssr-e2e-never-arrived-unknown,unknown on incomplete history>>; <<req-ssr-e2e-never-arrived-unknown-distinct,unknown distinct from zero>>; <<req-ssr-e2e-cumulative-incomplete,sticky incomplete>>; <<req-ssr-e2e-join-recorded,join incarnation>>; <<req-ssr-e2e-join-counter-recorded,join counter>>
 
 | Bounded history and route-drop exclusions
@@ -56,7 +56,7 @@ Part of xref:README.adoc[up-rust SEooC requirements: up-l1/wires/e2e].
 | `0`
 | `0`
 
-| First copy of counter `7` arrives inside the window
+| First arrival of counter `7` inside the window (delivered late on a request route, refused as late on a topic route; either way it fills the hole)
 | `1`
 | `4`
 | `1`
@@ -81,7 +81,7 @@ The E2E wire *MUST* keep, for each declared sender, a figure of lost frames.
 
 *Use and limits.*
 
-* Because *lost* and *pending* live in distinct atomic objects (<<req-ssr-e2e-figures-distinct-atomics,per-sender E2E figures never share an atomic object>>), unsynchronized reads of the two fields are not jointly atomic: during the transition that moves an evicted counter from *pending* to *lost*, a concurrent reader observing old *lost* and new *pending* can temporarily see their sum drop by 1 unless the reader reads *lost* after *pending* (assuming updates increment *lost* before decrementing *pending*) or re-reads across stable values. By contrast, *gaps* increments monotonically in one atomic on arrival of the skipping frame (<<req-ssr-e2e-gap-counted-without-delay,E2E wire counts revealed counter gaps immediately>>) and provides a single-atomic immediate signal without cross-field tearing, while *lost* alone lags gap revelation by up to 63 advances of the highest delivered counter.
+* *Lost* and *pending* live in distinct atomic objects (<<req-ssr-e2e-figures-distinct-atomics,per-sender E2E figures never share an atomic object>>), and each is individually atomic: a read of either returns a value that figure held. These items give no publication order or synchronization between the two objects, so two separate reads are not a joint snapshot, and no reading order or repetition of reads lets a reader infer a consistent sum of *lost* and *pending*; during the transition that moves an evicted counter from *pending* to *lost*, such a sum can appear to differ from every real state. By contrast, *gaps* increments monotonically in one atomic when the skipping frame is delivered (<<req-ssr-e2e-gap-counted-without-delay,E2E wire counts revealed counter gaps immediately>>) and provides a single-atomic immediate signal, while *lost* alone lags gap revelation by up to 63 advances of the highest delivered counter.
 * The figures do not count the lost tail of an incarnation, or frames sent before the receiver started.
 --
 
@@ -116,7 +116,8 @@ Verification:: test, heap-window (<<arrival-history.adoc#case-fg3,FG3>>, <<arriv
 --
 The E2E wire *MUST* keep, for each declared sender, a figure of pending frames.
 
-* *Pending* is a gauge whose unit is open missing counters currently inside the 64-counter sliding window (not runs: from a clean window at counter `4`, delivering counter `10` increments *gaps* by `1` and sets *pending* to `5` with *lost* = `0`; subsequently delivering counter `7` drops *pending* to `4` and increments *late* by `1`).
+* *Pending* is a gauge whose unit is open missing counters currently inside the 64-counter sliding window (not runs: from a clean window at counter `4`, delivering counter `10` increments *gaps* by `1` and sets *pending* to `5` with *lost* = `0`; the subsequent first arrival of counter `7` inside the window drops *pending* to `4` and increments *late* by `1`, whether the route delivers it late, as a request route does, or refuses it as late, as a topic route does, because both fill the hole).
+Because the window always contains the highest delivered counter, at most 63 counters can be pending, so in operation *pending* stays far below the saturation bound of <<req-ssr-e2e-figures-saturating,E2E figures saturate at 2^32 minus 1>>.
 --
 
 [horizontal]
@@ -141,6 +142,8 @@ Verification:: test, heap-window (<<arrival-history.adoc#case-fg1,FG1>>, <<arriv
 [.specitem,oft-sid="req~ssr-e2e-figures-restarts~1",oft-title="The E2E wire keeps a figure of restarts for each declared sender",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
 The E2E wire *MUST* keep, for each declared sender, a figure of restarts.
+
+* A *restart* is the event that xref:../../../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-newer-restart-counted[newer incarnation counts a restart] names: for a sender declared increasing, delivery of a frame whose incarnation is newer than the newest adopted. It is counted for the sender whose declaration the frame matched on a stateful non-response route.
 --
 
 [horizontal]
@@ -153,6 +156,8 @@ Verification:: test, heap-window (<<arrival-history.adoc#case-fg5,FG5>>, <<arriv
 [.specitem,oft-sid="req~ssr-e2e-figures-resyncs~1",oft-title="The E2E wire keeps a figure of resyncs for each declared sender",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
 The E2E wire *MUST* keep, for each declared sender, a figure of resyncs.
+
+* A *resync* is the event that xref:../../../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-adopted-resync-counted[run completion counts a resync] names: a run of another incarnation reaching `+resync_frames+` and being adopted. It is counted for the sender whose declaration the frame matched on a stateful non-response route.
 --
 
 [horizontal]
@@ -165,6 +170,8 @@ Verification:: test, heap-window (<<arrival-history.adoc#case-fg6,FG6>>, <<arriv
 [.specitem,oft-sid="req~ssr-e2e-figures-refusals-by-kind~1",oft-title="The E2E wire keeps figures of refusals by kind for each declared sender",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
 The E2E wire *MUST* keep, for each declared sender, figures of refusals by kind.
+
+* A refusal is attributed to the declared sender whose slot judged the frame on a stateful non-response route, and is counted under its named kind. A frame refused as an identity mismatch has no attributable sender and changes no sender's figures (<<arrival-history.adoc#req-ssr-e2e-mismatch-no-figures,identity-mismatch refused frames alter no sender figures>>).
 --
 
 [horizontal]
@@ -308,6 +315,12 @@ Verification:: test (<<arrival-history.adoc#case-fg6,FG6>>)
 
 === Gaps, adoption accounting, and join coordinates
 
+At an adoption of an incarnation at counter `c`, two different quantities are reported.
+*Not delivered before adoption* adds `c` (<<req-ssr-e2e-adoption-not-delivered,incarnation adoption adds counter c to undelivered figures>>).
+*Never arrived before adoption* is `c` less the number of distinct counters of that incarnation in `0` through `c - 1` that arrived, including arrivals that were refused before adoption and counting duplicates only once; it is exact only where retained history proves it.
+For example, with complete history, prefix arrivals `1, 1, 3` before adoption at `c = 5` give *not delivered before adoption* `5` and *never arrived before adoption* `5 - 2 = 3`, the same as arrivals `1, 3` (<<arrival-history.adoc#case-fg25,FG25>>).
+The items below state when each is reported and how.
+
 [[req-ssr-e2e-gap-counted-at-once]]
 .E2E wire counts gaps when skipping frames arrive (`+req~ssr-e2e-gap-counted-at-once~1+`)
 [.specitem,oft-sid="req~ssr-e2e-gap-counted-at-once~1",oft-title="The E2E wire counts a gap for each run of counters that a delivered frame skips, when that frame reveals it",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
@@ -364,10 +377,10 @@ Allocated to:: the E2E wire
 Verification:: test (<<arrival-history.adoc#case-fg23,FG23>>)
 
 [[req-ssr-e2e-never-arrived-reported]]
-.Undelivered pre-adoption counts report exact only when proven (`+req~ssr-e2e-never-arrived-reported~1+`)
+.Never-arrived pre-adoption counts exact only when proven (`+req~ssr-e2e-never-arrived-reported~1+`)
 [.specitem,oft-sid="req~ssr-e2e-never-arrived-reported~1",oft-title="The figures report frames never arrived before adoption as exact only where retained history proves it",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
-* When reporting the count of frames _never arrived before adoption_ at an adoption of an incarnation at counter c (<<req-ssr-e2e-never-arrived-reported-at-adoption,Incarnation adoption reports undelivered pre-adoption frame counts>>):
+* When reporting the count of frames _never arrived before adoption_ at an adoption of an incarnation at counter c (<<req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>):
 ** For counters from 0 through c - 1, *never arrived before adoption* is c less the distinct frames of that incarnation that arrived in that prefix, including arrivals refused before adoption and counting duplicates only once.
 ** The wire *MUST* report that count as exact only when its retained distinct-arrival history proves it, subject to saturation.
 --
@@ -382,12 +395,12 @@ Distinct arrivals outside retained history cannot always be distinguished from d
 So an explicit unknown preserves the observation limit without stopping traffic or requiring unbounded storage.
 
 [[req-ssr-e2e-never-arrived-reported-at-adoption]]
-.Incarnation adoption reports undelivered pre-adoption frame counts (`+req~ssr-e2e-never-arrived-reported-at-adoption~1+`)
+.Adoption reports never-arrived pre-adoption frame counts (`+req~ssr-e2e-never-arrived-reported-at-adoption~1+`)
 [.specitem,oft-sid="req~ssr-e2e-never-arrived-reported-at-adoption~1",oft-title="At each adoption of an incarnation at counter c, the E2E wire reports the count of frames never arrived before adoption",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
 * At each adoption of an incarnation at counter c (<<req-ssr-e2e-adoption-not-delivered,incarnation adoption adds counter c to undelivered figures>>), the E2E wire *MUST* report the count of frames _never arrived before adoption_.
 ** For counters from 0 through c - 1, *never arrived before adoption* is c less the distinct frames of that incarnation that arrived in that prefix, including arrivals refused before adoption and counting duplicates only once.
-** Whether that count is reported as exact or as unknown is stated in <<req-ssr-e2e-never-arrived-reported,undelivered pre-adoption counts report exact only when proven>>, <<req-ssr-e2e-never-arrived-unknown,undelivered pre-adoption counts report unknown when history lapses>> and <<req-ssr-e2e-never-arrived-unknown-distinct,unknown pre-adoption undelivered counts stay distinct from zero>>.
+** Whether that count is reported as exact or as unknown is stated in <<req-ssr-e2e-never-arrived-reported,never-arrived pre-adoption counts exact only when proven>>, <<req-ssr-e2e-never-arrived-unknown,never-arrived pre-adoption counts report unknown when history lapses>> and <<req-ssr-e2e-never-arrived-unknown-distinct,unknown never-arrived pre-adoption counts stay distinct from zero>>.
 --
 
 [horizontal]
@@ -396,10 +409,10 @@ Allocated to:: the E2E wire
 Verification:: test (<<arrival-history.adoc#case-fg25,FG25>>)
 
 [[req-ssr-e2e-never-arrived-unknown]]
-.Undelivered pre-adoption counts report unknown when history lapses (`+req~ssr-e2e-never-arrived-unknown~1+`)
+.Never-arrived pre-adoption counts report unknown when history lapses (`+req~ssr-e2e-never-arrived-unknown~1+`)
 [.specitem,oft-sid="req~ssr-e2e-never-arrived-unknown~1",oft-title="The figures report frames never arrived before adoption as unknown where the necessary history is incomplete",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
-* When reporting the count of frames _never arrived before adoption_ at an adoption of an incarnation at counter c (<<req-ssr-e2e-never-arrived-reported-at-adoption,Incarnation adoption reports undelivered pre-adoption frame counts>>):
+* When reporting the count of frames _never arrived before adoption_ at an adoption of an incarnation at counter c (<<req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>):
 ** For counters from 0 through c - 1, *never arrived before adoption* is c less the distinct frames of that incarnation that arrived in that prefix, including arrivals refused before adoption and counting duplicates only once.
 ** When the necessary history is incomplete, the wire *MUST* report unknown.
 --
@@ -410,10 +423,10 @@ Allocated to:: the E2E wire
 Verification:: test (<<arrival-history.adoc#case-fg26,FG26>>)
 
 [[req-ssr-e2e-never-arrived-unknown-distinct]]
-.Unknown pre-adoption undelivered counts stay distinct from zero (`+req~ssr-e2e-never-arrived-unknown-distinct~1+`)
+.Unknown never-arrived pre-adoption counts stay distinct from zero (`+req~ssr-e2e-never-arrived-unknown-distinct~1+`)
 [.specitem,oft-sid="req~ssr-e2e-never-arrived-unknown-distinct~1",oft-title="An unknown count of frames never arrived before adoption is reported explicitly distinct from an exact zero",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
-* When reporting the count of frames _never arrived before adoption_ at an adoption of an incarnation at counter c (<<req-ssr-e2e-never-arrived-reported-at-adoption,Incarnation adoption reports undelivered pre-adoption frame counts>>):
+* When reporting the count of frames _never arrived before adoption_ at an adoption of an incarnation at counter c (<<req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>):
 ** For counters from 0 through c - 1, *never arrived before adoption* is c less the distinct frames of that incarnation that arrived in that prefix, including arrivals refused before adoption and counting duplicates only once.
 ** Where the wire reports unknown because the necessary history is incomplete, it *MUST* report that unknown explicitly distinct from an exact zero.
 --
@@ -427,7 +440,7 @@ Verification:: test (<<arrival-history.adoc#case-fg27,FG27>>)
 .Cumulative figures with unknown contributions stay marked incomplete (`+req~ssr-e2e-cumulative-incomplete~1+`)
 [.specitem,oft-sid="req~ssr-e2e-cumulative-incomplete~1",oft-title="A cumulative figure with any unknown contribution stays marked incomplete",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
 --
-* When reporting the count of frames _never arrived before adoption_ at an adoption of an incarnation at counter c (<<req-ssr-e2e-never-arrived-reported-at-adoption,Incarnation adoption reports undelivered pre-adoption frame counts>>):
+* When reporting the count of frames _never arrived before adoption_ at an adoption of an incarnation at counter c (<<req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>):
 ** A cumulative figure with any unknown contribution *MUST* remain marked incomplete; a later exact contribution does not restore completeness.
 --
 

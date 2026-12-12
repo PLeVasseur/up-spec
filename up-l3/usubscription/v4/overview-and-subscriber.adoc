@@ -96,18 +96,20 @@ In a distributed pubsub network, there exist two subscription scenarios: local s
 
 [.specitem,oft-sid="def~usubscription-v4-local-and-remote~1",oft-tags="uSubscription"]
 --
-In the local case a client subscribes to messages published by a _uEntity_ on the same transport network, with both parties using the same pubsub implementation.
-In contrast, a remote subscription scenario involves publishers and subscribers using different pubsub implementations and/or being located on different systems.
+A subscription is classified in this order:
+
+. *Different systems (different authorities):* *remote*, even if publisher and subscriber share the same transport network and pubsub implementation (for example, two authorities sharing one MQTT broker).
+. *Same system (same authority), same transport network, and same pubsub implementation:* *local*.
+. *Same system (same authority), different transport networks or different pubsub implementations:* *remote* for cross-transport forwarding. If the deployment runs a distinct peer uSubscription service instance for the publisher's transport domain on that authority (identified by its deployment-assigned `ue_instance_id`), the local service addresses remote requests to that peer instance; if one shared uSubscription service serves both transports on that authority, it handles the subscription locally (publishing on its change topic for the local dispatcher) and sends no self-addressed remote request.
 --
 
-.A local subscription
+.Topology examples and peer selection
 ====
-Imagine an MQTT broker used by publishers and subscribers, all deployed within the same system context.
-====
-
-.A remote subscription
-====
-A client interacting with a co-located MQTT broker to subscribe to messages that originate from a low-level mechatronics device, being published via SOME/IP.
+* *Local:* publisher and subscriber are both on authority `vehicle`, connected to the same MQTT broker using the same MQTT pubsub implementation. No remote `Subscribe()` is sent.
+* *Remote across authorities on one broker:* subscriber on `cloud` subscribes to `//vehicle/A1B/1/1/9A10`, even though both authorities use the same MQTT broker. Different authorities make this *remote*; the uSubscription service on `cloud` sends remote `Subscribe()` to the uSubscription service on `vehicle`.
+* *Same authority, different transports:* an MQTT subscriber on `vehicle` subscribes to a topic published over SOME/IP on `vehicle`.
+  - If `vehicle` runs one shared uSubscription service (`//vehicle/0/1/4/0`) for both transports, that service tracks the subscriber locally and publishes the change so the local dispatcher bridges SOME/IP to MQTT (no remote self-call).
+  - If `vehicle` separates transport domains into distinct uSubscription instances (`//vehicle/0/1/4/0` for MQTT and `//vehicle/0/2/4/0` for SOME/IP), instance `1` sends remote `Subscribe()` to peer instance `2` (`//vehicle/0/2/4/1`).
 ====
 
 A remote subscription needs a dispatcher (`uStreamer`) that forwards published messages from one pubsub network to another.
@@ -173,19 +175,19 @@ For accepted requests, combine the applicable tracking and remote actions. Handl
 | <<_local_tracking_persistence_and_expiration,Expiration checks>>
 
 | Accepted request
-| Track and store the client and topic persistently. An omitted expiration leaves tracking in effect until cancellation. On expiry stop tracking and set the relationship to `UNSUBSCRIBED`.
+| Track and store the client and topic persistently. An omitted `expiration` tracks without a time limit until client cancellation or authorized `Reset()`. On expiry stop tracking and set the relationship to `UNSUBSCRIBED`.
 | <<_local_tracking_persistence_and_expiration,Tracking and expiration>>
 
 | Client already subscribed
-| Update a changed expiration and return the current status. Apply any pending remote action below as well.
+| Update a changed `expiration` (including finite-to-omitted and omitted-to-finite) and any changed `samplePeriod`, then return the current status. Apply any applicable remote action below as well (for example, a new remote attempt after an earlier refusal).
 | <<_local_tracking_persistence_and_expiration,Repeated requests>>
 
 | Local relationship uninitialized or `UNSUBSCRIBED`
 | Transition to `SUBSCRIBED`.
 | xref:topics-states-and-notifications.adoc#usubscription-states[Local transition]
 
-| First accepted call for a remote topic with no remote subscription held for it
-| Send `Subscribe()` to the service at the topic's authority. The remote subscription counts as established only after a successful reply carrying `SUBSCRIBED`.
+| First accepted call for a remote topic with no established remote subscription held and no remote `Subscribe()` in flight (including after a remote refusal left tracked clients `UNSUBSCRIBED`)
+| Send `Subscribe()` to the peer uSubscription service (at the remote topic's authority, or to the distinct same-authority peer instance when separated by transport domain). The remote subscription counts as established only after a successful reply carrying `SUBSCRIBED`.
 | <<_remote_subscriptions_and_change_notifications,Remote subscription rules>>
 
 | Remote `Unsubscribe()` still awaiting positive confirmation
@@ -196,8 +198,8 @@ For accepted requests, combine the applicable tracking and remote actions. Handl
 | Set every still-tracked client relationship for this topic to `SUBSCRIBE_PENDING`.
 | <<_remote_subscriptions_and_change_notifications,Remote send rules>>
 
-| Successful remote reply carrying a status
-| Apply the returned status to every client still tracked for this topic. A positive confirmation changes a pending relationship to `SUBSCRIBED`.
+| Successful remote reply carrying an admissible client-topic status (`SUBSCRIBED`, `UNSUBSCRIBED`, or `SUBSCRIBE_PENDING`)
+| Apply the returned status to every client still tracked for this topic. A positive confirmation (`SUBSCRIBED`) changes a pending relationship to `SUBSCRIBED`. `STATUS_UNSPECIFIED` (`0`), command-only `UNSUBSCRIBE_PENDING` (`4`), and unrecognized enum values are inadmissible and are not copied into client-topic state.
 | <<_remote_subscriptions_and_change_notifications,Status propagation>>, xref:topics-states-and-notifications.adoc#usubscription-states[confirmation transition]
 
 | Remote failure status
@@ -271,12 +273,14 @@ When a client calls the `Subscribe()` operation for a topic that it is already s
 
 .Status returned for a repeated subscription
 ====
-`SUBSCRIBED` or `SUBSCRIBE_PENDING`
+* Client C holds a local or confirmed remote subscription (`SUBSCRIBED`) and repeats `Subscribe(T)` with no past expiration: the service updates any changed attributes and returns `(T, SUBSCRIBED)`.
+* Client C is `SUBSCRIBE_PENDING` while a remote `Subscribe(T)` is in flight and repeats `Subscribe(T)`: returns `(T, SUBSCRIBE_PENDING)`.
+* Client C is still tracked in `UNSUBSCRIBED` after an earlier remote refusal (with no remote `Subscribe(T)` in flight) and repeats `Subscribe(T)`: the call starts a new remote `Subscribe(T)` attempt and returns `(T, SUBSCRIBE_PENDING)`.
 ====
 
 [.specitem,oft-sid="req~usubscription-v4-subscribe-no-expiration~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When an accepted subscription request does not specify an `expiration` time, uSubscription service *MUST* track the associated client-topic subscription until the subscription is canceled by the client.
+When an accepted subscription request does not specify an `expiration` time, uSubscription service *MUST* track the associated client-topic subscription without a time limit until the subscription is canceled by the client via `Unsubscribe()` or cleared by an authorized xref:reset-objects-and-sequences.adoc#reset-operation[`Reset()`].
 --
 
 [.specitem,oft-sid="req~usubscription-v4-subscribe-expiration~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -301,7 +305,7 @@ If `expiration` time is set in the past when the associated `Subscribe()` reques
 
 [.specitem,oft-sid="req~usubscription-v4-subscribe-expiration-extension~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a client calls the `Subscribe()` operation for a topic that it is already subscribed to where the `expiration` field value differs from the current expiration time and is not set in the past when uSubscription service processes the request, uSubscription service *MUST* update the `expiration` field of the subscription with the new value.
+When a client calls the `Subscribe()` operation for a topic that it is already subscribed to where the `expiration` field value differs from the current expiration time (including changing from a finite timestamp to omitted or from omitted to a non-past finite timestamp) and is not set in the past when uSubscription service processes the request, uSubscription service *MUST* update the `expiration` field of the subscription with the new value.
 --
 
 [.specitem,oft-sid="req~usubscription-v4-subscribe-expiration-extension-past~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -316,16 +320,31 @@ When a client calls the `Subscribe()` operation for a topic that it is already s
 
 NOTE: A `Subscribe()` request whose `expiration` time is in the past fails with `InvalidArgument` and neither creates a new subscription nor modifies or removes an existing one. To end an existing subscription, the client calls <<unsubscribe-operation,`Unsubscribe()`>>.
 
+*Repeated `Subscribe()` attribute updates and shared upstream policy:*
+
+* *Per-client `expiration` transitions:* repeating `Subscribe()` with `expiration` omitted on a finite subscription clears the time limit (infinite until `Unsubscribe()` or `Reset()`); repeating with a non-past finite `expiration` on an unlimited subscription sets that finite deadline. Either change triggers xref:topics-states-and-notifications.adoc#subscription-change-notifications[change notifications and publication].
+* *Per-client `samplePeriod` updates:* each client's tracked `Subscription` record holds that client's own `samplePeriod`. When an accepted repeated `Subscribe()` supplies a different `samplePeriod` (or adds/omits `samplePeriod` compared with the stored value), the service updates that client's stored `samplePeriod` and emits the corresponding xref:topics-states-and-notifications.adoc#subscription-change-notifications[change notification and publication].
+* *Shared upstream remote subscription with multiple clients:* when multiple local clients subscribe to the same remote topic T with different `expiration` or `samplePeriod` values, each client keeps its own local `Subscription` record while the local service shares one upstream remote subscription under its own identity. Upstream attribute aggregation is governed by local service/deployment policy: the upstream remote subscription must not expire while any local client remains tracked (typically omitting `expiration` upstream and issuing remote `Unsubscribe()` when local demand ends, or maintaining upstream `expiration` at or beyond the latest local deadline), and the upstream `samplePeriod` is chosen to satisfy the fastest local subscriber (omitted whenever any tracked client omits `samplePeriod`, otherwise the minimum requested period across tracked clients, with per-client downsampling left to the local dispatcher).
+
+.Two clients with different `expiration` and `samplePeriod` sharing one remote topic
+====
+At `12:00:00.000Z`, C1 calls `Subscribe(T, expiration: 12:05:00.000Z, samplePeriod: 20)`. The local service tracks C1 with `(12:05Z, 20 ms)` and sends remote `Subscribe(T)` (omitting upstream `expiration` under service policy and requesting `samplePeriod: 20`); the peer confirms `SUBSCRIBED`.
+At `12:01:00.000Z`, C2 calls `Subscribe(T, expiration: 12:15:00.000Z, samplePeriod: 50)`. No remote `Subscribe()` is required to establish T; C2 enters `SUBSCRIBED` with local record `(12:15Z, 50 ms)` while the upstream subscription stays at `20 ms` (fast enough for both C1 and C2).
+At `12:05:00.001Z`, C1's subscription expires: C1–T becomes `UNSUBSCRIBED`, C1 receives its expiry `Notification`, the change is published, and C1 is no longer tracked. Because C2 is still tracked until `12:15Z`, the shared upstream remote subscription stays active for C2 (under policy, the service may optionally send an updated remote `Subscribe(T, samplePeriod: 50)` to relax upstream forwarding).
+====
+
 ==== Remote subscriptions and change notifications
 
+[[req-usubscription-v4-subscribe-remote]]
 [.specitem,oft-sid="req~usubscription-v4-subscribe-remote~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a client makes the first call to `Subscribe()` for a xref:local-remote-subscriptions[remote] topic while uSubscription service holds no remote subscription for that topic, and the request is accepted (its `topic` passes the xref:topics-states-and-notifications.adoc#usubscription-topics[topic UURI rules] and its `expiration` time is not set in the past when uSubscription service processes the request), uSubscription service *MUST* send a `Subscribe()` request for that topic to the uSubscription service running on the host indicated by the remote topic _authority_.
+When a client makes the first call to `Subscribe()` for a xref:local-remote-subscriptions[remote] topic while uSubscription service holds no established remote subscription for that topic and no remote `Subscribe()` request is currently in flight (including when starting a new attempt after an earlier remote refusal left tracked clients `UNSUBSCRIBED`), and the request is accepted (its `topic` passes the xref:topics-states-and-notifications.adoc#usubscription-topics[topic UURI rules] and its `expiration` time is not set in the past when uSubscription service processes the request), uSubscription service *MUST* send a `Subscribe()` request for that topic to the peer uSubscription service running on the host indicated by the remote topic _authority_ (or, for a cross-transport remote topic on the same authority where transport domains use separate uSubscription instances, to that peer instance; a single shared service serving both transports on the same authority does not send a self-addressed request).
 --
 
+[[req-usubscription-v4-subscribe-remote-establish]]
 [.specitem,oft-sid="req~usubscription-v4-subscribe-remote-establish~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a client makes the first call to `Subscribe()` for a xref:local-remote-subscriptions[remote] topic while uSubscription service holds no remote subscription for that topic, and the request is accepted (its `topic` passes the xref:topics-states-and-notifications.adoc#usubscription-topics[topic UURI rules] and its `expiration` time is not set in the past when uSubscription service processes the request), uSubscription service *MUST* consider the remote subscription to that topic established only once the uSubscription service running on the host indicated by the remote topic _authority_ returns a successful reply carrying `SUBSCRIBED`.
+When a client makes the first call to `Subscribe()` for a xref:local-remote-subscriptions[remote] topic while uSubscription service holds no established remote subscription for that topic and no remote `Subscribe()` request is currently in flight, and the request is accepted (its `topic` passes the xref:topics-states-and-notifications.adoc#usubscription-topics[topic UURI rules] and its `expiration` time is not set in the past when uSubscription service processes the request), uSubscription service *MUST* consider the remote subscription to that topic established only once the peer uSubscription service returns a successful reply carrying `SUBSCRIBED`.
 --
 
 [.specitem,oft-sid="req~usubscription-v4-subscribe-remote-pending~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -336,13 +355,30 @@ When a local uSubscription service sends a `Subscribe()` request to a remote uSu
 [[req-usubscription-v4-subscribe-remote-response]]
 [.specitem,oft-sid="req~usubscription-v4-subscribe-remote-response~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a local uSubscription service receives a successful reply carrying a xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] to a remote `Subscribe()` request, the local uSubscription service *MUST* set the xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] of each client/topic combination involving the subscribed remote topic whose client it still tracks as a subscriber to that topic to the status returned by the remote uSubscription service.
+When a local uSubscription service receives a successful reply carrying an admissible client-topic xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] (`SUBSCRIBED`, `UNSUBSCRIBED`, or `SUBSCRIBE_PENDING` — excluding the proto3 unset default `STATUS_UNSPECIFIED` (`0`), command-only `UNSUBSCRIBE_PENDING` (`4`), and unrecognized enum values) to a remote `Subscribe()` request, the local uSubscription service *MUST* set the xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] of each client/topic combination involving the subscribed remote topic whose client it still tracks as a subscriber to that topic to the status returned by the remote uSubscription service.
 --
 
-.Status returned by a remote uSubscription service
-====
-`SUBSCRIBED` or `UNSUBSCRIBED`
-====
+.Wire `SubscriptionStatus` admissibility in a remote `SubscribeResponse`
+[cols="2,2,4",options="header"]
+|===
+| Protobuf wire value | Admissible client-topic state? | Local handling on a successful remote `SubscribeResponse`
+
+| `STATUS_SUBSCRIBED` (`3`)
+| Yes (`SUBSCRIBED`)
+| Set every still-tracked relationship for the topic to `SUBSCRIBED` (<<req-usubscription-v4-subscribe-remote-response,status propagation>>); remote subscription is established (<<req-usubscription-v4-subscribe-remote-establish,remote establishment>>).
+
+| `STATUS_UNSUBSCRIBED` (`1`)
+| Yes (`UNSUBSCRIBED`)
+| Set every still-tracked relationship for the topic to `UNSUBSCRIBED` (refusal; <<req-usubscription-v4-subscribe-remote-response,status propagation>>); clients remain tracked, remote subscription is *not* established.
+
+| `STATUS_SUBSCRIBE_PENDING` (`2`)
+| Yes (`SUBSCRIBE_PENDING`)
+| Keep/set every still-tracked relationship to `SUBSCRIBE_PENDING` (for example, a multi-hop peer awaiting its own upstream; <<req-usubscription-v4-subscribe-remote-response,status propagation>>); remote subscription is *not* yet established.
+
+| `STATUS_UNSPECIFIED` (`0`), `STATUS_UNSUBSCRIBE_PENDING` (`4`), or unrecognized enum value
+| *No*
+| Not a valid client-topic status (`STATUS_UNSPECIFIED` is the proto3 unset wire default, distinct from initial `STATUS_UNSUBSCRIBED` = `1`, and `UNSUBSCRIBE_PENDING` is command-only per xref:topics-states-and-notifications.adoc#dsn-usubscription-v4-state-machine-remote-unsubscribe[remote unsubscribe ends the relationship immediately]). Do *not* copy it into client state (<<req-usubscription-v4-subscribe-remote-response,status propagation>>) and do *not* establish `SUBSCRIBED` (<<req-usubscription-v4-subscribe-remote-failure-not-subscribed,failure handling>>); treat the malformed reply as a remote failure (still-tracked clients remain `SUBSCRIBE_PENDING`).
+|===
 
 [[req-usubscription-v4-subscribe-remote-failure-not-subscribed]]
 [.specitem,oft-sid="req~usubscription-v4-subscribe-remote-failure-not-subscribed~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -364,10 +400,17 @@ A remote failure carries a {ucode_proto_ref}. For example, a request that expire
 | Remote outcome | Still-tracked relationships for the topic | Remote subscription | Rules
 
 | Successful reply carrying `SUBSCRIBED` | Become `SUBSCRIBED` | Established | <<req-usubscription-v4-subscribe-remote-response,Status propagation>>
-| Successful reply carrying `UNSUBSCRIBED` (refusal) | Become `UNSUBSCRIBED`; the clients stay tracked | Not established | <<req-usubscription-v4-subscribe-remote-response,Status propagation>>
-| Failure status | Never become `SUBSCRIBED` from this reply; stay `SUBSCRIBE_PENDING` unless another event changes them. The service may resend. | Not established | <<req-usubscription-v4-subscribe-remote-failure-not-subscribed,Failure handling>>, <<req-usubscription-v4-subscribe-remote-failure-resend,optional resend>>
+| Successful reply carrying `UNSUBSCRIBED` (refusal) | Become `UNSUBSCRIBED`; the clients stay tracked | Not established (no remote `Subscribe()` remains in flight; a subsequent accepted `Subscribe()` starts a new remote attempt) | <<req-usubscription-v4-subscribe-remote-response,Status propagation>>
+| Failure status (or inadmissible wire status) | Never become `SUBSCRIBED` from this reply; stay `SUBSCRIBE_PENDING` unless another event changes them. The service may resend. | Not established | <<req-usubscription-v4-subscribe-remote-failure-not-subscribed,Failure handling>>, <<req-usubscription-v4-subscribe-remote-failure-resend,optional resend>>
 | No reply within five minutes | Stay `SUBSCRIBE_PENDING` | Not established; retried while still required | xref:reset-objects-and-sequences.adoc#req-usubscription-v4-remote-retry-indefinitely[Timeout and retry rules]
 |===
+
+.Renewing demand after a remote refusal
+====
+. C1 calls `Subscribe(T)` for remote topic T. The local service tracks C1, sends remote `Subscribe(T)`, and returns `(T, SUBSCRIBE_PENDING)`.
+. The remote peer refuses with a successful reply carrying `UNSUBSCRIBED`. C1–T becomes `UNSUBSCRIBED`, C1 remains tracked, no remote subscription is established, and no remote `Subscribe(T)` is in flight. `FetchSubscriptions()` returns `[(T, C1, UNSUBSCRIBED)]`.
+. Later, C1 (or another client C2) calls `Subscribe(T)`. Because no remote subscription is established and no remote `Subscribe(T)` is in flight, this accepted call starts a new remote attempt: the local service sends a fresh remote `Subscribe(T)`, transitions every still-tracked relationship for T (C1–T, and C2–T if C2 called) to `SUBSCRIBE_PENDING`, and returns `(T, SUBSCRIBE_PENDING)`. `FetchSubscriptions()` now reports `SUBSCRIBE_PENDING` until the new reply arrives.
+====
 
 [[req-usubscription-v4-subscribe-unsubscribe-pending]]
 .Unexpired request during pending unsubscribe triggers remote Subscribe (`+req~usubscription-v4-subscribe-unsubscribe-pending~1+`)
@@ -385,7 +428,7 @@ When a client calls the `Subscribe()` operation for a remote topic for which a r
 
 [.specitem,oft-sid="req~usubscription-v4-subscribe-notifications~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-After a client calls the `Subscribe()` operation, uSubscription service *MUST* send a subscription change notification to that client whenever the subscription status of the topic is changed.
+After a client's `Subscribe()` request for a topic is accepted, while uSubscription service tracks that client-topic subscription relationship (including at the instant its `expiration` time is exceeded, sampled before tracking data is discarded, and ending when the client explicitly cancels via `Unsubscribe()` under <<req-usubscription-v4-unsubscribe-notifications,cancellation stops holder notifications>>), uSubscription service *MUST* send a subscription change `Notification` to that client whenever the xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] of that client-topic relationship changes.
 --
 
 In both examples `vehicle` is local, the topic is valid and the client starts without a subscription. The diagrams show the RPC and, in the second example, the holder's expiry notification.
@@ -524,31 +567,40 @@ When a client calls the `Unsubscribe()` operation for a remote topic with xref:r
 When a client calls the `Unsubscribe()` operation for a remote topic with xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] `SUBSCRIBE_PENDING`, uSubscription service *MUST* set xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] to `UNSUBSCRIBED`.
 --
 
+[[req-usubscription-v4-unsubscribe-notifications]]
 [.specitem,oft-sid="req~usubscription-v4-unsubscribe-notifications~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-After a client calls the `Unsubscribe()` operation, uSubscription service *MUST* stop sending subscription change Notifications to that client whenever there are any changes to the state of the subscription.
+After a client calls the `Unsubscribe()` operation for a topic, uSubscription service *MUST* stop sending that client holder subscription change `Notification` messages for that cancelled client-topic subscription (including for the cancellation transition itself; any independent observer registration held via xref:topics-states-and-notifications.adoc#register-for-notifications-operation[`RegisterForNotifications()`] is unaffected).
 --
 
+*Terminal change-record retention before tracking removal:*
+When the last client subscribed to a remote topic calls `Unsubscribe()`, the service captures the three fields of the terminal change record—the `topic`, the `subscriber`, and the new `SubscriptionStatus` (`UNSUBSCRIBED`)—before deleting that client's tracking data so the required xref:topics-states-and-notifications.adoc#req-usubscription-v4-change-topic[change-topic `Publish`] can be sent either before or after tracking removal. The four addressable rules below govern each field and the post-removal send timing.
+
+[[req-usubscription-v4-unsubscribe-last-remote-change-context]]
 [.specitem,oft-sid="req~usubscription-v4-unsubscribe-last-remote-change-context~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When the last client subscribed to a remote topic calls the `Unsubscribe()` operation on that topic, uSubscription service *MUST NOT* remove the data with which it tracks that client's subscription before it has made the topic of this change available for the `Publish` message that `+req~usubscription-v4-change-topic~1+` requires for it.
+When the last client subscribed to a remote topic calls `Unsubscribe()`, uSubscription service *MUST NOT* remove that client's subscription tracking data before capturing the `topic` of the terminal change record for the xref:topics-states-and-notifications.adoc#req-usubscription-v4-change-topic[change-topic `Publish`].
 --
 
+[[req-usubscription-v4-unsubscribe-last-remote-change-context-subscriber]]
 [.specitem,oft-sid="req~usubscription-v4-unsubscribe-last-remote-change-context-subscriber~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When the last client subscribed to a remote topic calls the `Unsubscribe()` operation on that topic, uSubscription service *MUST NOT* remove the data with which it tracks that client's subscription before it has made the subscriber of this change available for the `Publish` message that `+req~usubscription-v4-change-topic~1+` requires for it.
+When the last client subscribed to a remote topic calls `Unsubscribe()`, uSubscription service *MUST NOT* remove that client's subscription tracking data before capturing the `subscriber` of the terminal change record for the xref:topics-states-and-notifications.adoc#req-usubscription-v4-change-topic[change-topic `Publish`].
 --
 
+[[req-usubscription-v4-unsubscribe-last-remote-change-context-status]]
 [.specitem,oft-sid="req~usubscription-v4-unsubscribe-last-remote-change-context-status~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When the last client subscribed to a remote topic calls the `Unsubscribe()` operation on that topic, uSubscription service *MUST NOT* remove the data with which it tracks that client's subscription before it has made the new xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] of this change available for the `Publish` message that `+req~usubscription-v4-change-topic~1+` requires for it.
+When the last client subscribed to a remote topic calls `Unsubscribe()`, uSubscription service *MUST NOT* remove that client's subscription tracking data before capturing the new xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] of the terminal change record for the xref:topics-states-and-notifications.adoc#req-usubscription-v4-change-topic[change-topic `Publish`].
 --
 
+[[req-usubscription-v4-unsubscribe-last-remote-change-send-after-removal]]
 [.specitem,oft-sid="req~usubscription-v4-unsubscribe-last-remote-change-send-after-removal~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-Once uSubscription service has made the topic available as `+req~usubscription-v4-unsubscribe-last-remote-change-context~1+` requires, the subscriber available as `+req~usubscription-v4-unsubscribe-last-remote-change-context-subscriber~1+` requires, and the new xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] available as `+req~usubscription-v4-unsubscribe-last-remote-change-context-status~1+` requires, uSubscription service *MAY* send the `Publish` message required by `+req~usubscription-v4-change-topic~1+` after removing the client's subscription tracking data.
+Once uSubscription service has captured all three fields of the terminal change record (<<req-usubscription-v4-unsubscribe-last-remote-change-context,topic>>, <<req-usubscription-v4-unsubscribe-last-remote-change-context-subscriber,subscriber>>, and <<req-usubscription-v4-unsubscribe-last-remote-change-context-status,new>> xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus]), uSubscription service *MAY* send the xref:topics-states-and-notifications.adoc#req-usubscription-v4-change-topic[change-topic `Publish`] after removing the client's subscription tracking data.
 --
 
+[[usubscription-v4-two-pending-cancel]]
 .Two pending clients and one cancellation
 ====
 Clients C1 and C2 subscribe to remote topic T; one remote `Subscribe(T)` is outstanding and both relationships are `SUBSCRIBE_PENDING`.
@@ -556,7 +608,15 @@ C1 calls `Unsubscribe(T)`. C1–T becomes `UNSUBSCRIBED` and C1 is no longer tra
 The delayed reply then carries `SUBSCRIBED`. Only C2 is still tracked, so only C2–T becomes `SUBSCRIBED`. The peer holds one subscription for T, made under the local service's own identity, and it covers C2.
 ====
 
-Ending this subscription stops its holder notifications to the departing client. The xref:topics-states-and-notifications.adoc#subscription-change-message-topic[change publication] and any separate xref:topics-states-and-notifications.adoc#register-for-notifications-operation[observer registration] have their own rules.
+Ending this subscription stops only its holder notifications to the departing client. The xref:topics-states-and-notifications.adoc#subscription-change-message-topic[change publication] and any separate xref:topics-states-and-notifications.adoc#register-for-notifications-operation[observer registration] have their own rules.
+
+.Dual-role client (holder and registered observer) cancelling a subscription
+====
+Client C holds a subscription to topic T and also holds an active `RegisterForNotifications()` registration.
+
+* *When C calls `Unsubscribe(T)`:* the service sends *0* holder `Notification` messages to C (holder notifications cease for C–T), *1* change-topic `Publish` carrying `(T, C, UNSUBSCRIBED)`, and *1* observer `Notification` to C carrying `(T, C, UNSUBSCRIBED)` under C's independent observer registration.
+* *When client D later calls `Subscribe(T)`:* the service sends *0* holder `Notification` messages to C and *1* observer `Notification` to C carrying `(T, D, SUBSCRIBED)`, because cancelling C–T left C's observer registration intact.
+====
 
 .Unsubscribe operation
 ====
@@ -696,7 +756,7 @@ deactivate T
 
 ---
 
-.FetchSubscriptions with a wildcard topic filter
+.FetchSubscriptions with a wildcard topic filter, combined filters, and disjoint filters
 ====
 [mermaid]
 ifdef::env-github[[source,mermaid]]
@@ -705,12 +765,24 @@ sequenceDiagram
 
 actor C as Client<br/>[/80/1/2/0]
 participant T as uSubscription Service
-Note right of T: Client [/80/1/2/0] subscribed to topics<br/>[//vehicle/A1B/1/1/9A10] and [//vehicle/B2C/1/2/8B21],<br/>client [/90/1/1/0] subscribed to topic [//vehicle/A1B/1/1/9A11]
+Note right of T: Client [/80/1/2/0] subscribed to topics<br/>[//vehicle/A1B/1/1/9A10] and [//vehicle/B2C/1/2/8B21],<br/>client [/90/1/1/0] subscribed to topic [//vehicle/A1B/1/2/9A11]
 
 C->>T : fetchSubscriptions(topicFilter: "//vehicle/A1B/1/FF/FFFF")
 activate T
-    Note over T: Both topics under //vehicle/A1B/1/ at any version
+    Note over T: Matches major v1 (9A10 for /80/1/2/0) and major v2 (9A11 for /90/1/1/0)
     T--)C : Subscription[2]
+deactivate T
+
+C->>T : fetchSubscriptions(topicFilter: "//vehicle/A1B/1/FF/FFFF", subscriberFilter: "/80/1/2/0")
+activate T
+    Note over T: Both filters must match: only (//vehicle/A1B/1/1/9A10, /80/1/2/0)
+    T--)C : Subscription[1]
+deactivate T
+
+C->>T : fetchSubscriptions(topicFilter: "//vehicle/B2C/1/2/8B21", subscriberFilter: "/90/1/1/0")
+activate T
+    Note over T: Disjoint filters: /90/1/1/0 holds no subscription to B2C
+    T--)C : Subscription[0]
 deactivate T
 ----
 ====

@@ -21,44 +21,43 @@ The three core services manage subscriptions, discover services and cache receiv
 
 == Architecture Patterns
 
-The three patterns differ in how they address recipients and handle delivery.
-Only RPC supports at-least-once delivery, which requires a client retry policy.
-The client implements a retry policy when its business logic requires one.
-Without retries the client sends a request once, and the request can be lost.
-A publication can miss a subscriber, and a notification can miss its addressee.
+The three patterns differ in how they address recipients, how many attempts a sender makes, and how many times a listener can receive each sent message.
+Keep two units separate:
 
-The delivery column counts deliveries of one sent message to one recipient's listener. "At most once" names the intended case, in which no layer adds a copy. It is not an end-to-end bound: a dispatcher can xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-retry[retry a point-to-point hop] after a send whose transfer had in fact succeeded (xref:../up-l1/utransport.adoc#send[UTransport::send]), and no uProtocol layer suppresses the resulting duplicate. Recipients that cannot tolerate a duplicate therefore process idempotently.
-RPC is separate: whether a request is retried at all is the client's own <<req-up-l3-rpc-client-retry-policy,retry policy>> decision, and at-least-once delivery holds only for a client that retries.
+* *Deliveries per sent message (all three patterns):* in the intended case (no hop retry), a single sent `UMessage` reaches a recipient's listener *0 or 1 times* ("at most once" — a publication, notification, or RPC message can be lost). That is not a hard upper bound: a dispatcher can xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-retry[retry a point-to-point hop] after a send whose transfer had in fact succeeded (xref:../up-l1/utransport.adoc#send[`UTransport::send`]), causing even a *single* sent message to be delivered *2 or more times* because no uProtocol layer deduplicates. Recipients that cannot tolerate duplicates therefore process idempotently.
+* *Client attempts per logical RPC call:* without a client retry policy, a logical RPC sends *1* request message (which can be lost, or duplicated by a hop retry). With a client retry policy (<<req-up-l3-rpc-client-retry-policy,client retry policy>>), the client sends multiple attempts. Client retries are a *necessary* condition for end-to-end at-least-once RPC delivery, *not* a sufficient one: per xref:../up-l1/utransport.adoc#send[`UTransport::send`], retries alone do not guarantee delivery (all attempts can still be lost before retries stop or a deadline expires). The at-least-once RPC regime referenced by <<req-up-l3-rpc-server-idempotency,server idempotency>> holds only when the client keeps retrying until a correlated response arrives *and* the transport path and service eventually recover so at least one attempt is delivered and answered.
 
 .Architecture Patterns
-[width="100%",cols="16%,20%,26%,38%",options="header",]
+[width="100%",cols="14%,24%,26%,36%",options="header",]
 |===
-|Pattern |End-to-end delivery |Use |Rules
+|Pattern |Per-send delivery and call regime |Use |Rules
 
 |*RPC*
-|At-least-once only if the client retries; without retries, at most one request is sent and it can be lost. A call can still time out.
-|A uEntity invokes a service method and receives a payload, an error status or `UCode.DeadlineExceeded`, as the xref:../up-l2/api.adoc#dsn-communication-layer-rpc-client-invoke-api[RpcClient outcome table] defines.
+|Per attempt: 0 or 1 deliveries intended; a retried hop can deliver a single send multiple times. Per logical call: 1 attempt without client retries (can lose the call); at-least-once only in a regime where client retries continue until acknowledged and the path/service eventually recovers (otherwise all attempts can still be lost and the call times out).
+|A uEntity invokes a service method and receives a successful response (with an optional payload, which may be absent), an error status, or `UCode.DeadlineExceeded`, as the xref:../up-l2/api.adoc#_rpcclient[RpcClient outcome table] defines.
 a|
 * <<req-up-l3-rpc-client-retry-policy,Client retry policy>>.
 * <<req-up-l3-rpc-server-idempotency,Idempotent handling of retried requests>> under at-least-once delivery.
 * For an undispatchable request the dispatcher attempts to generate an xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-rpc-error-response[RPC error response]. If it generates one, it makes a xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-rpc-error-response-send[best-effort send].
 
 |*Publication*
-|At most once per subscriber in the intended case; a retried hop can duplicate (see above)
+|Per sent message: 0 or 1 deliveries per subscriber in the intended case; a retried hop can deliver a single send multiple times. No client call-retry layer.
 |A uEntity publishes a UMessage to a topic for any number of subscribers (_fire and forget_).
 a|
 * In point-to-point traffic to and from a dispatcher, xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-no-silent-loss[loss accounting] requires the dispatcher to count or report each discarded or unforwarded message with its xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-loss-cause-reported[loss cause]. It may also use a xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-dead-letter-topic[Dead Letter Topic].
 
 |*Notification*
-|At most once to the addressee in the intended case; a retried hop can duplicate (see above)
+|Per sent message: 0 or 1 deliveries to the addressee in the intended case; a retried hop can deliver a single send multiple times. No client call-retry layer.
 |A uEntity sends a `Notification` to one specific uEntity. Its xref:../basics/uattributes.adoc#notification-attributes[destination address] has resource ID zero and no wildcards.
 a|
 * The same xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-no-silent-loss[point-to-point loss accounting], xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-loss-cause-reported[cause reporting] and optional xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-dead-letter-topic[Dead Letter Topic] rules apply.
 |===
 
-.Why a retried request must be idempotent
+.Attempts, deliveries, and why repeated execution must be idempotent
 ====
-Client C calls `SetTemperature(21)`. Service S applies it, but the response is lost. C's deadline expires with `UCode.DeadlineExceeded`, and C's retry policy sends the request again. S receives it a second time. Setting an absolute value is idempotent, so the second application changes nothing; an operation such as `IncreaseTemperature(1)` would raise the temperature twice unless S detects the repeat.
+* *All attempts lost (0 deliveries):* Client C sends `SetTemperature(21)` and retries twice while the link is severed. All three attempts are lost; Service S receives *0* deliveries and C fails with `UCode.DeadlineExceeded`. Retries alone did not establish delivery.
+* *One send delivered twice (no client retry):* Client C sends `SetTemperature(21)` once. An intermediate dispatcher times out waiting for a hop acknowledgement after the packet actually crossed, and retries that hop. Service S receives *2* deliveries from C's single attempt.
+* *Client retry after lost reply:* Client C calls `SetTemperature(21)`. Service S applies it, but the response is lost. C's deadline expires with `UCode.DeadlineExceeded`, and C's retry policy sends the request again. S receives it a second time. Setting an absolute value is idempotent, so the second application changes nothing; an operation such as `IncreaseTemperature(1)` would raise the temperature twice unless S detects the repeat.
 ====
 
 [[req-up-l3-rpc-client-retry-policy]]
@@ -89,9 +88,10 @@ Their names begin with the `core.` prefix, and their `ue_type_id` values lie in 
 [[dsn-namespace-core-declared-l3]]
 [.specitem,oft-sid="dsn~namespace-core-declared-l3~1",oft-needs="uman",oft-title="Core reserved category uEntities are declared in uP-L3 Specifications",oft-tags="SpecGovernance"]
 --
-Each uEntity in the `core` reserved category *MUST* be declared in xref:../up-l3/README.adoc[uP-L3 Specifications].
+Each uEntity in the `core` reserved category *MUST* be declared in the <<core-uentities-table,Core uEntities>> table of the uP-L3 Specifications.
 --
 
+[[core-uentities-table]]
 .Core uEntities
 [width="100%",cols="18%,10%,72%",options="header",]
 |===
