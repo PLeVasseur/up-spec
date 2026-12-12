@@ -1,21 +1,23 @@
 = The End-to-End Protection Wire: Sliding replay window and operational bounds
 :toc: preamble
 
-The key words "*MUST*", "*MUST NOT*", "*REQUIRED*", "*SHALL*", "*SHALL NOT*", "*SHOULD*", "*SHOULD NOT*", "*RECOMMENDED*", "*MAY*", and "*OPTIONAL*" in this document are to be interpreted as described in https://www.rfc-editor.org/info/bcp14[IETF BCP14 (RFC2119 & RFC8174)]
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
 
-----
-SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
-
-See the NOTICE file(s) distributed with this work for additional
-information regarding copyright ownership.
-
-This program and the accompanying materials are made available under
-the terms of the Apache License Version 2.0 which is available at
-https://www.apache.org/licenses/LICENSE-2.0
-
-SPDX-FileType: DOCUMENTATION
-SPDX-License-Identifier: Apache-2.0
-----
+For each declared sender on a request route or a topic, the E2E wire receiver judges frames of the reference incarnation through a sliding window of 64 counters.
+The window stores the highest delivered counter `H`, a 64-bit arrival mask covering positions `H - 63` through `H`, and a floor `F` equal to the counter at which that incarnation became the reference.
+Positions below `F` (including abstract positions below `0` when `H < 63`) are initialized with their bits set as sentinels rather than received counters; the receiver tests `c > H` before unsigned subtraction `H - c` and tests `c < F` before consulting the mask, so sentinel bits are never treated as repeats and never add false losses when evicted.
+Frames above `H` advance the window, below-floor frames (`c < F`) are refused as below the floor even when `H - c > 63`, in-floor frames more than 63 below `H` (`c >= F` and `H - c > 63`) are refused as out of the window, late in-window frames at or above `F` are delivered on request routes and refused on topics, and repeats are refused.
+Every window update runs under the sender slot's try-lock in constant time, without heap allocation and without waiting.
 
 Part of xref:README.adoc[The End-to-End Protection Wire].
 
@@ -25,22 +27,102 @@ Part of xref:README.adoc[The End-to-End Protection Wire].
 [[sec-e2e-window-state-judgment]]
 === Sliding replay window state and frame judgment
 
-For the reference incarnation, a 64-counter sliding window tracks the highest counter delivered, an arrival bitmask and a floor (<<req-wire-e2e-replay-window,a sliding window judges a reference's counters>>, <<req-wire-e2e-window-highest-kept,the window keeps the highest counter delivered>>, <<req-wire-e2e-window-floor-kept,window floor marks where the incarnation became reference>>). Frames above the highest advance the window, late frames inside the window are delivered on request routes and refused on topics, and repeats, below-floor or out-of-window frames are refused (<<req-wire-e2e-window-judges-frame,frames above the highest counter are delivered>>, <<req-wire-e2e-window-repeat-refused,in-window frames with their bit set are repeats>>, <<req-wire-e2e-reference-change-lost,reference change counts missing old-window counters lost>>).
+A bounded 64-counter window admits reordered requests once without accepting repeats, while the separate floor preserves the lower bound needed for final refusal answers.
+When an incarnation becomes the reference at counter `c0`, the receiver counts any eligible unarrived counters (`>= F_old`, bit clear) of the previous window lost at that moment, sets `F = H = c0`, and initializes all 64 window bits set (bit `c0` records the adopting or starting frame; the 63 positions below `F` are set as sentinels so evicting them adds zero loss).
 
-.Items in this group
-[cols="2,6",options="header"]
+.Judging a reference-incarnation frame with counter `c` (highest delivered `H`, floor `F`; evaluated in order so predicates are disjoint)
+[cols="2,2,4,3",options="header"]
 |===
-| Topic | Items
+| Condition on `c` | Route type | Outcome and window update | Rule
 
-| Window state
-| Highest counter, 64-bit arrival mask, arrival bit setting, floor and initial bit-setting on reference change (<<req-wire-e2e-replay-window,a sliding window judges a reference's counters>>, <<req-wire-e2e-window-highest-kept,the window keeps the highest counter delivered>>, <<req-wire-e2e-window-bits-kept,window tracks highest counter and 63 predecessors>>, <<req-wire-e2e-window-bit-set-on-arrival,arrived counters set their window bit>>, <<req-wire-e2e-window-floor-kept,window floor marks where the incarnation became reference>>, <<req-wire-e2e-window-bits-set-on-reference,new reference incarnation sets all window bits>>)
+| `c > H` (tested before unsigned `H - c`)
+| Request or topic
+| Deliver frame; slide window by `d = c - H` to cover `c - 63` through `c` with `H = c` and bit `c` set; skipped counters (`d > 1`) open one gap; count lost every evicted eligible clear bit (`>= F`), plus all `d - 64` intermediate skipped counters (`H + 1` through `c - 64`) when `d > 64` (equivalent to `d` single shifts, computed in `O(1)`)
+| <<req-wire-e2e-window-judges-frame,above-highest delivery>>; <<req-wire-e2e-window-slides-above-highest,window slide>>; <<req-wire-e2e-window-lost-counted,departed-counter loss>>
 
-| Advancement & loss
-| Above-highest frames delivered and slide the window; departed unset counters and open counters at reference change are counted lost (<<req-wire-e2e-window-judges-frame,frames above the highest counter are delivered>>, <<req-wire-e2e-window-slides-above-highest,frames above the highest slide the window>>, <<req-wire-e2e-window-lost-counted,counters leaving the window unarrived are counted lost>>, <<req-wire-e2e-reference-change-lost,reference change counts missing old-window counters lost>>)
+| `c < F` (tested before `H - c > 63` and before the bitmap)
+| Request or topic
+| Refuse as *below the floor* (RPC wire refusal kind `4`; never as a repeat and never as out of window, even when `H - c > 63`)
+| <<req-wire-e2e-window-below-floor-refused,below-floor refusal>>
 
-| Late, repeat & out-of-bounds
-| Repeats, late topic frames, below-floor and out-of-window frames refused; late requests delivered with bit set and never counted lost; no window verdict adopts an incarnation (<<req-wire-e2e-window-repeat-refused,in-window frames with their bit set are repeats>>, <<req-wire-e2e-window-late-request-delivered,late in-window frames are delivered on request routes>>, <<req-wire-e2e-window-late-topic-refused,late in-window frames are refused on topics>>, <<req-wire-e2e-window-late-bit-set,late frames set their window bit>>, <<req-wire-e2e-window-late-never-lost,late in-window frames are never counted lost>>, <<req-wire-e2e-window-below-floor-refused,below-floor frames are refused as below the floor>>, <<req-wire-e2e-window-out-of-window-refused,frames over 63 below the highest are refused>>, <<req-wire-e2e-window-no-adoption,reference-incarnation frames are never adopted>>)
+| `c >= F` and `H - c > 63`
+| Request or topic
+| Refuse as *out of the window* (RPC wire refusal kind `3`)
+| <<req-wire-e2e-window-out-of-window-refused,out-of-window refusal>>
+
+| `+F <= c <= H+`, `+H - c <= 63+`, bit set
+| Request or topic
+| Refuse as a *repeat* (RPC wire refusal kind `2`)
+| <<req-wire-e2e-window-repeat-refused,repeat refusal>>
+
+| `+F <= c <= H+`, `+H - c <= 63+`, bit clear
+| Request route
+| Deliver late; set bit `c`; never count `c` lost
+| <<req-wire-e2e-window-late-request-delivered,late request delivery>>; <<req-wire-e2e-window-late-bit-set,late bit set>>; <<req-wire-e2e-window-late-never-lost,late not lost>>
+
+| `+F <= c <= H+`, `+H - c <= 63+`, bit clear
+| Topic
+| Refuse as *late*; set bit `c`; never count `c` lost
+| <<req-wire-e2e-window-late-topic-refused,late topic refusal>>; <<req-wire-e2e-window-late-bit-set,late bit set>>; <<req-wire-e2e-window-late-never-lost,late not lost>>
+
+| Any reference-incarnation frame
+| Request or topic
+| Never triggers incarnation adoption; on a later reference change, all eligible unarrived counters (`>= F`, bit clear) in the old window are counted lost at that moment
+| <<req-wire-e2e-window-no-adoption,non-adoption rule>>; <<req-wire-e2e-reference-change-lost,reference-change loss>>
 |===
+
+[[sec-e2e-window-worked-trace]]
+.Worked trace: initialization at zero, late arrival, bulk slide and boundary refusals
+====
+*Initialization at `F = H = 0`.*
+When a sender's first frame arrives at counter `0`, the receiver sets `F = H = 0` and sets all 64 mask bits (bit `0` records counter `0`; the 63 bits below `0` are sentinels).
+When counter `1` next arrives, `1 > 0` holds before any unsigned subtraction, `H` advances to `1`, one sentinel bit shifts out with zero loss (it is set), zero gaps open, and bits `0` and `1` plus the remaining 62 sentinels stay set.
+
+*Late arrival, repeat, slide and reference change.*
+Suppose a sender's reference incarnation has floor `F = 30` and highest delivered counter `H = 100`.
+The 64-bit window covers counters `37` through `100` (`100 - 63 = 37`).
+Counters `40` and `98` have not arrived (bits clear); all other counters in `37` through `100` have arrived (bits set).
+
+.Four consecutive arrivals against window `37` through `100` (`F = 30`, `H = 100`)
+[cols="1,2,4,3",options="header"]
+|===
+| Step | Arrival | Receiver action and resulting state | Rule
+
+| 1
+| Counter `98` arrives (`+30 <= 98 <= 100+`, bit clear)
+| Delivered late on a request route; refused as late on a topic. On both routes, bit `98` is set and `98` is never counted lost.
+| <<req-wire-e2e-window-late-request-delivered,late request delivery>>; <<req-wire-e2e-window-late-topic-refused,late topic refusal>>; <<req-wire-e2e-window-late-bit-set,late bit set>>; <<req-wire-e2e-window-late-never-lost,late not lost>>
+
+| 2
+| Counter `98` arrives again (bit now set)
+| Refused as a repeat on both request routes and topics.
+| <<req-wire-e2e-window-repeat-refused,repeat refusal>>
+
+| 3
+| Counter `105` arrives (`105 > 100`)
+| Delivered; window slides to `42` through `105` (`H = 105`, bit `105` set); skipped counters `101` through `104` open one gap with bits clear; unarrived counter `40` leaves the window and is counted lost.
+| <<req-wire-e2e-window-judges-frame,above-highest delivery>>; <<req-wire-e2e-window-slides-above-highest,window slide>>; <<req-wire-e2e-window-lost-counted,departed-counter loss>>
+
+| 4
+| Counter `41` arrives (`105 - 41 = 64 > 63`, `41 >= F`)
+| Refused as out of the window (RPC wire refusal kind `3`).
+| <<req-wire-e2e-window-out-of-window-refused,out-of-window refusal>>
+|===
+
+Suppose no other frame intervenes before a new incarnation becomes the reference at counter `90`. The receiver counts the four clear bits `101` through `104` lost at the change (<<req-wire-e2e-reference-change-lost,reference-change loss>>). It then has `F = H = 90` and all 64 bits set (<<req-wire-e2e-window-floor-kept,window floor>>, <<req-wire-e2e-window-bits-set-on-reference,initial bit-setting>>).
+A subsequent arrival with counter `89` (`89 < F`) is refused as below the floor rather than as a repeat (<<req-wire-e2e-window-below-floor-refused,below-floor refusal>>).
+
+*Bulk slide beyond 64 counters (`F = H = 100` to `c = 200`).*
+Start with `F = H = 100` and all 64 bits set (`0` clear bits in the old window).
+When `c = 200` arrives (`d = 200 - 100 = 100 > 64`), the frame is delivered, `H` advances to `200`, the skipped run `101` through `199` opens `1` gap, the `0` evicted clear bits of the old window plus the `100 - 64 = 36` intermediate skipped counters (`101` through `136`) that passed completely beyond the new window add `36` losses immediately in `O(1)` time, and the new window covers `137` through `200` with bit `200` set and `63` clear bits (`137` through `199`).
+
+*Floor precedence over out-of-window (`F = 100`, `H = 164`).*
+At `F = 100` and `H = 164`, counter `99` satisfies both `c < F` and `H - c = 65 > 63`, while counter `100` satisfies `c >= F` and `H - c = 64 > 63`.
+Because `c < F` is evaluated first, `99` is refused as *below the floor* (RPC wire refusal kind `4`) and `100` is refused as *out of the window* (RPC wire refusal kind `3`).
+====
+
+[[sec-e2e-window-rules]]
+==== Window state and judgment rules
 
 [[req-wire-e2e-replay-window]]
 .A sliding window judges a reference's counters (`+req~wire-e2e-replay-window~1+`)
@@ -52,10 +134,6 @@ For each declared sender on a request route or a topic, the E2E wire *MUST* judg
 [horizontal]
 Allocated to:: the E2E wire
 Verification:: test (<<case-rw1,RW1>>)
-
-*Rationale.*
-A bounded window can admit reordered requests once without accepting repeats.
-A separate floor preserves the evidence needed for final refusal answers.
 
 [[req-wire-e2e-window-highest-kept]]
 .The window keeps the highest counter delivered (`+req~wire-e2e-window-highest-kept~1+`)
@@ -139,12 +217,12 @@ Verification:: test (<<case-rwj1,RWJ1>>)
 .Counters leaving the window unarrived are counted lost (`+req~wire-e2e-window-lost-counted~1+`)
 [.specitem,oft-sid="req~wire-e2e-window-lost-counted~1",oft-title="A counter that leaves the window without arriving is counted lost",oft-needs="impl,utest",oft-tags="WireE2e"]
 --
-For a frame of the reference's incarnation with counter c, judged through the window of <<req-wire-e2e-replay-window,a sliding window judges a reference's counters>>, <<req-wire-e2e-window-highest-kept,the window keeps the highest counter delivered>>, <<req-wire-e2e-window-bits-kept,window tracks highest counter and 63 predecessors>>, <<req-wire-e2e-window-bit-set-on-arrival,arrived counters set their window bit>>, <<req-wire-e2e-window-floor-kept,window floor marks where the incarnation became reference>> and <<req-wire-e2e-window-bits-set-on-reference,new reference incarnation sets all window bits>>, above the highest, the E2E wire *MUST* count lost a counter that leaves the window without arriving.
+For a frame of the reference's incarnation with counter c, judged through the window of <<req-wire-e2e-replay-window,a sliding window judges a reference's counters>>, <<req-wire-e2e-window-highest-kept,the window keeps the highest counter delivered>>, <<req-wire-e2e-window-bits-kept,window tracks highest counter and 63 predecessors>>, <<req-wire-e2e-window-bit-set-on-arrival,arrived counters set their window bit>>, <<req-wire-e2e-window-floor-kept,window floor marks where the incarnation became reference>> and <<req-wire-e2e-window-bits-set-on-reference,new reference incarnation sets all window bits>>, above the highest `H` (a slide of `d = c - H`), the E2E wire *MUST* count lost every eligible unarrived counter that leaves or passes past the window: the evicted clear bits (`>= F`) of the old 64-counter window, plus (when `d > 64`) the `d - 64` intermediate skipped counters (`H + 1` through `c - 64`) that lie strictly between the old and new windows, computed in constant time.
 --
 
 [horizontal]
 Allocated to:: the E2E wire
-Verification:: test (<<case-rwj1,RWJ1>>)
+Verification:: test (<<case-rw2,RW2>>, <<case-rwj1,RWJ1>>)
 
 [[req-wire-e2e-window-repeat-refused]]
 .In-window frames with their bit set are repeats (`+req~wire-e2e-window-repeat-refused~1+`)
@@ -205,7 +283,7 @@ Verification:: test (<<case-rwj1,RWJ1>>)
 .Below-floor frames are refused as below the floor (`+req~wire-e2e-window-below-floor-refused~1+`)
 [.specitem,oft-sid="req~wire-e2e-window-below-floor-refused~1",oft-title="A frame of the reference's incarnation below the floor is refused as below the floor",oft-needs="impl,utest",oft-tags="WireE2e"]
 --
-The E2E wire *MUST* refuse, as below the floor, a frame of the reference's incarnation with counter c, judged through the window of <<req-wire-e2e-replay-window,a sliding window judges a reference's counters>>, <<req-wire-e2e-window-highest-kept,the window keeps the highest counter delivered>>, <<req-wire-e2e-window-bits-kept,window tracks highest counter and 63 predecessors>>, <<req-wire-e2e-window-bit-set-on-arrival,arrived counters set their window bit>>, <<req-wire-e2e-window-floor-kept,window floor marks where the incarnation became reference>> and <<req-wire-e2e-window-bits-set-on-reference,new reference incarnation sets all window bits>>, below the floor.
+The E2E wire *MUST* refuse, as below the floor (taking precedence over out-of-window refusal even when `H - c > 63`, and over repeat refusal; Profile 1 wire refusal kind `4` on RPC routes), a frame of the reference's incarnation with counter c, judged through the window of <<req-wire-e2e-replay-window,a sliding window judges a reference's counters>>, <<req-wire-e2e-window-highest-kept,the window keeps the highest counter delivered>>, <<req-wire-e2e-window-bits-kept,window tracks highest counter and 63 predecessors>>, <<req-wire-e2e-window-bit-set-on-arrival,arrived counters set their window bit>>, <<req-wire-e2e-window-floor-kept,window floor marks where the incarnation became reference>> and <<req-wire-e2e-window-bits-set-on-reference,new reference incarnation sets all window bits>>, below the floor (`c < F`).
 --
 
 [horizontal]
@@ -216,7 +294,7 @@ Verification:: test (<<case-rw1,RW1>>, <<case-rw4,RW4>>)
 .Frames over 63 below the highest are refused (`+req~wire-e2e-window-out-of-window-refused~1+`)
 [.specitem,oft-sid="req~wire-e2e-window-out-of-window-refused~1",oft-title="A frame of the reference's incarnation more than 63 below the highest is refused as out of the window",oft-needs="impl,utest",oft-tags="WireE2e"]
 --
-The E2E wire *MUST* refuse, as out of the window, a frame of the reference's incarnation with counter c, judged through the window of <<req-wire-e2e-replay-window,a sliding window judges a reference's counters>>, <<req-wire-e2e-window-highest-kept,the window keeps the highest counter delivered>>, <<req-wire-e2e-window-bits-kept,window tracks highest counter and 63 predecessors>>, <<req-wire-e2e-window-bit-set-on-arrival,arrived counters set their window bit>>, <<req-wire-e2e-window-floor-kept,window floor marks where the incarnation became reference>> and <<req-wire-e2e-window-bits-set-on-reference,new reference incarnation sets all window bits>>, more than 63 below the highest.
+The E2E wire *MUST* refuse, as out of the window (Profile 1 wire refusal kind `3` on RPC routes), a frame of the reference's incarnation with counter c, judged through the window of <<req-wire-e2e-replay-window,a sliding window judges a reference's counters>>, <<req-wire-e2e-window-highest-kept,the window keeps the highest counter delivered>>, <<req-wire-e2e-window-bits-kept,window tracks highest counter and 63 predecessors>>, <<req-wire-e2e-window-bit-set-on-arrival,arrived counters set their window bit>>, <<req-wire-e2e-window-floor-kept,window floor marks where the incarnation became reference>> and <<req-wire-e2e-window-bits-set-on-reference,new reference incarnation sets all window bits>>, that is at or above the floor (`c >= F`) and more than 63 below the highest (`H - c > 63`).
 --
 
 [horizontal]
@@ -239,7 +317,7 @@ Verification:: test (<<case-rwj1,RWJ1>>)
 [.specitem,oft-sid="req~wire-e2e-reference-change-lost~1",oft-title="When the reference changes, the old window's counters that have not arrived are counted lost at that moment",oft-needs="impl,utest",oft-tags="WireE2e"]
 --
 *When the reference changes.*
-When the reference changes, by a restart or an adoption, the old window's counters that have not arrived *MUST* be counted lost at that moment.
+When the reference changes, by a restart or an adoption, the old window's eligible counters (`>= F`) that have not arrived (clear bits, excluding below-floor sentinel bits) *MUST* be counted lost at that moment.
 --
 
 [horizontal]
@@ -255,33 +333,77 @@ Verification:: test (<<case-rw5,RW5>>)
 
 | [[case-rw1]]RW1
 | test
-| Each case at its boundary: the window's two edges, the floor, a late request delivered and a late sample refused, a repeat inside the window, sliding, lost-counter accounting, bit setting and non-adoption.
-| <<req-wire-e2e-replay-window,A sliding window judges a reference's counters>>, <<req-wire-e2e-window-highest-kept,the window keeps the highest counter delivered>>, <<req-wire-e2e-window-bits-kept,Window tracks highest counter and 63 predecessors>>, <<req-wire-e2e-window-bit-set-on-arrival,Arrived counters set their window bit>>, <<req-wire-e2e-window-floor-kept,Window floor marks where the incarnation became reference>>, <<req-wire-e2e-window-judges-frame,Frames above the highest counter are delivered>>, <<req-wire-e2e-window-repeat-refused,In-window frames with their bit set are repeats>>, <<req-wire-e2e-window-late-request-delivered,Late in-window frames are delivered on request routes>>, <<req-wire-e2e-window-late-topic-refused,Late in-window frames are refused on topics>>, <<req-wire-e2e-window-below-floor-refused,Below-floor frames are refused as below the floor>>, <<req-wire-e2e-window-out-of-window-refused,Frames over 63 below the highest are refused>>
+a|
+* Drive each window rule at its exact boundary on both a request route and a topic, verifying delivery/refusal cause, updated `H`, `F`, window bit state, and lost-counter delta at each step:
+** initialization at `F = H = 0` (all 64 bits set including below-zero sentinels) followed by `c = 1` (delivered with `0` losses and `0` gaps),
+** both edges of the 64-counter window (`H` and `H - 63`),
+** the floor in a separate run. Start at `F = H = 100`. Refuse `100` as a repeat and `99` as below the floor. After advancing `H` to `163`, refuse `100` as a repeat at the lower edge. At `H = 164`, refuse `99` as below the floor (kind `4`) and `100` as out of the window (kind `3`).
+** a late in-window request delivered and a late in-window topic sample refused,
+** a repeat inside the window,
+** sliding on `c > H`, lost-counter accounting, bit setting, and non-adoption.
+a|
+* <<req-wire-e2e-replay-window,A sliding window judges a reference's counters>>
+* <<req-wire-e2e-window-highest-kept,The window keeps the highest counter delivered>>
+* <<req-wire-e2e-window-bits-kept,Window tracks highest counter and 63 predecessors>>
+* <<req-wire-e2e-window-bit-set-on-arrival,Arrived counters set their window bit>>
+* <<req-wire-e2e-window-floor-kept,Window floor marks where the incarnation became reference>>
+* <<req-wire-e2e-window-judges-frame,Frames above the highest counter are delivered>>
+* <<req-wire-e2e-window-repeat-refused,In-window frames with their bit set are repeats>>
+* <<req-wire-e2e-window-late-request-delivered,Late in-window frames are delivered on request routes>>
+* <<req-wire-e2e-window-late-topic-refused,Late in-window frames are refused on topics>>
+* <<req-wire-e2e-window-below-floor-refused,Below-floor frames are refused as below the floor>>
+* <<req-wire-e2e-window-out-of-window-refused,Frames over 63 below the highest are refused>>
 
 | [[case-rw2]]RW2
 | test
-| A counter that crosses 2^32^ is accepted; a loss of more than 2^31^ frames within one incarnation is delivered; a frame that reveals a gap is delivered.
-| <<req-wire-e2e-window-judges-frame,Frames above the highest counter are delivered>>
+a|
+* Deliver a frame whose counter crosses 2^32^; verify acceptance and updated `H`.
+* Deliver a frame after a gap exceeding 2^31^ counters within one incarnation; verify delivery, updated `H`, `1` gap opened, exact loss delta `evicted_clear + (d - 64)`, and `63` clear bits remaining.
+* From an all-set window at `F = H = 100`, deliver `c = 200` (`d = 100 > 64`): verify delivery, `H = 200`, `1` gap opened, `36` losses counted immediately (for counters `101` through `136`), and `63` clear bits remaining (`137` through `199`).
+* Deliver a frame that skips counters above `H` within `+d <= 64+`; verify delivery and that the skipped counter run opens exactly one gap.
+a|
+* <<req-wire-e2e-window-judges-frame,Frames above the highest counter are delivered>>
+* <<req-wire-e2e-window-lost-counted,Counters leaving the window unarrived are counted lost>>
 
 | [[case-rw3]]RW3
 | test
-| A repeat is refused, and named.
-| <<req-wire-e2e-window-repeat-refused,In-window frames with their bit set are repeats>>
+a|
+* On each route kind, deliver `H + 1` and resend that counter. Expect a repeat refusal, no second delivery and unchanged window state.
+a|
+* <<req-wire-e2e-window-repeat-refused,In-window frames with their bit set are repeats>>
 
 | [[case-rw4]]RW4
 | test
-| A frame below the floor and one more than 63 counters back are refused, and named; a counter that has arrived and lies below the floor is refused as below the floor, not as a repeat.
-| <<req-wire-e2e-window-below-floor-refused,Below-floor frames are refused as below the floor>>, <<req-wire-e2e-window-out-of-window-refused,Frames over 63 below the highest are refused>>
+a|
+* Immediately after setting a reference at `F = H` (all 64 bits set), send `c = F - 1` and verify refusal named as `below the floor` (RPC wire refusal kind `4`, never `repeat`).
+* After advancing `H` so `H - 64 >= F`, send `c = H - 64` and verify refusal as `out of the window` (RPC wire refusal kind `3`).
+* Exercise the overlap boundary at `F = 100`, `H = 164`: send `c = 99` (`c < F` and `H - c = 65 > 63`) and verify refusal as `below the floor` (RPC wire refusal kind `4`, byte `32 = 4`), then send `c = 100` (`c >= F` and `H - c = 64 > 63`) and verify refusal as `out of the window` (RPC wire refusal kind `3`, byte `32 = 3`).
+a|
+* <<req-wire-e2e-window-below-floor-refused,Below-floor frames are refused as below the floor>>
+* <<req-wire-e2e-window-out-of-window-refused,Frames over 63 below the highest are refused>>
 
 | [[case-rw5]]RW5
 | test
-| The window across a restart and an adoption, with its open counters counted lost.
-| <<req-wire-e2e-reference-change-lost,Reference change counts missing old-window counters lost>>
+a|
+* In separate restart and adoption runs, start at `100` and advance directly to `103`, leaving `101` and `102` missing. Record the loss count. At the reference change expect two additional losses, with no second charge on the next consecutive delivery.
+a|
+* <<req-wire-e2e-reference-change-lost,Reference change counts missing old-window counters lost>>
 
 | [[case-rwj1]]RWJ1
 | test
-| Drive the 64-counter window with a reference change (all bits set), a jump above the highest by 5 (slides, counters leaving unseen are counted lost), and late frames inside the window at and above the floor (bit set, never counted lost); a reference-incarnation frame is never adopted.
-| <<req-wire-e2e-window-bits-set-on-reference,New reference incarnation sets all window bits>>, <<req-wire-e2e-window-slides-above-highest,Frames above the highest slide the window>>, <<req-wire-e2e-window-lost-counted,Counters leaving the window unarrived are counted lost>>, <<req-wire-e2e-window-late-bit-set,Late frames set their window bit>>, <<req-wire-e2e-window-late-never-lost,Late in-window frames are never counted lost>>, <<req-wire-e2e-window-no-adoption,Reference-incarnation frames are never adopted>>
+a|
+* In independent request and topic runs, change the reference to counter `100`. Check `F = H = 100` and all bits set. Resend `100` and expect a repeat.
+* Deliver `105`. Verify `H = 105`, bits `101` through `104` clear, one gap and no loss from the slide.
+* Send `102`. Expect late delivery on the request route and late refusal on the topic. On both, verify its bit becomes set. Resend it and expect a repeat.
+* Deliver each counter from `106` through `165` in order. The last slide evicts the missing `101` and adds one loss. Deliver `166`. Evicting `102` adds no loss.
+* Confirm a reference-incarnation frame is never adopted.
+a|
+* <<req-wire-e2e-window-bits-set-on-reference,New reference incarnation sets all window bits>>
+* <<req-wire-e2e-window-slides-above-highest,Frames above the highest slide the window>>
+* <<req-wire-e2e-window-lost-counted,Counters leaving the window unarrived are counted lost>>
+* <<req-wire-e2e-window-late-bit-set,Late frames set their window bit>>
+* <<req-wire-e2e-window-late-never-lost,Late in-window frames are never counted lost>>
+* <<req-wire-e2e-window-no-adoption,Reference-incarnation frames are never adopted>>
 |===
 
 [[sec-e2e-window-operational-cost]]
@@ -342,17 +464,26 @@ Verification:: dynamic memory-model verification, heap-window (<<case-wct1,WCT1>
 
 | [[case-wc1]]WC1
 | dynamic memory-model verification, heap-window
-| The window's words under the slot's try-lock, verifying constant storage, constant-time update and non-waiting operation within the heap-window.
-| <<req-wire-e2e-window-cost,The window changes only under the slot's try-lock>>
+a|
+* Exercise concurrent receive paths on a sender slot under dynamic memory-model verification and inside a heap window:
+** verify every mutation of the window's words occurs solely while holding the slot's try-lock, with zero data races, constant per-sender storage, and zero heap allocations.
+a|
+* <<req-wire-e2e-window-cost,The window changes only under the slot's try-lock>>
 
 | [[case-wct1]]WCT1
 | dynamic memory-model verification, heap-window
-| Under dynamic memory-model verification inside a heap window, apply window changes with jumps of 1, 63, 64 and 2^31^: the instruction count is the same for every jump and no change blocks or waits.
-| <<req-wire-e2e-window-change-constant-time,The window changes in constant time>>, <<req-wire-e2e-window-change-without-waiting,the window changes without waiting>>
+a|
+* Under dynamic memory-model verification inside a heap window, apply window changes from an all-set window with counter jumps `d` of `1`, `63`, `64`, `100`, and `2^31^`.
+* Expect `O(1)` work bounded by a small constant independent of jump magnitude (zero loops scaling with jump size), exact bulk-slide loss deltas (`0` for `d` in `1, 63, 64`, `36` for `d = 100`, `2^31^ - 64` for `d = 2^31^`), `63` clear bits remaining for `d >= 64`, and zero blocking or waiting.
+a|
+* <<req-wire-e2e-window-change-constant-time,The window changes in constant time>>
+* <<req-wire-e2e-window-change-without-waiting,The window changes without waiting>>
 
 | [[case-wct2]]WCT2
 | heap-window
-| Inside a heap window, apply every kind of window change: the window records no allocation.
-| <<req-wire-e2e-window-change-without-heap,The window changes without heap>>
+a|
+* Inside a heap window, apply every kind of window change; expect zero heap allocations recorded.
+a|
+* <<req-wire-e2e-window-change-without-heap,The window changes without heap>>
 |===
 

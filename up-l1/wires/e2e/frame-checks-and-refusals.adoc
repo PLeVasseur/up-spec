@@ -1,21 +1,22 @@
 = The End-to-End Protection Wire: Frame checks and refusal precedence
 :toc: preamble
 
-The key words "*MUST*", "*MUST NOT*", "*REQUIRED*", "*SHALL*", "*SHALL NOT*", "*SHOULD*", "*SHOULD NOT*", "*RECOMMENDED*", "*MAY*", and "*OPTIONAL*" in this document are to be interpreted as described in https://www.rfc-editor.org/info/bcp14[IETF BCP14 (RFC2119 & RFC8174)]
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
 
-----
-SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
-
-See the NOTICE file(s) distributed with this work for additional
-information regarding copyright ownership.
-
-This program and the accompanying materials are made available under
-the terms of the Apache License Version 2.0 which is available at
-https://www.apache.org/licenses/LICENSE-2.0
-
-SPDX-FileType: DOCUMENTATION
-SPDX-License-Identifier: Apache-2.0
-----
+When decoding an incoming frame, the E2E wire checks framing, CRC integrity, method fields (on RPC routes) and sender data-ID identity before judging the frame's counter or mutating receiver state.
+Early refusals follow a strict precedence—corrupt, then undeclared data ID, then identity mismatch—change no receiver state, and never contend for a sender slot lock on an identity mismatch.
+On every non-response route, a declared sender's first frame passing E2E checks is delivered and starts the reference; on serialized compositions any subsequent inner decode failure retains the E2E receiver state change produced by accepting that frame (advancing `H` on an above-highest frame, or setting the arrival bit without raising `H` on a late in-window request hole; under native protection, no inner decode follows E2E checks).
+Every E2E refusal names what failed without heap allocation or abnormal termination.
 
 Part of xref:README.adoc[The End-to-End Protection Wire].
 
@@ -25,7 +26,47 @@ Part of xref:README.adoc[The End-to-End Protection Wire].
 [[sec-e2e-header-crc-data-id-order]]
 === Header, CRC, data ID and counter check order
 
-On decode, the E2E wire checks the header, CRC and data ID before judging any frame counter (<<req-wire-e2e-detects,Header, CRC and data ID precede counter judgment>>, <<req-wire-e2e-detects-judges-counter,Non-response routes judge counters after integrity checks>>). Frames failing length, CRC or identity checks are refused without mutating state or contending for a sender's slot lock (<<req-wire-e2e-length-crc-corrupt,Length or CRC mismatches are refused as corrupt>>, <<req-wire-e2e-early-refusal-no-state,Corrupt or mismatched frames change no state>>, <<req-wire-e2e-mismatch-no-lock,Identity mismatches take no slot try-lock>>).
+Checking framing, integrity and sender identity before changing receiver state prevents a corrupt or misattributed header from moving a sender's window or starting a resync run.
+The E2E wire runs these checks in a fixed order before counter judgment on non-response routes (or client response acceptance on response routes).
+
+.Decode check order and early-refusal outcomes
+[cols="1,3,3,3",options="header"]
+|===
+| Stage | Check | Refusal & state effect | Rule
+
+| 1
+| Header framing, length vs outer extent, CRC, and (on RPC routes for both serialized and native compositions) request method fields including byte 32 and reserved octets 33 through 39; under native composition, also shape-table consistency
+| Refused as *corrupt*, whatever data ID the frame carries; changes no receiver state
+| <<req-wire-e2e-detects,header check>>; <<req-wire-e2e-detects-crc-checked,CRC check>>; <<req-wire-e2e-length-crc-corrupt,length/CRC corruption>>; <<req-wire-e2e-method-fields-failed-refused-corrupt,request method-field corruption>>; <<req-wire-e2e-corrupt-first,corrupt precedence>>; <<req-wire-e2e-early-refusal-no-state,early-refusal state invariance>>
+
+| 2
+| Header data ID against the route's declared senders
+| If undeclared (and not corrupt): refused as *undeclared data ID*, not identity mismatch; changes no state
+| <<req-wire-e2e-detects-data-id-checked,data-ID check>>; <<req-wire-e2e-undeclared-before-mismatch,undeclared precedence>>; <<req-wire-e2e-early-refusal-no-state,early-refusal state invariance>>
+
+| 3
+| Declared header data ID against the expected data ID the Language Library derived for the frame
+| If different: refused as *identity mismatch*; changes no state and takes no slot try-lock
+| <<req-wire-e2e-identity-mismatch-refused,identity-mismatch refusal>>; <<req-wire-e2e-early-refusal-no-state,early-refusal state invariance>>; <<req-wire-e2e-mismatch-no-lock,no try-lock on mismatch>>
+
+| 4
+| Counter judgment (topics and RPC requests) or client response acceptance (RPC responses)
+| On non-response routes, the first frame is delivered and starts the reference, and subsequent frames follow the replay window and incarnation rules; RPC responses follow client response acceptance
+| <<req-wire-e2e-detects-header-before-counter,header before counter>>; <<req-wire-e2e-detects-crc-before-counter,CRC before counter>>; <<req-wire-e2e-detects-data-id-before-counter,data ID before counter>>; <<req-wire-e2e-detects-judges-counter,counter judgment>>
+|===
+
+[[sec-e2e-overlapping-failures-example]]
+.Worked example: overlapping failure conditions
+====
+Consider an RPC request route with two declared senders, A and B. Hold the admitted metadata fixed at sender **B** (so B's derived data ID is the expected data ID) and inject three distinct headers in turn:
+
+1. **Header carries A's declared data ID, bad CRC:** Refused as *corrupt*, not *identity mismatch*. Neither A's nor B's state changes (<<req-wire-e2e-corrupt-first,corrupt precedence>>; <<req-wire-e2e-early-refusal-no-state,early-refusal state invariance>>).
+2. **Header carries an undeclared data ID, valid CRC and method fields:** Refused as *undeclared data ID*, not *identity mismatch*. No state changes (<<req-wire-e2e-undeclared-before-mismatch,undeclared precedence>>).
+3. **Header carries A's declared data ID, valid CRC and method fields:** Refused as *identity mismatch*. No slot try-lock is taken, neither A's nor B's window or counters move, and a later genuine frame from A with the same counter is still admitted (<<req-wire-e2e-identity-mismatch-refused,identity-mismatch refusal>>; <<req-wire-e2e-mismatch-no-lock,no try-lock on mismatch>>).
+====
+
+[[sec-e2e-header-crc-data-id-rules]]
+==== Header, CRC and data-ID ordering rules
 
 [[req-wire-e2e-detects]]
 .Header, CRC and data ID precede counter judgment (`+req~wire-e2e-detects~1+`)
@@ -115,7 +156,7 @@ Verification:: test, heap-window (<<case-dc1,DC1>>)
 .Non-response routes judge counters after integrity checks (`+req~wire-e2e-detects-judges-counter~1+`)
 [.specitem,oft-sid="req~wire-e2e-detects-judges-counter~1",oft-title="On every route but a response route, the E2E wire judges each frame's counter after header, CRC and data ID checks",oft-needs="impl,utest",oft-tags="WireE2e"]
 --
-On every route other than a response route, after checking each frame's header, CRC and data ID (<<req-wire-e2e-detects,Header, CRC and data ID precede counter judgment>>, <<req-wire-e2e-detects-crc-checked,Decoding checks each frame's CRC>> and <<req-wire-e2e-detects-data-id-checked,Decoding checks each frame's data ID>>), the E2E wire, as the receiver, *MUST* judge each frame's counter for each declared sender:
+On every route other than a response route, after a frame passes its header, CRC and data-ID checks (<<req-wire-e2e-detects,Header, CRC and data ID precede counter judgment>>, <<req-wire-e2e-detects-crc-checked,Decoding checks each frame's CRC>> and <<req-wire-e2e-detects-data-id-checked,Decoding checks each frame's data ID>>), the E2E wire, as the receiver, *MUST* judge that frame's counter against its identified declared sender's state only:
 
 * <<closed-set-memberships.adoc#def-s2-n-e2e-counter-judgment-items,E2E counter judgment item set>>
 --
@@ -145,7 +186,7 @@ Verification:: test, fault-injection (<<case-dc2,DC2>>, <<case-dc3,DC3>>)
 *Header, CRC and data ID first.*
 Of the checks of each frame's header, its CRC and its data ID that decoding through the E2E wire makes first (<<req-wire-e2e-detects,Header, CRC and data ID precede counter judgment>>, <<req-wire-e2e-detects-header-before-counter,Decoding checks the header before the counter>>, <<req-wire-e2e-detects-crc-checked,Decoding checks each frame's CRC>>, <<req-wire-e2e-detects-crc-before-counter,Decoding checks the CRC before the counter>>, <<req-wire-e2e-detects-data-id-checked,Decoding checks each frame's data ID>>, <<req-wire-e2e-detects-data-id-before-counter,Decoding checks the data ID before the counter>>):
 
-* A frame whose data ID was declared and differs from the expected data ID that the Language Library derives and gives the wire for it *MUST* be refused as an identity mismatch.
+* Where it does not find a frame corrupt (<<req-wire-e2e-corrupt-first,Corrupt frames are refused as corrupt>>), a frame whose data ID was declared and differs from the expected data ID that the Language Library derives and gives the wire for it *MUST* be refused as an identity mismatch.
 --
 
 [horizontal]
@@ -155,8 +196,8 @@ Verification:: test (<<case-dc4,DC4>>)
 *Rationale.*
 _The expected data ID._
 A frame's metadata can name one sender while its intact header carries another declared sender's data ID.
-Comparing the header's data ID with the one that the frame's attributed source derives ties the protection to that source.
-Membership still comes first, so every published outcome for an undeclared data ID stays, and the new refusal changes no state, so it cannot move another sender's window.
+Comparing the header's data ID with the one derived from the frame's attributed source ties E2E protection to that source.
+Membership is checked first, so an undeclared data ID is refused as undeclared, and an identity-mismatch refusal changes no state and cannot move another sender's window.
 
 [[req-wire-e2e-early-refusal-no-state]]
 .Corrupt or mismatched frames change no state (`+req~wire-e2e-early-refusal-no-state~1+`)
@@ -195,28 +236,53 @@ Verification:: test (<<case-dc4,DC4>>)
 
 | [[case-dc1]]DC1
 | test, heap-window
-| With the receiver's last counter at exactly `+resync_frames+`, a restart is not refused as a repeat; verify header, CRC, data ID and counter-order checks within the heap-window.
-| <<req-wire-e2e-detects,Header, CRC and data ID precede counter judgment>>, <<req-wire-e2e-detects-header-before-counter,Decoding checks the header before the counter>>, <<req-wire-e2e-detects-crc-checked,Decoding checks each frame's CRC>>, <<req-wire-e2e-detects-crc-before-counter,Decoding checks the CRC before the counter>>, <<req-wire-e2e-detects-data-id-checked,Decoding checks each frame's data ID>>, <<req-wire-e2e-detects-data-id-before-counter,Decoding checks the data ID before the counter>>, <<req-wire-e2e-detects-judges-counter,Non-response routes judge counters after integrity checks>>
+a|
+* Inside a heap window, inject frames with (a) invalid header framing/length, (b) bad CRC, and (c) undeclared data ID, each carrying a counter that would otherwise move the window or be refused as repeat/stale:
+** verify each is refused for its header/CRC/data-ID failure before counter judgment, with receiver counter state unchanged and zero heap allocations.
+* With the receiver's last counter at exactly `+resync_frames+`, confirm a restart is judged by the counter/incarnation rules after passing header, CRC, and data-ID checks and is not refused as a repeat.
+a|
+* <<req-wire-e2e-detects,Header, CRC and data ID precede counter judgment>>
+* <<req-wire-e2e-detects-header-before-counter,Decoding checks the header before the counter>>
+* <<req-wire-e2e-detects-crc-checked,Decoding checks each frame's CRC>>
+* <<req-wire-e2e-detects-crc-before-counter,Decoding checks the CRC before the counter>>
+* <<req-wire-e2e-detects-data-id-checked,Decoding checks each frame's data ID>>
+* <<req-wire-e2e-detects-data-id-before-counter,Decoding checks the data ID before the counter>>
+* <<req-wire-e2e-detects-judges-counter,Non-response routes judge counters after integrity checks>>
 
 | [[case-dc2]]DC2
 | test
-| Corruption is refused as corrupt.
-| <<req-wire-e2e-length-crc-corrupt,Length or CRC mismatches are refused as corrupt>>
+a|
+* Send a frame whose header length field disagrees with its outer extent and separately a frame with a single flipped bit in the header or protected inner bytes (causing CRC mismatch):
+** verify each is refused with cause `corrupt` and zero delivery.
+a|
+* <<req-wire-e2e-length-crc-corrupt,Length or CRC mismatches are refused as corrupt>>
 
 | [[case-dc3]]DC3
 | fault-injection
-| A byte corrupted between hops; a torn copy on copy route.
-| <<req-wire-e2e-length-crc-corrupt,Length or CRC mismatches are refused as corrupt>>
+a|
+* Corrupt a byte between hops and, where copy routes are supported, inject a torn copy on a copy route:
+** verify each is refused as `corrupt` with zero delivery. Record if copy routes are unsupported in the configuration.
+a|
+* <<req-wire-e2e-length-crc-corrupt,Length or CRC mismatches are refused as corrupt>>
 
 | [[case-dc4]]DC4
 | test
-| On a request route, a frame whose admitted metadata names declared sender B and whose intact header carries declared sender A's distinct data ID: refused as an identity mismatch, with the states and the figures of A and B unchanged, and a later genuine frame of A with the same counter admitted; the same frame as a candidate for a replay of A: refused as an identity mismatch, with A's window untouched.
-| <<req-wire-e2e-identity-mismatch-refused,Unexpected declared data IDs are identity mismatches>>, <<req-wire-e2e-mismatch-no-lock,Identity mismatches take no slot try-lock>>
+a|
+* On a request route, send a frame whose admitted metadata names declared sender B and whose intact header carries declared sender A's distinct data ID:
+** expect refusal as an identity mismatch, with states and figures of A and B unchanged, no slot try-lock taken, and a later genuine frame of A with the same counter admitted.
+* Repeat with the same frame positioned as a replay candidate for A:
+** expect refusal as an identity mismatch, with A's window untouched and no slot try-lock taken.
+a|
+* <<req-wire-e2e-identity-mismatch-refused,Unexpected declared data IDs are identity mismatches>>
+* <<req-wire-e2e-mismatch-no-lock,Identity mismatches take no slot try-lock>>
 
 | [[case-dc5]]DC5
 | test
-| Each header check refuses, and changes no state.
-| <<req-wire-e2e-early-refusal-no-state,Corrupt or mismatched frames change no state>>
+a|
+* Snapshot per-sender reference, window, run, and accounting state; inject in turn (a) a length/CRC-corrupt frame, (b) an undeclared-data-ID frame, and (c) an identity-mismatch frame:
+** verify each is refused with its expected cause and leaves all snapshotted receiver state unchanged.
+a|
+* <<req-wire-e2e-early-refusal-no-state,Corrupt or mismatched frames change no state>>
 |===
 
 [[sec-e2e-method-corrupt-precedence]]
@@ -228,8 +294,8 @@ On RPC routes, method-header fields are checked before the counter, and refusal 
 .The E2E wire checks a request's method fields (`+req~wire-e2e-method-fields-checked~1+`)
 [.specitem,oft-sid="req~wire-e2e-method-fields-checked~1",oft-title="The E2E wire checks a request's method fields",oft-needs="impl,utest",oft-tags="WireE2e"]
 --
-The E2E wire *MUST* check a request's method fields.
-What a request carries in them is stated in xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-fields[request Source ID equals the Data ID], xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-type[a method-header request carries type 2], xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-result[a method-header request carries result 0] and xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-status[a method-header request carries status 0].
+The E2E wire *MUST* check a request's method fields on both serialized and native compositions.
+The complete request row is stated in xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-fields[request Source ID equals the Data ID], xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-type[a method-header request carries type 2], xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-result[a method-header request carries result 0], xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-status[a method-header request carries status 0], xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-byte-32-zero[a method-header request carries byte 32 zero] and xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-request-reserved-zero[method-header requests zero reserved octets 33 to 39].
 --
 
 [horizontal]
@@ -306,43 +372,66 @@ Verification:: test (<<case-mp3,MP3>>)
 
 | [[case-mp1]]MP1
 | test
-| A request whose method fields fail is refused as corrupt, before its counter is judged, without changing receiver state.
-| <<req-wire-e2e-method-fields-checked,The E2E wire checks a request's method fields>>, <<req-wire-e2e-method-fields-before-counter,Request method fields are checked before the counter>>, <<req-wire-e2e-method-fields-failed-refused-corrupt,Failed request method fields are refused as corrupt>>
+a|
+* Snapshot receiver state and inject RPC requests with each invalid method-field fault in turn—with a valid recomputed CRC on both serialized and native compositions—carrying a counter that would otherwise move the window or trigger repeat/stale: Source ID != Data ID, wrong message type, nonzero result, nonzero status, nonzero byte 32, and a nonzero reserved octet in bytes 33 through 39 (see also xref:../e2e-profile-v1/common-header-and-crc.adoc#case-crx4[CRX4]).
+** Verify each is refused as `corrupt` before counter judgment, with receiver state unchanged.
+a|
+* <<req-wire-e2e-method-fields-checked,The E2E wire checks a request's method fields>>
+* <<req-wire-e2e-method-fields-before-counter,Request method fields are checked before the counter>>
+* <<req-wire-e2e-method-fields-failed-refused-corrupt,Failed request method fields are refused as corrupt>>
 
 | [[case-mp2]]MP2
 | test
-| A corrupt frame that names an undeclared data ID, and a request whose method fields fail and that names one: each refused as corrupt, and not as an undeclared data ID; on a request route, a frame whose admitted metadata names declared sender B and whose header carries declared sender A's distinct data ID, with corrupt method fields, and with a corrupt CRC: refused as corrupt, not as an identity mismatch, and changing no state.
-| <<req-wire-e2e-corrupt-first,Corrupt frames are refused as corrupt>>
+a|
+* Send a corrupt frame naming an undeclared data ID, and a request with failed method fields naming an undeclared data ID:
+** expect each refused as corrupt, not as an undeclared data ID.
+* On a request route, send a frame whose admitted metadata names declared sender B and whose header carries declared sender A's distinct data ID, once with corrupt method fields and once with a corrupt CRC:
+** expect refusal as corrupt, not as an identity mismatch, with no state changed.
+a|
+* <<req-wire-e2e-corrupt-first,Corrupt frames are refused as corrupt>>
 
 | [[case-mp3]]MP3
 | test
-| A frame that the E2E wire does not find corrupt, whose header names a data ID that is not declared for its route's senders and so differs from the expected data ID that the Language Library gives the wire for it: refused as an undeclared data ID, and not as an identity mismatch; a frame from declared source B whose header carries an undeclared data ID: refused as an undeclared data ID, not as an identity mismatch.
-| <<req-wire-e2e-undeclared-before-mismatch,Undeclared data IDs are refused as undeclared>>
+a|
+* Send a non-corrupt frame whose header names a data ID not declared for the route's senders (and therefore differing from the expected data ID):
+** expect refusal as an undeclared data ID, not as an identity mismatch.
+* Send a frame from declared source B whose header carries an undeclared data ID:
+** expect refusal as an undeclared data ID, not as an identity mismatch.
+a|
+* <<req-wire-e2e-undeclared-before-mismatch,Undeclared data IDs are refused as undeclared>>
 
 | [[case-mps1]]MPS1
 | test
-| Snapshot receiver state, deliver a request with a corrupted method field (wrong type, nonzero status), and compare: reference, run, window and counters are unchanged.
-| <<req-wire-e2e-method-fields-failed-no-state,Failed request method fields change no state>>
+a|
+* Snapshot receiver state, deliver a request with a corrupted method field (wrong type, nonzero status), and compare:
+** expect reference, run, window and counters to remain unchanged.
+a|
+* <<req-wire-e2e-method-fields-failed-no-state,Failed request method fields change no state>>
 |===
 
 [[sec-e2e-native-decode-refusals]]
 === Native corruption checks, first frames and refusal reporting
 
-Under the native protection composition, corruption checks evaluate the closed shape selector over the same checked bytes and report the matched shape in the decode verdict (<<req-wire-e2e-native-corruption-checks,native composition refuses corruption-class failures as corrupt>>, <<req-wire-e2e-native-verdict-names-shape,accepting verdict names the verified shape>>). After checks, a receiver delivers each declared sender's first frame, advances the reference even on inner decode failure, reports every refusal without heap or abnormal termination, and keeps no timeout of its own (<<req-wire-e2e-first-frame-delivered,first frame after receiver start is delivered>>, <<req-wire-e2e-refusal-named,each E2E refusal names what failed>>, <<req-wire-e2e-no-own-timeout,the E2E wire keeps no own timeout>>).
+Under the native protection composition, the E2E wire evaluates the shape selector itself on the acquired bytes—never accepting a pre-selected branch—checks corruption-class invariants for that shape, and names the verified shape (`Value`, `Control`, or `Failed`) in every accepting verdict.
+On every non-response route, each declared sender's first frame after receiver start is delivered and starts the reference; a frame that passes E2E checks and then fails inner serialized decode keeps the reference advanced.
+Every E2E refusal names what failed without heap allocation or abnormal termination, and the E2E wire keeps no timeout of its own because deadline monitoring belongs to the route QoS contract.
 
-.Items in this group
-[cols="2,6",options="header"]
+.Native corruption checks, first-frame startup, and refusal reporting
+[cols="2,4,3",options="header"]
 |===
-| Topic | Items
+| Behavior | Rule outcome | Rule
 
-| Native corruption & selector
-| Corruption-class checks and single-pass shape selector over the checked bytes, reporting the shape in the verdict (<<req-wire-e2e-native-corruption-checks,native composition refuses corruption-class failures as corrupt>>, <<req-wire-e2e-native-selector-evaluated,wire evaluates the shape selector and names shapes>>, <<req-wire-e2e-native-selector-same-bytes,shape selector runs on the acquired bytes>>, <<req-wire-e2e-native-selector-no-branch-given,wire takes no pre-selected shape branch>>, <<req-wire-e2e-native-verdict-names-shape,accepting verdict names the verified shape>>)
+| Native corruption & shape selection
+| Wire evaluates the shape selector on the acquired bytes with no caller-supplied branch, refuses corruption-class failures as corrupt, and names `Value`, `Control`, or `Failed` in each accepting verdict
+| <<req-wire-e2e-native-corruption-checks,native corruption checks>>; <<req-wire-e2e-native-selector-evaluated,shape-selector evaluation>>; <<req-wire-e2e-native-selector-same-bytes,same-bytes evaluation>>; <<req-wire-e2e-native-selector-no-branch-given,no pre-selected branch>>; <<req-wire-e2e-native-verdict-names-shape,verified shape in verdict>>
 
-| First frame & inner decode
-| Each declared sender's first frame is delivered and starts the reference; a frame passing E2E checks advances the reference even if inner decode fails (<<req-wire-e2e-first-frame-delivered,first frame after receiver start is delivered>>, <<req-wire-e2e-first-frame-starts-reference,first frame after receiver start sets the reference>>, <<req-wire-e2e-decode-failure-advances,frames failing inner decode still advance the reference>>)
+| First frame & inner decode failure
+| First frame from each declared sender after receiver start is delivered and starts the reference; on non-response routes using a replay window, passing E2E checks followed by an inner serialized decode failure retains the E2E receiver state changes produced by acceptance (responses follow client response acceptance)
+| <<req-wire-e2e-first-frame-delivered,first-frame delivery>>; <<req-wire-e2e-first-frame-starts-reference,first-frame reference>>; <<req-wire-e2e-decode-failure-advances,inner decode failure keeps E2E state>>
 
-| Refusal reporting & timeout
-| Refusals name what failed without heap or abnormal termination; the wire keeps no timeout of its own (<<req-wire-e2e-refusal-named,each E2E refusal names what failed>>, <<req-wire-e2e-refusal-without-heap,refusal naming uses no heap>>, <<req-wire-e2e-refusal-without-panic,refusal naming never terminates abnormally>>, <<req-wire-e2e-no-own-timeout,the E2E wire keeps no own timeout>>)
+| Refusal reporting & timeouts
+| Every refusal names what failed without heap allocation and without abnormal termination; the E2E wire keeps no timeout of its own
+| <<req-wire-e2e-refusal-named,named refusals>>; <<req-wire-e2e-refusal-without-heap,no-heap refusal>>; <<req-wire-e2e-refusal-without-panic,no-panic refusal>>; <<req-wire-e2e-no-own-timeout,no wire timeout>>
 |===
 
 [[req-wire-e2e-native-corruption-checks]]
@@ -438,7 +527,7 @@ Verification:: test (<<case-ndr1,NDR1>>)
 --
 *After the checks.*
 
-* A frame that passes the checks of the E2E wire (<<req-wire-e2e-detects,Header, CRC and data ID precede counter judgment>>, <<req-wire-e2e-detects-header-before-counter,Decoding checks the header before the counter>>, <<req-wire-e2e-detects-crc-checked,Decoding checks each frame's CRC>>, <<req-wire-e2e-detects-crc-before-counter,Decoding checks the CRC before the counter>>, <<req-wire-e2e-detects-data-id-checked,Decoding checks each frame's data ID>>, <<req-wire-e2e-detects-data-id-before-counter,Decoding checks the data ID before the counter>>) and then fails the inner wire's decode *MUST* have advanced the reference.
+* On a non-response route using a replay window, a frame that passes the checks of the E2E wire (<<req-wire-e2e-detects,Header, CRC and data ID precede counter judgment>>, <<req-wire-e2e-detects-header-before-counter,Decoding checks the header before the counter>>, <<req-wire-e2e-detects-crc-checked,Decoding checks each frame's CRC>>, <<req-wire-e2e-detects-crc-before-counter,Decoding checks the CRC before the counter>>, <<req-wire-e2e-detects-data-id-checked,Decoding checks each frame's data ID>>, <<req-wire-e2e-detects-data-id-before-counter,Decoding checks the data ID before the counter>>) and then fails the inner wire's decode *MUST* retain the E2E receiver state changes produced by accepting that frame—advancing `H` on an above-highest arrival, or setting the arrival bit without raising `H` on a late in-window request hole (RPC responses follow the separate client response acceptance path).
 Under the native protection composition (xref:../e2e-profile-v1/native-profile-v1.adoc#req-wire-e2e-native-profile-v1[the native protection composition uses profile e2e-native-v1]), no inner decode and no native check follow these checks (the numbered native composition admission checks run in order before the frame is given to the E2E wire and stop on the first refusal).
 --
 
@@ -510,37 +599,71 @@ A wire that is given no route context but the expected data ID cannot time a sil
 
 | [[case-nd1]]ND1
 | test
-| Under the native protection composition, where E and H differ: a frame of extent E with a refusal's result, and one of extent H with a Value's result, each refused as corrupt; a frame of extent E whose header's length field gives H, refused as corrupt.
-| <<req-wire-e2e-native-corruption-checks,Native composition refuses corruption-class failures as corrupt>>, <<req-wire-e2e-native-selector-evaluated,Wire evaluates the shape selector and names shapes>>, <<req-wire-e2e-native-selector-same-bytes,Shape selector runs on the acquired bytes>>, <<req-wire-e2e-native-selector-no-branch-given,Wire takes no pre-selected shape branch>>, <<req-wire-e2e-native-verdict-names-shape,Accepting verdict names the verified shape>>
+a|
+* Under the native protection composition (where supported) with outer extent `E` differing from header length `H`:
+** send a frame of extent `E` with a refusal's result,
+** send a frame of extent `H` with a Value's result,
+** send a frame of extent `E` whose header length field gives `H`,
+** verify each is refused as `corrupt`.
+* Separately send valid Value, Control, and Failed responses (where supported by the route) and verify the E2E wire evaluates the shape selector on the acquired bytes with no caller-supplied branch and names the verified shape (`Value`, `Control`, or `Failed`) in each accepting verdict.
+a|
+* <<req-wire-e2e-native-corruption-checks,Native composition refuses corruption-class failures as corrupt>>
+* <<req-wire-e2e-native-selector-evaluated,Wire evaluates the shape selector and names shapes>>
+* <<req-wire-e2e-native-selector-same-bytes,Shape selector runs on the acquired bytes>>
+* <<req-wire-e2e-native-selector-no-branch-given,Wire takes no pre-selected shape branch>>
+* <<req-wire-e2e-native-verdict-names-shape,Accepting verdict names the verified shape>>
 
 | [[case-nd2]]ND2
 | test
-| After a receiver restart, each declared sender's first frame is delivered and starts the reference.
-| <<req-wire-e2e-first-frame-delivered,First frame after receiver start is delivered>>
+a|
+* After a receiver start on each non-response route, send each declared sender's first valid frame; verify delivery and reference initialization for each sender.
+a|
+* <<req-wire-e2e-first-frame-delivered,First frame after receiver start is delivered>>
 
 | [[case-nd3]]ND3
 | test
-| A frame that passes and then fails the inner decode advances the reference, and a later copy of it is refused as a repeat.
-| <<req-wire-e2e-decode-failure-advances,Frames failing inner decode still advance the reference>>
+a|
+* On a serialized E2E non-response route using a replay window, test two arrivals that pass E2E checks and then fail inner serialized decode:
+** *Above-highest arrival:* advance `H` with a frame that fails inner decode; verify decode fails, `H` advanced to that counter, and a later copy of the same counter is refused as a repeat.
+** *Late in-window hole (request route):* with `H = 100` and bit `98` clear (`>= F`), send counter `98` failing inner decode; verify decode fails, `H` remains `100`, bit `98` is now set, and a second arrival of `98` is refused as a repeat.
+* Record that RPC responses follow client response acceptance rather than replay-window updates, and that under native protection no inner decode follows E2E checks.
+a|
+* <<req-wire-e2e-decode-failure-advances,Frames failing inner decode still advance the reference>>
 
 | [[case-nd4]]ND4
 | test, heap-window
-| Corruption is refused as corrupt and names what failed within the heap-window, without abnormal termination.
-| <<req-wire-e2e-refusal-named,Each E2E refusal names what failed>>
+a|
+* At the E2E wire decode layer inside a heap window, trigger every local refusal cause reachable in the configuration and map each RPC request refusal to its Profile 1 wire refusal answer:
+** *Unanswered on RPC:* `corrupt`, `identity mismatch`.
+** *Ordinary `InvalidArgument` (refusal kind `0`) on RPC:* `undeclared data ID`.
+** *Topic-only (no RPC wire answer):* `late topic`.
+** *RPC wire refusal kinds `1` through `7` (xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-refusal-kind-range[refusal kinds]):* `stale` (`1`), `repeat` (`2`), `out of window` (`3`), `below floor` (`4`), and—where supported by the route configuration—`contended` (`5`, try-lock held), `retired` (`6`, strict older-incarnation refusal), and `older` (`7`, strict older-incarnation refusal).
+* Verify each triggered refusal names what failed with zero heap allocations and zero abnormal terminations, and record explicitly whether the optional `contended` and strict-policy `retired`/`older` paths were exercised or excluded by the fixture.
+a|
+* <<req-wire-e2e-refusal-named,Each E2E refusal names what failed>>
 
 | [[case-nd5]]ND5
 | review
-| The E2E wire keeps no timeout of its own.
-| <<req-wire-e2e-no-own-timeout,The E2E wire keeps no own timeout>>
+a|
+* Artifact: E2E wire decode and state-tracking implementation.
+* Accept when the E2E wire keeps no timer or timeout of its own and judges only the frames handed to it.
+a|
+* <<req-wire-e2e-no-own-timeout,The E2E wire keeps no own timeout>>
 
 | [[case-ndr1]]NDR1
 | test
-| Start a receiver and send a first frame with arbitrary incarnation and counter: it becomes the reference. Then trigger each refusal with a panic hook that fails the test: each refusal names its cause and no panic or abort occurs.
-| <<req-wire-e2e-first-frame-starts-reference,First frame after receiver start sets the reference>>, <<req-wire-e2e-refusal-without-panic,Refusal naming never terminates abnormally>>
+a|
+* Start a receiver and send a first frame with arbitrary incarnation and counter: expect it to become the reference.
+* Install a panic hook that fails the test and trigger every refusal cause: expect each refusal to name its cause with zero panics or aborts.
+a|
+* <<req-wire-e2e-first-frame-starts-reference,First frame after receiver start sets the reference>>
+* <<req-wire-e2e-refusal-without-panic,Refusal naming never terminates abnormally>>
 
 | [[case-ndr2]]NDR2
 | heap-window
-| Inside a heap window, trigger every refusal cause: each names what failed and the window records no allocation.
-| <<req-wire-e2e-refusal-without-heap,Refusal naming uses no heap>>
+a|
+* Inside a heap window, trigger every refusal cause: expect each to name what failed with zero heap allocations recorded.
+a|
+* <<req-wire-e2e-refusal-without-heap,Refusal naming uses no heap>>
 |===
 

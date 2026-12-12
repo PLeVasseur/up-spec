@@ -1,47 +1,50 @@
 = uP-L2: uStreamer: Forwarding routes, payloads and Zero-Copy egress
 :toc: preamble
 
-The key words "*MUST*", "*MUST NOT*", "*REQUIRED*", "*SHALL*", "*SHALL NOT*", "*SHOULD*", "*SHOULD NOT*", "*RECOMMENDED*", "*MAY*", and "*OPTIONAL*" in this document are to be interpreted as described in https://www.rfc-editor.org/info/bcp14[IETF BCP14 (RFC2119 & RFC8174)]
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
 
-----
-SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
-
-See the NOTICE file(s) distributed with this work for additional
-information regarding copyright ownership.
-
-This program and the accompanying materials are made available under
-the terms of the Apache License Version 2.0 which is available at
-https://www.apache.org/licenses/LICENSE-2.0
-
-SPDX-FileType: DOCUMENTATION
-SPDX-License-Identifier: Apache-2.0
-----
+A forwarding route receives each frame on its ingress leg and forwards it to its egress leg while keeping payload bytes, payload presence (including zero-length payloads), and encoding identifiers unchanged—with no automatic negotiation, no transcoding, no intermediate staging, and at most one payload copy per hop.
+Serialized payloads are carried opaquely without requiring a decoder or inspecting payload bytes, A native frame held under the <<term-held-view-conditions,held-view conditions>> is read in place into a Zero-Copy egress; a native frame that crosses upward or from an unknown level is instead copied once, race-free, through a source-access mechanism (xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-single-direct-copy[upward or unknown crossing: at most one copy]). Either way setup checks that the ingress initialized-extent fact covers the egress requirement, without normalizing, zeroing, or re-encoding bytes.
 
 Part of xref:README.adoc[uP-L2: uStreamer].
 
 [[part-forwarding-data-plane]]
-== Forwarding routes, payload forwarding, and metadata handling
+== Forwarding routes, payloads, and Zero-Copy egress
 
-The diagram below follows one frame along a forwarding route, from its ingress binding to its egress binding, with each point where the Streamer refuses or drops it.
-
-.Streamer forwarding route pipeline (Informative)
+.Streamer forwarding route pipeline
 [#streamer-route-pipeline]
 [mermaid]
 ifdef::env-github[[source,mermaid]]
 ----
 flowchart LR
-    SETUP["Setup: exact source addresses, exact physical service on each Zero-Copy leg, QoS of both legs checked"] -->|activation| ING
-    ING["Ingress binding takes a frame"] --> RSV{"Address reserved by a route?"}
+    SETUP["Setup: exact source addresses, exact physical service on each Zero-Copy leg, QoS of both legs checked"] -->|activation| CAP
+    CAP{"Egress capacity available before take?"} -->|yes| ING
+    CAP -->|no| PARK{"Room in the route's retained budget?"}
+    PARK -->|yes| PK["Frame parked; resent while the gate is enabled and before expiry"]
+    PARK -->|no| OV["Egress overflow policy applied, every drop counted, ingress not blocked beyond its route budget"]
+    ING["Ingress binding takes a frame"] --> GATE{"Route gate enabled?"}
+    GATE -->|no| X0["Dropped at admission and counted"]
+    GATE -->|yes| RSV{"Address reserved by a route?"}
     RSV -->|no| X1["Refused and counted"]
     RSV -->|yes| CHK{"Per-frame checks: egress leg limits, token length, positive TTL, encoding filter, named native representation"}
     CHK -->|fails| X2["Refused, counted once on its route under the cause that names the check"]
     CHK -->|passes| MD{"Egress metadata reusable?"}
-    MD -->|yes| PL
+    MD -->|yes| RC{"Reuse the bytes or convert them"}
+    RC --> PL
     MD -->|no| CV{"Specified conversion?"}
     CV -->|yes| PL
     CV -->|no| X3["Refused, cause named"]
     PL["Payload: bytes and encoding identifier unchanged, no transcoding, at most one copy per hop"] --> EGR["Egress binding sends the frame"]
-    EGR -.->|retained budget exceeded| OV["Egress overflow policy applied, every drop counted, ingress never blocked"]
 ----
 
 [[sec-forwarding-routes-and-byte-identity]]
@@ -49,22 +52,26 @@ flowchart LR
 
 The first item defines forwarding routes, their legs, hops, and the forwarder role (<<req-up-streamer-carrier-route,forwarding route moves frames from ingress to egress>>). On every hop, payload bytes and encoding identifiers stay unchanged without negotiation or transcoding (<<req-up-streamer-byte-identity,Streamer preserves payload bytes unchanged across hops>>, <<req-up-streamer-identifier-identity,Streamer preserves payload encoding identifiers across hops>>), and both the Streamer and the Language Library's forwarding primitives stage no intermediate copy (<<req-up-streamer-carrier-one-payload-copy,Streamer allows at most one copy per hop>>, <<req-up-streamer-carrier-no-staging,a forwarder stages no already-serialized input>>, <<req-up-streamer-carrier-element-no-staging,Forwarding primitives never stage already-serialized input>>).
 
-.Items in this group
-[cols="2,5",options="header"]
+.Byte-identity and single-copy forwarding contract
+[cols="2,3,3",options="header"]
 |===
-| Topic | Items
+| Forwarding case | Required Streamer & primitive behavior | Rules
 
-| Route and role definitions
-| <<req-up-streamer-carrier-route,Forwarding route moves frames from ingress to egress>>
+| Vocabulary & roles
+| Defines forwarding route, ingress/egress legs, Zero-Copy vs byte-only egress, hop, and forwarder role (traced as documentation-only `uman` definition).
+| <<req-up-streamer-carrier-route,Forwarding route definitions>>
 
-| Byte and identifier identity
-| <<req-up-streamer-byte-identity,Streamer preserves payload bytes unchanged across hops>>, <<req-up-streamer-identifier-identity,Streamer preserves payload encoding identifiers across hops>>, <<req-up-streamer-no-automatic-negotiation,Streamer performs no automatic negotiation across hops>>, <<req-up-streamer-no-transcoding,Streamer performs no transcoding on any hop>>
+| Byte & identifier identity
+| Preserves payload bytes and encoding identifiers unchanged across every hop; performs no automatic negotiation and no transcoding.
+| <<req-up-streamer-byte-identity,Bytes unchanged>>, <<req-up-streamer-identifier-identity,IDs unchanged>>, <<req-up-streamer-no-automatic-negotiation,No negotiation>>, <<req-up-streamer-no-transcoding,No transcoding>>
 
-| Single-copy and no staging (Streamer)
-| <<req-up-streamer-carrier-one-payload-copy,Streamer allows at most one copy per hop>>, <<req-up-streamer-carrier-no-staging,a forwarder stages no already-serialized input>>, <<req-up-streamer-carrier-byte-egress-direct,Streamer passes serialized bytes directly to byte-only egress>>, <<req-up-streamer-carrier-lending-copy-into-loan,Streamer copies serialized bytes into Zero-Copy egress slot>>, <<req-up-streamer-carrier-lending-copy-once,Streamer copies serialized bytes at most once>>, <<req-up-streamer-carrier-lending-no-other-copy,Streamer copies nowhere outside Zero-Copy egress slot>>
+| Serialized input -> byte-only egress
+| Zero intermediate staging: passes ingress bytes directly at their arrival address.
+| <<req-up-streamer-carrier-one-payload-copy,At most one copy>>, <<req-up-streamer-carrier-no-staging,Streamer no staging>>, <<req-up-streamer-carrier-byte-egress-direct,Streamer direct pass>>, <<req-up-streamer-carrier-element-no-staging,Primitives no staging>>, <<req-up-streamer-carrier-element-byte-egress-direct,Primitives direct pass>>
 
-| Single-copy and no staging (Language Library)
-| <<req-up-streamer-carrier-element-no-staging,Forwarding primitives never stage already-serialized input>>, <<req-up-streamer-carrier-element-byte-egress-direct,Forwarding primitives pass serialized bytes directly to egress>>, <<req-up-streamer-carrier-element-lending-copy-into-loan,Forwarding primitives copy serialized bytes into Zero-Copy slot>>, <<req-up-streamer-carrier-element-lending-copy-once,Forwarding primitives copy serialized bytes at most once>>, <<req-up-streamer-carrier-element-lending-no-other-copy,Forwarding primitives copy nowhere outside Zero-Copy egress slot>>
+| Serialized input -> Zero-Copy egress
+| Single opaque copy directly into the egress slot—at most once, nowhere outside the slot, and zero intermediate staging.
+| <<req-up-streamer-carrier-lending-copy-into-loan,Streamer slot copy>>, <<req-up-streamer-carrier-lending-copy-once,Streamer copy once>>, <<req-up-streamer-carrier-lending-no-other-copy,Streamer slot only>>, <<req-up-streamer-carrier-element-lending-copy-into-loan,Primitives slot copy>>, <<req-up-streamer-carrier-element-lending-copy-once,Primitives copy once>>, <<req-up-streamer-carrier-element-lending-no-other-copy,Primitives slot only>>
 |===
 
 [[req-up-streamer-carrier-route]]
@@ -294,15 +301,17 @@ Verification:: test (<<case-fr7,FR7>>)
 
 | [[case-fr1]]FR1
 | review
-| Each statement and allocation that uses a word that this item defines, read with this item.
+| Artifact: each statement and allocation that uses a term that this item defines. Accept when: every use matches the definition in this item.
 | <<req-up-streamer-carrier-route,Forwarding route moves frames from ingress to egress>>
 
 | [[case-fr2]]FR2
 | test
 a|
-On a route of the Streamer and on a forwarding route that the Language Library's forwarding primitives carry without the Streamer:
+On a route of the Streamer, as evidence for the Streamer rules cited:
 
-* Byte identity on every route kind.
+* Stimulus: on every route kind, forward frames with known payload bytes and encoding identifiers, including a zero-length payload.
+* Pass when: each egress frame carries the ingress payload bytes and encoding identifier unchanged.
+* Supplemental companion observation, not evidence for the cited Streamer rules: the same run on a forwarding route that the Language Library's forwarding primitives carry without the Streamer.
 | <<req-up-streamer-byte-identity,Streamer preserves payload bytes unchanged across hops>>, <<req-up-streamer-identifier-identity,Streamer preserves payload encoding identifiers across hops>>
 
 | [[case-fr3]]FR3
@@ -320,9 +329,10 @@ a|
 | [[case-fr5]]FR5
 | test
 a|
-On a route of the Streamer and on a forwarding route that the Language Library's forwarding primitives carry without the Streamer:
+On a route of the Streamer, as evidence for the Streamer rules cited:
 
 * A byte-only egress given the ingress bytes with no copy, and a Zero-Copy egress given one copy of the bytes, written at the address of its slot: at most one payload copy on each hop.
+* Supplemental companion observation, not evidence for the cited Streamer rules: the same run on a forwarding route that the Language Library's forwarding primitives carry without the Streamer.
 | <<req-up-streamer-carrier-one-payload-copy,Streamer allows at most one copy per hop>>
 
 | [[case-fr6]]FR6
@@ -358,21 +368,26 @@ a|
 [[sec-payload-presence-and-serialized-forwarding]]
 === Payload presence and opaque serialized-payload forwarding
 
-Payload presence and zero-length payloads with their identifiers are preserved across hops (<<req-up-streamer-carrier-presence-kept,Streamer keeps absent payloads absent across hops>>, <<req-up-streamer-present-payload-kept,Present payloads stay present, including zero-length payloads>>, <<req-up-streamer-present-payload-identifier-kept,Present payloads keep encoding identifiers, including zero-length>>). Serialized payloads are forwarded opaquely without a decoder, without reading payload bytes, and without assigning special meaning to encoding identifiers (<<req-up-streamer-serialized-no-reader,Streamer requires no serialized payload encoding reader>>, <<req-up-streamer-serialized-opaque-carriage,Streamer forwards serialized bytes unchanged across identifiers>>, <<req-up-streamer-carrier-serialized-no-read,Streamer never reads serialized payload bytes>>).
+A serialized payload (any payload whose frame names no native representation) is forwarded opaquely: the Streamer preserves absent payloads, zero-length payloads, and encoding identifiers without requiring a decoder or inspecting/interpreting payload bytes.
+The single opaque byte copy into a Zero-Copy egress slot transfers bytes without inspecting them (as verified in <<case-sp4,SP4>>).
+Unless a route explicitly declares a deployment-data encoding filter, no serialized encoding identifier—including `0`, `0xFFFF`, reserved, unassigned, private, or unknown IDs—is refused or given special meaning.
 
-.Items in this group
-[cols="2,5",options="header"]
+.Payload presence and opaque-forwarding decision table
+[cols="2,3,3",options="header"]
 |===
-| Topic | Items
+| Ingress payload | Required forwarding outcome | Rules
 
-| Presence preservation
-| <<req-up-streamer-carrier-presence-kept,Streamer keeps absent payloads absent across hops>>, <<req-up-streamer-present-payload-kept,Present payloads stay present, including zero-length payloads>>, <<req-up-streamer-present-payload-identifier-kept,Present payloads keep encoding identifiers, including zero-length>>
+| Absent payload
+| Remains absent across hops (never turned into a zero-length payload).
+| <<req-up-streamer-carrier-presence-kept,Absent stays absent>>
 
-| No reader and no byte read
-| <<req-up-streamer-serialized-no-reader,Streamer requires no serialized payload encoding reader>>, <<req-up-streamer-serialized-opaque-carriage,Streamer forwards serialized bytes unchanged across identifiers>>, <<req-up-streamer-carrier-serialized-no-read,Streamer never reads serialized payload bytes>>
+| Present payload (including zero-length)
+| Stays present with its encoding identifier and exact bytes intact.
+| <<req-up-streamer-present-payload-kept,Present stays present>>, <<req-up-streamer-present-payload-identifier-kept,ID kept>>
 
-| Identifier neutrality
-| <<req-up-streamer-carrier-serialized-identifier-not-refused,Forwarder refuses encoding identifiers only under route filter>>, <<req-up-streamer-carrier-element-serialized-id-not-refused,Forwarding primitives never refuse payloads by encoding identifier>>, <<req-up-streamer-carrier-serialized-identifier-no-meaning,Streamer assigns no meaning to serialized encoding identifiers>>
+| Serialized payload (any encoding ID)
+| Forwarded with no decoder/reader required and zero byte inspection (single opaque copy into Zero-Copy egress slot permitted); ID carries no special meaning and is refused only under a route's declared encoding filter (never by forwarding primitives).
+| <<req-up-streamer-serialized-no-reader,No reader>>, <<req-up-streamer-serialized-opaque-carriage,Opaque forwarding>>, <<req-up-streamer-carrier-serialized-no-read,No byte inspection>>, <<req-up-streamer-carrier-serialized-identifier-not-refused,Filter-only refusal>>, <<req-up-streamer-carrier-element-serialized-id-not-refused,Primitives never refuse ID>>, <<req-up-streamer-carrier-serialized-identifier-no-meaning,No ID meaning>>
 |===
 
 [[req-up-streamer-carrier-presence-kept]]
@@ -508,9 +523,10 @@ Verification:: test (<<case-sp7,SP7>>)
 | [[case-sp1]]SP1
 | test
 a|
-On a route of the Streamer and on a forwarding route that the Language Library's forwarding primitives carry without the Streamer:
+On a route of the Streamer, as evidence for the Streamer rules cited:
 
 * An absent payload kept absent, and a present zero-length payload kept present with its identifier, between two different envelopes.
+* Supplemental companion observation, not evidence for the cited Streamer rules: the same run on a forwarding route that the Language Library's forwarding primitives carry without the Streamer.
 | <<req-up-streamer-carrier-presence-kept,Streamer keeps absent payloads absent across hops>>, <<req-up-streamer-present-payload-kept,Present payloads stay present, including zero-length payloads>>, <<req-up-streamer-present-payload-identifier-kept,Present payloads keep encoding identifiers, including zero-length>>
 
 | [[case-sp2]]SP2
@@ -567,25 +583,29 @@ On a route of the Streamer and on a forwarding route that the Language Library's
 [[sec-native-frames-at-zerocopy-egress]]
 === Native frames at a Zero-Copy egress
 
-When forwarding a native frame into a Zero-Copy egress, the forwarder acts as the producer of the egress sample's xref:../../up-l1/bindings/common.adoc#term-language-library-owned-extent[Language Library-owned extent] (<<req-up-streamer-carrier-native-extent-filled,Streamer fills Zero-Copy egress extent with native bytes>>, <<req-up-streamer-native-protected-extent-filled,Protected native egress fills whole protected extent>>). Held native frames are read in place with at most one copy, setup verifies that the initialized-extent fact covers the egress requirement, and bytes are never normalized, zeroed, re-encoded, or copied twice to satisfy an egress (<<req-up-streamer-carrier-native-held-in-place,forwarder reads held native frame in place>>, <<req-up-streamer-carrier-native-extent-checked,native Zero-Copy extent compared with fact at setup>>, <<req-up-streamer-carrier-native-no-normalize,forwarder does not normalize native payload bytes>>).
+When forwarding a received native frame into a Zero-Copy egress, the forwarder produces the egress binding's _sample_, whose payload byte range is the egress's xref:../../up-l1/bindings/common.adoc#term-language-library-owned-extent[Language Library-owned extent].
+Because an untyped copy preserves each byte's initialization state without initializing padding, the copied range satisfies the egress's initialization requirement (the _initialized-extent fact_) only when the ingress binding's delivered-initialized extent covers that copied range.
+Setup checks that coverage in advance and refuses uncovered routes by name rather than normalizing, zeroing, re-encoding, or copying native bytes twice.
 
-.Items in this group
-[cols="2,5",options="header"]
+.Native-frame Zero-Copy egress contract
+[cols="2,3,3",options="header"]
 |===
-| Topic | Items
+| Stage / case | Required Streamer & primitive behavior | Rules
 
-| Extent fill and single copy
-| <<req-up-streamer-carrier-native-extent-filled,Streamer fills Zero-Copy egress extent with native bytes>>, <<req-up-streamer-native-protected-extent-filled,Protected native egress fills whole protected extent>>, <<req-up-streamer-native-extent-one-copy,Unprotected native egress extent fill uses one copy>>, <<req-up-streamer-native-protected-extent-one-copy,Protected native egress extent fill uses one copy>>
+| Egress extent fill (runtime)
+| Fills the egress slot's Language Library-owned extent with the value's bytes (or whole protected extent under native protection) using at most one payload copy; reads held native frames in place under valid view conditions.
+| <<req-up-streamer-carrier-native-extent-filled,Unprotected fill>>, <<req-up-streamer-native-protected-extent-filled,Protected fill>>, <<req-up-streamer-native-extent-one-copy,Unprotected 1 copy>>, <<req-up-streamer-native-protected-extent-one-copy,Protected 1 copy>>, <<req-up-streamer-carrier-native-held-in-place,Streamer in-place read>>, <<req-up-streamer-carrier-element-native-held-in-place,Primitives in-place read>>
 
-| Held frames read in place
-| <<req-up-streamer-carrier-native-held-in-place,Forwarder reads held native frame in place>>, <<req-up-streamer-carrier-element-native-held-in-place,Forwarding primitives read held native frames in place>>
+| Setup initialized-extent check
+| Compares the egress binding's required-initialized extent against the ingress initialized-extent fact; refuses any uncovered route at setup, naming the route.
+| <<req-up-streamer-carrier-native-extent-checked,Streamer check>>, <<req-up-streamer-carrier-native-extent-refused,Streamer refuse>>, <<req-up-streamer-carrier-native-extent-refusal-names-route,Streamer names route>>, <<req-up-streamer-carrier-element-native-extent-checked,Primitives check>>, <<req-up-streamer-carrier-element-native-extent-refused,Primitives refuse>>, <<req-up-streamer-carrier-element-native-extent-refusal-names-route,Primitives names route>>
 
-| Setup extent check and refusal
-| <<req-up-streamer-carrier-native-extent-checked,Native Zero-Copy extent compared with fact at setup>>, <<req-up-streamer-carrier-native-extent-refused,Streamer refuses routes with uncovered native initialized extent>>, <<req-up-streamer-carrier-native-extent-refusal-names-route,Streamer native-extent refusal names the refused route>>, <<req-up-streamer-carrier-element-native-extent-checked,forwarding primitives check native initialized extent at setup>>, <<req-up-streamer-carrier-element-native-extent-refused,forwarding primitives refuse routes with uncovered native extent>>, <<req-up-streamer-carrier-element-native-extent-refusal-names-route,forwarding-primitive native-extent refusal names the route>>
-
-| No normalization, zeroing, re-encoding, or second copy
-| <<req-up-streamer-carrier-native-no-normalize,Forwarder does not normalize native payload bytes>>, <<req-up-streamer-carrier-native-no-zero,Streamer never zeroes native payload bytes>>, <<req-up-streamer-carrier-native-no-reencode,Streamer never re-encodes native payload bytes>>, <<req-up-streamer-carrier-native-no-second-copy,Streamer makes no second native payload copy>>, <<req-up-streamer-carrier-element-native-no-normalize,Forwarding primitives never normalize native payload bytes>>, <<req-up-streamer-carrier-element-native-no-zero,Forwarding primitives never zero native payload bytes>>, <<req-up-streamer-carrier-element-native-no-reencode,Forwarding primitives never re-encode native payload bytes>>, <<req-up-streamer-carrier-element-native-no-second-copy,Forwarding primitives make no second native payload copy>>
+| Prohibited repair actions
+| Never normalizes, zeroes, re-encodes, or makes a second copy of native payload bytes to satisfy an egress requirement.
+| <<req-up-streamer-carrier-native-no-normalize,Streamer no normalize>>, <<req-up-streamer-carrier-native-no-zero,Streamer no zero>>, <<req-up-streamer-carrier-native-no-reencode,Streamer no re-encode>>, <<req-up-streamer-carrier-native-no-second-copy,Streamer no 2nd copy>>, <<req-up-streamer-carrier-element-native-no-normalize,Primitives no normalize>>, <<req-up-streamer-carrier-element-native-no-zero,Primitives no zero>>, <<req-up-streamer-carrier-element-native-no-reencode,Primitives no re-encode>>, <<req-up-streamer-carrier-element-native-no-second-copy,Primitives no 2nd copy>>
 |===
+
+==== Extent fill and in-place reading
 
 [[req-up-streamer-carrier-native-extent-filled]]
 .Streamer fills Zero-Copy egress extent with native bytes (`+req~up-streamer-carrier-native-extent-filled~1+`)
@@ -596,7 +616,7 @@ A forwarder that forwards a frame whose header names a native representation int
 
 * On each of its <<term-forwarding-route,forwarding routes>> that does not select the native protection composition, when forwarding a frame whose header names a native representation into a Zero-Copy egress, the Streamer *MUST* fill that extent with the value's bytes.
 
-The forwarder's further duties for that extent are stated in <<req-up-streamer-carrier-native-held-in-place,forwarder reads held native frame in place>>, <<req-up-streamer-carrier-native-extent-checked,native Zero-Copy extent compared with fact at setup>> and <<req-up-streamer-carrier-native-no-normalize,forwarder does not normalize native payload bytes>>, together with the native-wire crossing rules (xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-single-direct-copy[upward crossing makes one direct copy into slot], xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-race-free-copy[upward crossing payload copy is race-free], xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-alignment-preserved[protected upward crossing copies into A-aligned storage], xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-no-encoding-filter[upward crossing carries native frames unserialized]).
+The forwarder's further duties for that extent are stated in <<req-up-streamer-carrier-native-held-in-place,forwarder reads held native frame in place>>, <<req-up-streamer-carrier-native-extent-checked,native Zero-Copy extent compared with fact at setup>> and <<req-up-streamer-carrier-native-no-normalize,forwarder does not normalize native payload bytes>>, together with the native-wire crossing rules (xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-single-direct-copy[upward or unknown crossing: at most one copy], xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-race-free-copy[upward crossing payload copy is race-free], xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-alignment-preserved[protected upward crossing copies into A-aligned storage], xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-no-encoding-filter[upward crossing carries native frames unserialized]).
 
 The egress binding establishes its complement as on any send.
 --
@@ -645,12 +665,23 @@ On each of its <<term-forwarding-route,forwarding routes>> that selects the nati
 Allocated to:: the Streamer, for what it does on its routes
 Verification:: test (<<case-nf1,NF1>>)
 
+[[term-held-view-conditions]]
+*Held-view conditions.* A native frame is held under valid view conditions when all of the following hold, so that its bytes are stable while held:
+
+* a known writer at or above the egress's level;
+* live storage tenure for the whole view;
+* synchronization excluding concurrent writes;
+* agreed type layout, ABI, alignment and initialized validity;
+* only where the ports of the route's binding write shared state both ways: the egress's level equal to the service's recorded level.
+
+Both actors' in-place rules below refer to this list. A frame that fails it, such as one crossing upward or from an unknown level, takes the copy path of the setup extent check.
+
 [[req-up-streamer-carrier-native-held-in-place]]
 .Forwarder reads held native frame in place (`+req~up-streamer-carrier-native-held-in-place~1+`)
 [.specitem,oft-sid="req~up-streamer-carrier-native-held-in-place~1",oft-title="A forwarder reads a held native frame in place, and its fact for the egress payload's extent is the ingress's",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
 *A native frame at a Zero-Copy egress.*
-When forwarding a frame whose header names a native representation into a Zero-Copy egress (whose payload extent is its xref:../../up-l1/bindings/common.adoc#term-language-library-owned-extent[Language Library-owned extent]) where the frame is held on a native route under valid view conditions—a known writer at or above the egress's level, and, where the ports of the route's binding write shared state both ways, the egress's level equal to the service's recorded level, live storage tenure for the whole view, synchronization excluding concurrent writes, and agreed type layout, ABI, alignment and initialized validity (so the frame's bytes are stable while held), the Streamer *MUST* read the frame's bytes in place.
+When forwarding a frame whose header names a native representation into a Zero-Copy egress (whose payload extent is its xref:../../up-l1/bindings/common.adoc#term-language-library-owned-extent[Language Library-owned extent]) where the frame is held on a native route under the <<term-held-view-conditions,held-view conditions>>, the Streamer *MUST* read the frame's bytes in place.
 An untyped copy keeps each byte's initialization and initializes nothing, so the Streamer's fact for the egress payload's extent is the source's: it holds where the ingress binding's delivered-initialized extent covers the extent that is copied.
 --
 
@@ -666,7 +697,7 @@ An untyped copy keeps each byte as it found it, so a held frame gives the egress
 [.specitem,oft-sid="req~up-streamer-carrier-element-native-held-in-place~1",oft-title="The Language Library's forwarding primitives read a held native frame in place",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
 *A native frame at a Zero-Copy egress.*
-On a forwarding route, when forwarding a frame whose header names a native representation into a Zero-Copy egress where the frame is held on a native route under valid view conditions—a known writer at or above the egress's level, and, where the ports of the route's binding write shared state both ways, the egress's level equal to the service's recorded level, live storage tenure for the whole view, synchronization excluding concurrent writes, and agreed type layout, ABI, alignment and initialized validity (so the frame's bytes are stable while held), the Language Library, in what its forwarding primitives do, *MUST* read the frame's bytes in place.
+On a forwarding route, when forwarding a frame whose header names a native representation into a Zero-Copy egress where the frame is held on a native route under the <<term-held-view-conditions,held-view conditions>>, the Language Library, in what its forwarding primitives do, *MUST* read the frame's bytes in place.
 An untyped copy keeps each byte's initialization and initializes nothing, so the Language Library's fact for the egress payload's extent is the source's: it holds where the ingress binding's delivered-initialized extent covers the extent that is copied.
 --
 
@@ -674,12 +705,14 @@ An untyped copy keeps each byte's initialization and initializes nothing, so the
 Allocated to:: the Language Library, for what its forwarding primitives do on a forwarding route
 Verification:: test (<<case-nf3,NF3>>)
 
+==== Setup initialized-extent check
+
 [[req-up-streamer-carrier-native-extent-checked]]
 .Native Zero-Copy extent compared with fact at setup (`+req~up-streamer-carrier-native-extent-checked~1+`)
 [.specitem,oft-sid="req~up-streamer-carrier-native-extent-checked~1",oft-title="At setup, a forwarder compares a native Zero-Copy route's required-initialized extent with the applicable initialized-extent fact",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
 *A native frame at a Zero-Copy egress.*
-At setup, for each of its routes forwarding a frame whose header names a native representation into a Zero-Copy egress (whose payload extent is its xref:../../up-l1/bindings/common.adoc#term-language-library-owned-extent[Language Library-owned extent]), the Streamer *MUST* compare the egress binding's required-initialized extent for the payload's extent with the applicable initialized-extent fact (<<req-up-streamer-carrier-native-held-in-place,forwarder reads held native frame in place>> and copying an upward or unknown-level native frame through a source-access mechanism under xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-single-direct-copy[upward crossing makes one direct copy into slot]).
+At setup, for each of its routes forwarding a frame whose header names a native representation into a Zero-Copy egress (whose payload extent is its xref:../../up-l1/bindings/common.adoc#term-language-library-owned-extent[Language Library-owned extent]), the Streamer *MUST* compare the egress binding's required-initialized extent for the payload's extent with the applicable initialized-extent fact (<<req-up-streamer-carrier-native-held-in-place,forwarder reads held native frame in place>> and copying an upward or unknown-level native frame through a source-access mechanism under xref:../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-single-direct-copy[upward or unknown crossing: at most one copy]).
 --
 
 [horizontal]
@@ -748,6 +781,8 @@ When refusing a forwarding route at setup under <<req-up-streamer-carrier-elemen
 [horizontal]
 Allocated to:: the Language Library, for what its forwarding primitives do on a forwarding route
 Verification:: test (<<case-nf5,NF5>>)
+
+==== No normalization, zeroing, re-encoding, or second copy
 
 [[req-up-streamer-carrier-native-no-normalize]]
 .Forwarder does not normalize native payload bytes (`+req~up-streamer-carrier-native-no-normalize~1+`)
@@ -858,9 +893,11 @@ Verification:: test (<<case-nf7,NF7>>)
 | [[case-nf1]]NF1
 | test
 a|
-On a route of the Streamer and on a forwarding route that the Language Library's forwarding primitives carry without the Streamer:
+On a route of the Streamer, as evidence for the Streamer rules cited:
 
 * A held native frame forwarded from an ingress whose delivered-initialized extent covers the outer extent into an egress of the iceoryx2 profile: one copy of the outer extent into the egress's slot; the egress binding's complement written; the frame published.
+* Where the configuration supports the native protection composition, the same forwarding on a route that selects it: the whole protected extent written into the egress's slot with one copy, and the frame published.
+* Supplemental companion observation, not evidence for the cited Streamer rules: the same run on a forwarding route that the Language Library's forwarding primitives carry without the Streamer.
 a|
 * <<req-up-streamer-carrier-native-extent-filled,Streamer fills Zero-Copy egress extent with native bytes>>
 * <<req-up-streamer-native-protected-extent-filled,Protected native egress fills whole protected extent>>

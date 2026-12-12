@@ -2,36 +2,25 @@
 :toc: preamble
 :sectnums:
 
-The key words "*MUST*", "*MUST NOT*", "*REQUIRED*", "*SHALL*", "*SHALL NOT*", "*SHOULD*", "*SHOULD NOT*", "*RECOMMENDED*", "*MAY*", and "*OPTIONAL*" in this document are to be interpreted as described in https://www.rfc-editor.org/info/bcp14[IETF BCP14 (RFC2119 & RFC8174)]
+// SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
 
-----
-SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+Dispatchers (used synonymously with _routers_ in this chapter) forward xref:../../basics/umessage.adoc[uProtocol messages (`UMessage`)] between uEntities using header `source` and `sink` attributes without needing to inspect message payloads.
+Four composable roles—uBus, uStreamer, Cloud Gateway, and Device Proxy Router (DPR)—cover single-transport switching, cross-transport bridging, cloud edge routing, and indirect device proxying.
+For point-to-point communication to and from a dispatcher, every dispatcher forwards on a bounded per-hop basis over xref:../../up-l1/utransport.adoc#send[`UTransport::send`], bounds retry attempts and retention capacity, accounts for every discarded or unforwarded message with its loss cause, and attempts best-effort RPC error responses when a request cannot be dispatched.
 
-See the NOTICE file(s) distributed with this work for additional
-information regarding copyright ownership.
+== Dispatcher Roles
 
-This program and the accompanying materials are made available under
-the terms of the Apache License Version 2.0 which is available at
-https://www.apache.org/licenses/LICENSE-2.0
- 
-SPDX-FileType: DOCUMENTATION
-SPDX-License-Identifier: Apache-2.0
-----
-
-== Overview
-
-[NOTE]
-====
-Like IP packets, xref:../../basics/umessage.adoc[uProtocol messages] (UMessage) have a source and a sink attribute which indicate the origin and the destination of the message respectively. These attributes are used to route UMessages from one uProtocol Entity (uEntity) to the next if the destination is not the receiving uEntity.
-
-The terms _dispatcher_ and _router_ will be used synonymously in the remainder of the document.
-
-A UMessage contains data (the payload) as well as meta data describing the nature of the payload. One of the core principles of uProtocol is that the data portion of a UMessage does not need to be examined by message routers, this is very similar to how most Internet standards work today. Only the source uEntity that originally created the message and the sink uEntity(s) which consume the message need to understand/analyze the payload of the UMessage.
-
-To forward, dispatch, and route UMessages through the network, uProtocol defines composable dispatcher roles (analogous to Ethernet switches, IP routers, and gateways). Requirements for components fulfilling these dispatcher roles are specified in the sections below.
-====
-
-uBus, uStreamer, Cloud Gateway, and Device Proxy Router (DPR) are composable dispatcher roles: a single component or uEntity can fulfill one or more of these roles depending on the deployment topology.
+A single component or uEntity can fulfill one or more of the roles below depending on deployment topology.
 
 .Dispatcher Roles
 [#dispatcher-types,width="100%",cols="30%,70%"]
@@ -57,15 +46,46 @@ uBus, uStreamer, Cloud Gateway, and Device Proxy Router (DPR) are composable dis
 A <<dispatcher-types,uStreamer>> *MAY* set the xref:../../basics/uattributes.adoc#publish-attributes[`sink`] property of a Publish message to indicate to an underlying transport implementation the authority of remote uEntities that have subscribed to the message's topic.
 --
 
-.Dispatchers
-image::dispatchers.drawio.svg[Dispatchers]
+.A uBus and a uStreamer bridging two transports
+image::dispatchers.drawio.svg[Example deployment in which a uBus switches messages on one transport and a uStreamer forwards them to another transport]
+
+The figure illustrates two of the roles above, the uBus and the uStreamer. Its boxes FileStreamer, CE Queue and CE Routing are implementation components of one example deployment (CE stands for CloudEvents); they carry no requirements here.
 
 == Requirements
 
-Every dispatcher role (uBus, uStreamer, Cloud Gateway, and DPR) shares the forwarding requirements below.
-Dispatchers build upon uP-L1 next-hop transport transfer (xref:../../up-l1/utransport.adoc#send[`UTransport::send`]) and perform bounded per-hop forwarding without guaranteeing end-to-end delivery to the final receiver.
+Every dispatcher role (uBus, uStreamer, Cloud Gateway, and DPR) shares the point-to-point forwarding, bounded retry, loss-accounting, and optional Dead Letter Topic (DLT) requirements below; per-topic push start/stop controls apply specifically to the uBus role.
+Dispatchers perform bounded per-hop forwarding over xref:../../up-l1/utransport.adoc#send[`UTransport::send`] without guaranteeing end-to-end delivery to the final receiver.
 
-These communication layer requirements apply to point-2-point uEntity communication to and from a dispatcher.
+=== Forwarding, ordering, and bounded per-hop retry
+
+.Per-hop forwarding and retry decision table
+[cols="2,3,2",options="header"]
+|===
+| Message state / event | Dispatcher action | Rule
+
+| Admitted, eligible, unexpired `UMessage`
+| Forward toward next-hop `UTransport::send` (preserving header attributes; optionally batching; should preserve relative order and consider priority).
+| <<dsn-dispatcher-bounded-per-hop-forwarding,Bounded per-hop forwarding>>
+
+| Transient `UTransport::send` failure on retry-eligible `UMessage` with retention capacity available
+| Retain within finite egress capacity and retry while unexpired up to the configured finite retry bound.
+| <<dsn-dispatcher-queue-unacknowledged,Retain for retry>>, <<dsn-dispatcher-retry,Bounded retry>>, <<dsn-dispatcher-retry-bounded,Finite retry bound>>, <<dsn-dispatcher-retention-capacity-bounded,Finite retention capacity>>
+
+| `UMessage` TTL has expired (before forwarding or while retained)
+| Do not forward or retry. Discarding is permitted; account for the loss with its cause. For an `RpcRequest`, also attempt an error response with `DeadlineExceeded`.
+| <<dsn-dispatcher-forward-ttl-bound,No expired forward>>, <<dsn-dispatcher-retry-ttl-bound,No expired retry>>, <<dsn-dispatcher-no-silent-loss,Loss accounting>>, <<dsn-dispatcher-rpc-error-commstatus-deadline-exceeded,DeadlineExceeded status>>
+
+| Positive TTL cannot be evaluated (for example, no usable clock)
+| Discarding is permitted; account for the loss with its cause. For an `RpcRequest`, also attempt an error response under the RPC rules.
+| <<dsn-dispatcher-no-discard,Permitted discard causes>>, <<dsn-dispatcher-rpc-error-response,RPC error response>>
+
+| Capacity or retry bound exhausted, non-transient/non-retry-eligible failure, disabled/unavailable route, or admission/auth/filter refusal
+| Discarding is permitted for this cause; it is not required while another rule still lets the dispatcher send. Account for any loss with its cause and optionally publish to the DLT. For an `RpcRequest`, attempt a best-effort error response.
+| <<dsn-dispatcher-no-discard,Permitted discard causes>>, <<dsn-dispatcher-loss-cause-reported,Loss cause>>, <<dsn-dispatcher-rpc-error-response,RPC error response>>
+|===
+
+Every `RpcRequest` that fails on any row above also follows the <<_rpc_error_handling,RPC error rules>>. For example, a queued request whose TTL expires is discarded with loss cause "TTL expired", the dispatcher attempts a response with `DeadlineExceeded`, and if that response cannot be sent it is counted as an unsent error response.
+Full retention capacity alone does not end a message's chance: a first send that is still possible proceeds under the forwarding rule, and only a failed send then finds no room to retain the message.
 
 [[dsn-dispatcher-bounded-per-hop-forwarding]]
 [.specitem,oft-sid="dsn~dispatcher-bounded-per-hop-forwarding~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
@@ -106,10 +126,16 @@ This item applies to point-2-point uEntity communication to and from a dispatche
 [[dsn-dispatcher-queue-unacknowledged]]
 [.specitem,oft-sid="dsn~dispatcher-queue-unacknowledged~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
 --
-* When a next-hop transport transfer via xref:../../up-l1/utransport.adoc#send[`UTransport::send`] fails transiently for a retry-eligible UMessage and configured egress retention capacity is available, a dispatcher *MUST* retain that UMessage within the configured capacity bound for bounded per-hop retry.
+* When a next-hop transport transfer via xref:../../up-l1/utransport.adoc#send[`UTransport::send`] fails transiently for a retry-eligible UMessage (both as classified by the dispatcher's configured per-hop retry policy from the `UCode` that `UTransport::send` returns) and configured egress retention capacity is available, a dispatcher *MUST* retain that UMessage within the configured capacity bound for bounded per-hop retry.
 
 This item applies to point-2-point uEntity communication to and from a dispatcher.
 --
+
+The dispatcher's configured per-hop retry policy, declared in its deployment configuration, classifies each failed send. Typical classifications follow the xref:../../up-l1/utransport.adoc#send[UTransport::send] guidance:
+
+* *Retryable:* `send` returns `UCode.Unavailable` because the next hop is restarting. The message is retained and retried while unexpired.
+* *Terminal:* `send` returns `UCode.InvalidArgument`. A retry would fail identically, so the message is not retained and its loss is accounted.
+* *Lost acknowledgment:* `send` fails after the transfer actually reached the next hop. A retry can then deliver a duplicate, which is why recipients process idempotently.
 
 [[dsn-dispatcher-retry]]
 [.specitem,oft-sid="dsn~dispatcher-retry~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
@@ -150,6 +176,19 @@ This item applies to point-2-point uEntity communication to and from a dispatche
 
 This item applies to point-2-point uEntity communication to and from a dispatcher.
 --
+
+=== Discard boundaries, loss accounting, and uBus push controls
+
+An admitted `UMessage` is never discarded except for one of these permitted causes:
+
+* TTL has expired or a positive TTL cannot be evaluated;
+* configured egress retention capacity or the per-hop retry bound is exhausted;
+* next-hop `UTransport::send` fails non-transiently or for a non-retry-eligible message;
+* the target route is disabled or unavailable; or
+* a per-route admission, authorization, or encoding-filter policy refuses the message.
+
+Every discarded or unforwarded message is counted or reported with its cause (optionally supplemented by a DLT).
+When uP-L1 uses push delivery, a dispatcher in the uBus role also exposes per-topic start and stop dispatching controls.
 
 [[dsn-dispatcher-no-discard]]
 [.specitem,oft-sid="dsn~dispatcher-no-discard~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
@@ -210,6 +249,11 @@ This item applies to point-2-point uEntity communication to and from a dispatche
 
 NOTE: Providing per-topic start and stop controls avoids having to queue UMessages on the receiver if the receiver is not ready to receive them.
 
+=== Dead Letter Topic (optional)
+
+A dispatcher may supplement mandatory loss accounting with a Dead Letter Topic (DLT).
+When implemented, the DLT has a documented dedicated topic `UUri`, is subscribable by authorized uEntities, and carries at least the failed message's header (and preferably the full message) together with its `UCode` failure reason.
+
 [[dsn-dispatcher-dlt-topic-id]]
 [.specitem,oft-sid="dsn~dispatcher-dlt-topic-id~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
 --
@@ -260,6 +304,9 @@ This item applies to point-2-point uEntity communication to and from a dispatche
 
 == RPC Error Handling
 
+When a dispatcher cannot dispatch an `RpcRequest` (for example, due to an expired TTL, full queue, or unavailable route), it attempts to generate and send a best-effort `RpcResponse` to the originator with the matching `commstatus` code—without blocking other routes, performing unbounded retries, or allocating unbounded resources—and accounts for any error response it cannot send.
+A client receiving `Unavailable` may retry the request and should use exponential back-off.
+
 [[dsn-dispatcher-rpc-error-response]]
 [.specitem,oft-sid="dsn~dispatcher-rpc-error-response~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
 --
@@ -271,6 +318,8 @@ When a dispatcher is unable to dispatch an RPC Request message for a given reaso
 --
 When a dispatcher generates an RPC error Response message under <<dsn-dispatcher-rpc-error-response,`+dsn~dispatcher-rpc-error-response~1+`>>, the dispatcher *MUST* attempt to send that RPC error Response message to the originator of the request on a best-effort basis.
 --
+
+Generating an error response means constructing the `RpcResponse` with its `commstatus`. Sending it is a separate attempt, and checks that a role applies before sending, such as an enabled reverse gate or free reverse capacity, belong to that send attempt. If such a check fails, the generated response is not sent and is accounted as an <<dsn-dispatcher-rpc-error-response-unsent-accounted,unsent error response>>. The xref:../streamer/README.adoc[uStreamer] applies its reverse-gate and capacity checks this way.
 
 [[dsn-dispatcher-rpc-error-response-non-blocking]]
 [.specitem,oft-sid="dsn~dispatcher-rpc-error-response-non-blocking~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
@@ -296,11 +345,15 @@ When generating or sending an RPC error Response message under <<dsn-dispatcher-
 When a dispatcher cannot generate or send an RPC error Response message attempted under <<dsn-dispatcher-rpc-error-response,`+dsn~dispatcher-rpc-error-response~1+`>> or <<dsn-dispatcher-rpc-error-response-send,`+dsn~dispatcher-rpc-error-response-send~1+`>>, the dispatcher *MUST* account for the unsent error response as a counted or reported event.
 --
 
-<<rpc-error-flow>> figure below illustrates the sequence of messages for RPC flows and the role dispatchers play in error handling.
-
 .Example: RPC error flow
 [#rpc-error-flow]
-image::rpc_flow.png[RPC Error Handling]
+image::rpc_flow.png[Sequence of an RPC request through a dispatcher, with a success path and an error path]
+
+The figure is schematic. Its labels `req.v1`, `res.v1` and `request_id`, its dispatcher-sourced success response and its version-4 UUIDs do not match the xref:../../basics/uattributes.adoc#response-attributes[response attributes]. The attributes of each path are:
+
+* *Success:* the service's `RpcResponse` has `source` equal to the invoked method URI, `sink` equal to the request's `source`, a fresh UUIDv7 `id`, `requestId` (protobuf `reqid`) equal to the request's `id`, and `priority` and `ttl` copied from the request.
+* *Error:* the dispatcher generates the `RpcResponse`, but its declared `source` is still the invoked method URI; it carries the matching `commstatus`, a fresh UUIDv7 `id`, the correlating `requestId` and the copied `priority` and `ttl`.
+* *Unsent error:* if the error response cannot be sent, the client sees no response and its own deadline ends the call with `DeadlineExceeded`; the dispatcher accounts for the unsent response.
 
 [[dsn-dispatcher-rpc-error-commstatus]]
 [.specitem,oft-sid="dsn~dispatcher-rpc-error-commstatus~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
@@ -318,7 +371,7 @@ The <<commstatus-codes>> table below is a descriptive lookup table; the normativ
 |*UCode* |*Reason*
 
 |`Unavailable`
-|The service is not available (at the moment), e.g. because the device that the service is deployed to is being restarted. Client retry and back-off rules for this status are stated in `+dsn~dispatcher-rpc-error-unavailable-retry~1+` and `+dsn~dispatcher-rpc-error-unavailable-backoff~1+`.
+|The service is not available (at the moment), e.g. because the device that the service is deployed to is being restarted. Client retry and back-off rules for this status: <<dsn-dispatcher-rpc-error-unavailable-retry,client may retry>> and <<dsn-dispatcher-rpc-error-unavailable-backoff,client should back off exponentially>>.
 
 |`DeadlineExceeded`
 |The time-to-live set in the client's request has expired.
@@ -385,11 +438,15 @@ When a dispatcher is unable to dispatch an RPC Request message because an unknow
 When a dispatcher is unable to dispatch an RPC Request message because a serious error has occurred that is not covered by any of the other error codes in <<commstatus-codes>> and generates an RPC error Response message for the originator of the request, the dispatcher *MUST* populate the xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute of the response message with `Internal` (<<commstatus-codes>>).
 --
 
+When more than one failure applies to the same request, expiry controls: an expired request cannot be forwarded whatever the capacity, so its error response carries `DeadlineExceeded`. For example, a queued request found expired at the moment its queue is also full is reported with `DeadlineExceeded`, not `ResourceExhausted`, and its loss is accounted once with the cause "TTL expired".
+
+[[dsn-dispatcher-rpc-error-unavailable-retry]]
 [.specitem,oft-sid="dsn~dispatcher-rpc-error-unavailable-retry~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
 --
 When a client receives an RPC Response message whose xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute is `Unavailable` (<<commstatus-codes>>), the client *MAY* retry the request.
 --
 
+[[dsn-dispatcher-rpc-error-unavailable-backoff]]
 [.specitem,oft-sid="dsn~dispatcher-rpc-error-unavailable-backoff~1",oft-needs="impl,utest",oft-tags="Dispatcher"]
 --
 When a client retries a request after receiving an RPC Response message whose xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute is `Unavailable` (<<commstatus-codes>>), the client *SHOULD* use an exponential back-off for doing so.
