@@ -99,7 +99,7 @@ When handling a `GetServiceTopics()` request, the uDiscovery Service *MUST* retu
 A recursive lookup runs only when `recursive` is `true` and `authority_name` is the wildcard `+*+` (equality, as in the xref:../../../basics/uri.adoc#pattern-matching[authority pattern predicate]; an authority such as `a*b` that merely contains an asterisk is not the wildcard).
 The receiving uDiscovery instance checks its local data first. It then searches parent nodes up to and including the root node, even after a local hit, using the call's `UAttributes.ttl` as the timeout.
 The comment in {client-proto-ref} describes escalation when the local instance cannot find the information; for a recursive request the rules below govern and continue to the root.
-It returns the response only after the recursive search completes (or times out under the call's `UAttributes.ttl`).
+It returns the response only after the recursive search completes. A parent timeout before completion supplies no completed search result, and a local match alone cannot complete a recursive request: the instance continues within the remaining budget where possible, or lets the call time out under its deadline contract. It never turns the timeout into `UCode.NotFound` or partial success.
 
 *Merging results and resolving duplicate-URI conflicts:*
 The merged response contains at most one entry per unique `UUri` (`FindServicesResponse.uris` or `GetServiceTopicsResponse.topics`).
@@ -170,7 +170,7 @@ A uDiscovery service instance *MUST NOT* cache the result of a recursive search 
 *Remaining timeout budget, parent timeouts, and late replies:*
 
 * *Budget propagation:* When forwarding a recursive query to its parent, the child sets the outbound RPC's `UAttributes.ttl` to no more than the remaining positive time from the caller's original `UAttributes.ttl` budget (at least `1` ms; if the budget is already exhausted, the child does not forward).
-* *Parent timeout:* If the parent fails to reply within the timeout budget and the local node had no local match, the lookup fails with `UCode.DeadlineExceeded` (not `UCode.NotFound`, because the recursive search did not complete). If the local node already had matching local entries and an upstream parent call times out before the caller's deadline elapses, implementation policy governs whether the service returns those local (partial) results or fails with `UCode.DeadlineExceeded` (once the caller's own `UAttributes.ttl` expires, `RpcClient` completes the call with `UCode.DeadlineExceeded`).
+* *Parent timeout:* If the parent fails to reply within the timeout budget and the local node had no local match, the lookup fails with `UCode.DeadlineExceeded` (not `UCode.NotFound`, because the recursive search did not complete). A parent timeout before completion supplies no completed search result, and a local match alone cannot complete a recursive request, so local matching entries do not change this: the node continues within the remaining budget where possible, or lets the call time out under its deadline contract (once the caller's own `UAttributes.ttl` expires, `RpcClient` completes the call with `UCode.DeadlineExceeded`). The node never turns the timeout into `UCode.NotFound` or partial success.
 * *Late parent replies:* A parent response arriving after the original caller has already received a reply or timed out does not emit a second RPC response; the receiving node may either cache valid entries from that late response (subject to `+dsn~discovery-recursive-internal~2+` and `ServiceTopicInfo.ttl`) or discard it.
 
 
@@ -209,8 +209,8 @@ Permission to call is separate from client stubs: language libraries ship no cli
 * When `SetServiceTopicsRequest.ttl = 0`, the request is a *removal* for every listed topic regardless of each entry's `ServiceTopicInfo.ttl`.
 * When `SetServiceTopicsRequest.ttl` is positive or omitted (add/update), the receiving service retains and serves each entry for the *shorter* of the positive batch `SetServiceTopicsRequest.ttl` and that entry's positive `ServiceTopicInfo.ttl` (measured from invocation; an omitted batch `ttl` or `ServiceTopicInfo.ttl = 0` imposes no expiry of its own, and when both are omitted/`0`, the entry lives indefinitely). When an entry's effective lifetime expires, the service flushes it.
 
-*Check order and mixed-batch atomicity:*
-The service checks caller authorization first (`UCode.PermissionDenied`), then validates every `UUri` in `topics` (`UCode.InvalidArgument`), and for removal (`ttl = 0`) verifies that every listed topic exists (`UCode.NotFound`). Validation and removal are evaluated atomically across the batch: if any entry fails validation or (for `ttl = 0`) is absent, the request returns the error status and leaves existing cached entries unchanged.
+*Check order and mixed-batch atomicity (illustrative implementation policy):*
+The three status items each fix the code for one failing condition; they set no precedence among simultaneous failures and require no rollback. One possible implementation policy checks caller authorization first (`UCode.PermissionDenied`), then validates every `UUri` in `topics` (`UCode.InvalidArgument`), and for removal (`ttl = 0`) verifies that every listed topic exists (`UCode.NotFound`), evaluating the batch atomically so that a failing request leaves existing cached entries unchanged. No normative precedence or rollback follows from the status items.
 
 .`SetServiceTopics()` `ttl` modes and failure codes
 [cols="2,3",options="header"]
@@ -224,20 +224,20 @@ The service checks caller authorization first (`UCode.PermissionDenied`), then v
 | Adds or updates metadata with no batch expiry (each entry still honors its own positive `ServiceTopicInfo.ttl`, or lives indefinitely if `ServiceTopicInfo.ttl = 0`).
 
 | `SetServiceTopicsRequest.ttl = 0`
-| Removes all listed topic entries atomically (`UCode.NotFound` with no partial removal if any listed topic is absent).
+| Removes the listed topic entries. If a listed topic is absent, the service returns `UCode.NotFound`; whether other entries are removed is implementation policy (the illustrative policy above removes none).
 
 | Any invalid `UUri` in `topics`
-| Returns `UCode.InvalidArgument` with no cache modification.
+| Returns `UCode.InvalidArgument`.
 
 | Caller neither an upstream-order uDiscovery service (local -> domain -> central) nor an authorized deployment entity
-| Returns `UCode.PermissionDenied` before validating or mutating entries.
+| Returns `UCode.PermissionDenied`.
 |===
 
 .Mixed removal batch (one present topic and one absent topic)
 ====
 The cache holds topic A (`up://ecu1/1234/1/2/8000`) and does not hold topic B (`up://ecu1/1234/1/2/8001`).
 An authorized caller invokes `SetServiceTopics(topics: [A, B], ttl: 0)`.
-Because topic B is absent, the service returns `UCode.NotFound` (per `+dsn~discovery-setservicetopic-error-notfound~2+`, which governs over the shorter error list in the {replicator-proto-ref} comment) and leaves the cache unchanged: topic A remains cached.
+Because topic B is absent, the service returns `UCode.NotFound` (per `+dsn~discovery-setservicetopic-error-notfound~2+`, which governs over the shorter error list in the {replicator-proto-ref} comment). Under this example's atomic batch policy, the service also leaves the cache unchanged: topic A remains cached. The status item alone does not fix the fate of topic A.
 ====
 
 
