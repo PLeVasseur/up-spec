@@ -12,110 +12,186 @@
 // SPDX-FileType: DOCUMENTATION
 // SPDX-License-Identifier: Apache-2.0
 
-A serialized payload's life has two setup stages, done once per route before any message, and then a per-message path: encoding, carrying (with optional forwarding), arrival checks, decoding into an owned slot, application use, and the end of the value when its ownership ends.
+A serialized payload's life has two setup stages, done once per route before any message, and then a per-message path: encoding and sending, carrying (with optional forwarding), arrival checks, end-to-end verification on a protected route, decoding into an owned slot, application use, and the end of the value when its ownership ends.
 Route reporting is per route, not per message, and is kept apart from value teardown.
 At each stage a specific actor—wire, binding, element, or forwarder—owns the memory, size, and error boundaries without staging hidden copies or silently converting formats.
 
 Part of xref:README.adoc[Serialized wires and owned values].
 
 [[index]]
-== A serialized payload, step by step
+== Overview
 
-Setup comes first, once per route; each message then follows one vertical path, leaving it at an explicit refusal branch or at a non-decode completion/absence branch.
+This page is an informative route walkthrough.
+It holds no requirement items of its own: each stage names its actor and links the items that govern it, and those items decide wherever this summary is shorter than they are.
 
+[NOTE]
+====
+_How to read the walkthrough._
+A message follows one path down the numbered stages and leaves it at most once, at a named branch.
+Branches are outcomes, not instructions: _send refused_, _pre-decode refusal_, _completed without decode_, _E2E refusal_, _decode refused_ and _post-decode refusal_.
+Each branch says what has already happened by the time it is taken (for example, whether the receiving state has advanced), because that is what decides which ownership and counting rules apply.
+====
+
+.Informative route walkthrough of a serialized payload
 ....
   Once per route, at setup
     1. Wire authored and declared
     2. Route prepared at setup
           |
-  Per message
+  Per message, sending side
           v
-    3. Value encoded directly into ----------> send refused before transmission
-       frame storage                           (oversize, unrepresentable,
-          |                                     writer/count check, or returned
-          |                                     allocation refusal; nothing sent)
+    3. Value encoded into frame storage --> [send refused] nothing sent
+          | sent                                (storage owner kept)
           v
-    4. Frame carried (forwarding optional; bytes, presence and ID unchanged)
+    4. Frame carried (forwarding optional)
+          |
+  Per message, receiving side
+          v
+    5. Arrival checks ------------------> [pre-decode refusal] no decode
+          |                     \-------> [completed without decode]
+          |  admitted
+          v
+    5a. E2E wrapper verification -------> [E2E refusal] no inner decoder call
+          |  (protected routes only;
+          |   accepted: state advanced)
+          v
+    6. Decoded into the owned slot -----> [decode refused] slot valid;
+          |                                 E2E state stays advanced
+          v
+    6a. Post-decode checks -------------> [post-decode refusal] value
+          |                                 destroyed once, never used
+          v
+    7. Owned value used; frame dropped
           |
           v
-    5. Arrival checks -----------------------> pre-decode refusal: no decode
-          |                                    (earlier metadata/TTL refusal
-          |                                     keeps its cause & count;
-          |                                     missing_payload; ID mismatch;
-          |                                     or E2E unprotected)
-          |
-          +----------------------------------> completed or absent without decode
-          |                                    (non-E2E tied non-Ok RPC response,
-          |                                     Ok RPC response with permitted
-          |                                     absence, or permitted absence)
-          | admitted for typed decode
-          v
-    6. Decoded into the owned value slot ----> decode refused: slot valid,
-          |  (frame then returnable)            nothing half-owned, no value
-          v                                     delivered
-    7. Owned value used and frame dropped
-          |
-          v
-    8. Value ended when an ownership-ending transition occurs
-       (eligible work excludes native work, work caused by a native op, and
-        native-route shared work; record outcome/identity/deadline first.
-        No non-waiting req: inline on eligible path, or later independent
-        eligible op of same route if transition ran in prohibited work.
-        Non-waiting req: inline in eligible work if immediately proven
-        non-waiting; else lock-free submission to route's release service.
-        Forgotten lease: no ending transition; stays charged, never destroyed)
+    8. Value ended when its ownership ends
 
-  Per route, separate from any value
+  Per route, apart from any value
     R. Startup and route reports
 ....
 
-*Concrete branch trace:*
-On a Protobuf route for `Sample` (<<failures-and-examples.adoc#protobuf,worked Protobuf example>>): (a) a valid `08 01` payload passes stages 3–5, decodes at stage 6 into the owned slot, allows frame drop at stage 7, and ends at stage 8; (b) an oversize value exits at stage 3 with zero bytes sent; (c) a tied non-E2E `Ok` RPC response with permitted absent payload exits stage 5 along the *completed without decode* branch (never refused and never decoded); and (d) a malformed `08 01 10 80` payload passes stage 5 and exits at stage 6 with a fixed-size error, zero delivery, and a valid remaining slot.
+[[sample-inputs]]
+=== Sample inputs
 
-.Lifecycle stages, actors, and governing rules for a serialized payload
+These inputs run on a Protobuf route for `Sample` (<<failures-and-examples.adoc#protobuf,worked Protobuf example>>); they illustrate the branches and add no rule.
+
+[cols="2,5",options="header"]
+|===
+| Input | Path through the stages
+
+| A valid `08 01` payload on an unprotected route
+| Passes stages 3 to 5, decodes at stage 6 into the owned slot, passes stage 6a, is used at stage 7 while the frame is dropped, and ends at stage 8.
+
+| A value whose encoding exceeds the route's bound
+| Leaves at stage 3 on the _send refused_ branch with zero bytes sent.
+
+| A tied non-E2E `Ok` RPC response whose operation permits an absent payload, arriving with none
+| Leaves at stage 5 on the _completed without decode_ branch: never refused and never decoded.
+
+| A malformed `08 01 10 80` payload on an unprotected route
+| Passes stage 5 and leaves at stage 6 on the _decode refused_ branch, with a fixed-size error, nothing delivered and a valid remaining slot.
+
+| The same malformed payload inside a valid E2E frame on a protected route
+| Passes stage 5 and is accepted at stage 5a, which advances the receiving state; it then leaves at stage 6 on the _decode refused_ branch, and the receiving state stays advanced.
+|===
+
+[[stages-setup]]
+== Preparation (stages 1 and 2)
+
 [cols="2,2,4,3",options="header"]
 |===
 | Stage | Primary actor | What happens | Governing rules
 
 | 1. Wire authored and declared
 | Serialized wire
-| Fixes one originatable payload encoding identifier and versioned format specification; documents enduring format, type-agreement, undetectable-fault, directional heap class, allocation policy, and largest encoding size (or its absence) in its README in agreement with element declarations. The wire may separately state an optional minimum encoding size in its sizing declaration (not required in the README unless declared there in agreement with the element declaration).
+| Fixes one originatable payload encoding identifier and versioned format specification; documents enduring format, type-agreement, undetectable-fault, directional heap class, allocation policy, and largest encoding size (or its absence) in its README in agreement with element declarations. The wire is permitted to separately state an optional minimum encoding size in its sizing declaration (not required in the README unless declared there in agreement with the element declaration).
 | <<format-and-encoding.adoc#req-ssr-wire-serialized-format,One declared format>>; <<format-and-encoding.adoc#req-ssr-wire-largest-encoding-stated,size bounds>>; <<format-and-encoding.adoc#req-ssr-wire-smallest-encoding-permitted,optional minimum size>>; xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-readme[wire README disclosures]; xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-readme-largest-encoding[README largest encoding]; xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-wire-declares[wire heap class]
 
 | 2. Route prepared at setup
 | Element and binding
 | Fixes route form from declarations; verifies binding QoS capability, route heap class, an ending path outside native work and work shared with native routes, co-resident conflict checks, and any requested stronger resource guarantees. Owning values, teardown code and a missing unrequested guarantee alone never disqualify an otherwise admissible ordinary owning route.
 | xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-route-form[Route form fixed at setup]; xref:../../payload-paths/route-admission-and-refusals.adoc#req-ssr-route-admitted[route admission]; xref:../../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-qos-capability[binding QoS admission]; <<allocation-and-guarantees.adoc#guarantees,allocation and stronger guarantees>>; xref:../../runtime/value-ending-and-single-destruction.adoc#req-ssr-ending-path-required[non-native, non-shared ending path]
+|===
+
+[[stages-send]]
+== Sending (stages 3 and 4)
+
+[cols="2,2,4,3",options="header"]
+|===
+| Stage | Primary actor | What happens | Governing rules
 
 | 3. Value encoded and sent
 | Serialized wire and element
-| A plain serialized wire (or wrapped serialized inner wire) writes the exact value once, in order, directly into frame storage through the element's payload writer without building it elsewhere and copying it, leaving the caller's value unchanged; on an E2E-protected serialized route, the E2E wrapper itself is permitted to write its header after the inner payload while the inner payload is still written once, in order, directly into final storage with no second encoding and no copy. Any oversize, unrepresentable, writer/count, or returned allocation refusal exits before transmission with nothing sent. Where memory safety depends on a byte count, a length, or a claim, the element verifies the checked writer and written byte count. Unconditionally, the element consumes the storage owner and stamps the wire's encoding identifier (including on zero-length present payloads).
-| <<format-and-encoding.adoc#req-ssr-wire-encode-into-frame-storage,In-place encoding>>; xref:../e2e/serialized-inner-wire.adoc#req-ssr-e2e-header-after-payload-permitted[E2E header written after inner payload permitted]; <<format-and-encoding.adoc#req-ssr-wire-refuse-oversize,oversize value refused>>; <<format-and-encoding.adoc#req-ssr-wire-unrepresentable-error,unrepresentable value returns error>>; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-written-once[direct payload writes and ownership]; xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-writer-checked[checked writer boundary]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-identifier-on-send[encoding identifier on send]
+| A plain serialized wire (or a wrapped serialized inner wire) writes the exact value once, in order, directly into frame storage through the element's payload writer, without building it elsewhere and copying it, and leaves the caller's value unchanged. On an E2E-protected serialized route, the E2E wrapper is permitted to write its header after the inner payload, while the inner payload is still written once, in order, directly into final storage, with no second encoding and no copy. Where memory safety depends on a byte count, a length or a claim, the element verifies the checked writer and the written byte count. +
+_Sent:_ on the successful send path, sending consumes the storage owner, and the frame carries the encoding identifier of the wire that wrote it, including on a present zero-length payload. +
+_Send refused:_ an oversize, unrepresentable, writer/count or returned allocation refusal leaves before transmission with nothing sent. The caller still holds the storage owner: dropping it unsent gives the storage back exactly once, and forgetting it keeps the storage charged and never reused.
+| <<format-and-encoding.adoc#req-ssr-wire-encode-into-frame-storage,In-place encoding>>; <<format-and-encoding.adoc#req-ssr-wire-encode-at-most-once,each byte written at most once>>; <<format-and-encoding.adoc#req-ssr-wire-encode-in-order,writes in order>>; <<format-and-encoding.adoc#req-ssr-wire-encode-through-writer,through the element's payload writer>>; <<format-and-encoding.adoc#req-ssr-wire-encode-no-own-storage,no staging in the wire's own storage>>; xref:../e2e/serialized-inner-wire.adoc#req-ssr-e2e-header-after-payload-permitted[E2E header written after inner payload permitted]; <<format-and-encoding.adoc#req-ssr-wire-refuse-oversize,oversize value refused>>; <<format-and-encoding.adoc#req-ssr-wire-unrepresentable-error,unrepresentable value returns error>>; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-written-once[direct payload writes and ownership]; xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-writer-checked[checked writer boundary]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-identifier-on-send[encoding identifier on send]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-send-consumes-owner[send consumes owner]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-unsent-given-back[unsent owner gives storage back]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-forgotten-charged[forgotten owner stays charged]
 
 | 4. Frame carried, and forwarded where the route crosses a forwarder
 | Binding; Streamer and forwarding primitives when forwarding
 | Forwarding is optional. Where it occurs, it preserves payload bytes, presence (absent vs present empty), and encoding identifier unchanged across hops with zero automatic negotiation, zero transcoding, and zero staging of serialized inputs, without inspecting or interpreting serialized payload bytes: to a byte-only egress it passes ingress bytes directly at their arrival address (zero copy), and to a Zero-Copy egress it copies directly into that egress's slot at most once per hop while applying egress metadata conversion rules.
 | xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-byte-identity[Streamer byte and ID preservation]; xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-byte-egress-direct[byte-only egress direct pass]; xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-lending-copy-into-loan[Zero-Copy egress direct slot copy]; xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-lending-copy-once[at most one copy per hop]; xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-byte-identity[forwarding primitives]; xref:../../../../../../up-l2/streamer/egress-metadata-and-invariants.adoc#req-up-streamer-carrier-metadata-egress-row[egress metadata and opaque forwarding]
+|===
 
-| 5. Frame gated before typed decode (ordinary typed path)
+[[stages-receive]]
+== Receiving (stages 5 to 6a)
+
+[cols="2,2,4,3",options="header"]
+|===
+| Stage | Primary actor | What happens | Governing rules
+
+| 5. Frame gated before typed decode
 | Element
 | This row shows the ordinary typed path of an unprotected route on a frame that passed metadata admission and the TTL check; a frame refused by those earlier checks keeps that refusal and reaches neither check below. The element first checks presence: an absent payload is never passed as empty input, and on a value-requiring operation it is refused with `missing_payload`. For a present payload, it compares the numeric payload encoding identifier (including `0`) against the identifiers declared by the route's wires (any of them on a composed route) before invoking decoding—never guessing from bytes or trial-decoding candidate wires—and refuses an identifier that no wire declares, counted once. On an E2E-protected route the unprotected-frame rules replace these outcomes, and a tied non-E2E non-`Ok` or permitted-absence `Ok` RPC response completes its call instead; see the <<failures-and-examples.adoc#failures,failure map>> for those branches.
 | xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-pre-refused-no-compare[No comparison after an earlier refusal]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absent-not-decoded[absent payload never decoded as empty]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload[missing payload refused]; xref:../../payload-paths/encoding-comparison.adoc#req-ssr-wire-encoding-checked[encoding comparison before decode]; xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-refused[mismatch refusal]
 
+| 5a. E2E wrapper verification (protected routes only)
+| E2E wire and element
+| On an E2E-protected serialized route, the E2E wire's protection checks and the receiving state decide whether the frame is accepted, before any inner decoder runs. +
+_E2E refusal:_ a frame that fails a protection or state check is refused with a fixed-size wire error and counted once; no inner decoder is called. +
+_Accepted:_ the receiving state advances, and the frame goes on to stage 6. If the inner decoder then refuses the payload, the accepted state update stands: the receiver does not roll it back.
+| xref:../e2e/serialized-inner-wire.adoc#req-ssr-e2e-serialized-duties[E2E wire meets serialized-wire duties with two replacements]; xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-detects[header, CRC and data ID precede counter judgment]; xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-decode-failure-advances[inner decode failure retains the accepted E2E state]; xref:../e2e/refusals-and-unprotected.adoc#sec-e2e-refusals-and-unprotected[E2E refusal reporting and counting]
+
 | 6. Payload decoded into owned slot
 | Serialized wire and element
-| Decodes from arrival or copy directly into the element's value slot without panicking. On success it replaces the slot value with the decoded value, and each displaced prior value ends exactly once under the route's declared class policy. On decode failure, it returns a fixed-size error, delivers no partly decoded value, and leaves a valid slot value with nothing half-owned.
+| Decodes from arrival or copy directly into the element's value slot without panicking. +
+_Decoded:_ the slot value is replaced with the decoded value, and each displaced prior value ends exactly once under the route's declared class policy. +
+_Decode refused:_ a fixed-size error is returned, no partly decoded value is delivered, and the slot keeps a valid value with nothing half-owned.
 | xref:../wire-contract-and-safety.adoc#req-ssr-wire-no-panic[Panic-free decoding]; <<decoding-and-overlay.adoc#req-ssr-wire-decode-replaces-slot,decoding replaces the given slot value>>; <<decoding-and-overlay.adoc#req-ssr-wire-decode-ends-previous-once,what the slot held before decoding ends>>; <<decoding-and-overlay.adoc#req-ssr-wire-decode-failure-valid-slot,failed decode leaves a valid slot value>>; <<decoding-and-overlay.adoc#req-ssr-wire-decode-failure-no-half-owned,a failed decode leaves nothing half-owned>>; <<decoding-and-overlay.adoc#req-ssr-wire-decoded-value-owned,owned decoded values>>; <<decoding-and-overlay.adoc#req-ssr-wire-refusal-fixed-size-error,refusal is a returned error>>; <<decoding-and-overlay.adoc#req-ssr-wire-refusal-error-fixed-size,refusal error has fixed size>>; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-decode-into-slot[decode into value slots]
+
+| 6a. Post-decode checks
+| Element
+| A check that runs after decoding and before the application receives the value can still refuse the message. +
+_Post-decode refusal:_ the refusal ends the ownership of the decoded value, the element destroys that value exactly once under the route's declared policy, and the application never sees it. This is distinct from a decode refusal, where no value was produced.
+| xref:../../runtime/value-ending-and-single-destruction.adoc#req-ssr-destroyed-exactly-once[admitted value destroyed on post-decode refusal]; xref:../../runtime/value-ending-and-single-destruction.adoc#req-ssr-destroyed-at-most-once[admitted value destroyed at most once across transitions]
+|===
+
+[[stages-release]]
+== Use and release (stages 7 and 8)
+
+The two stages below have separate owners: stage 7 is the binding's frame drop, and stage 8 is the element's ending of the decoded value, through the release service where the route calls for it.
+
+[cols="2,2,4,3",options="header"]
+|===
+| Stage | Primary actor | What happens | Governing rules
 
 | 7. Owned value used and frame dropped
 | Application, binding, and element
-| The decoded value borrows nothing from input, frame, or wire (only optional independent static or shared-ownership data), so the frame can be returned once decoding ends; that is all value independence establishes. What the binding's drop of the frame may do is stated separately: the binding's own code takes no waiting lock and never panics on frame drop or deferred return (on a non-native route, a non-exhaustion middleware panic path is tolerated only as a binding-specific accepted instance covering no owned-value destructor or allocator failure, and Class 2 exhaustion at exact permitted middleware operations follows its declared policy where conflict-free). Only on a serialized route whose declared heap class admits the binding's allocation and that does not require non-waiting release may the drop meet its single permitted wait: releasing that frame's binding-allocated storage inside the declared allocation domain. A finite duration for that wait is promised only where independent timing evidence establishes one. Lease drops release only their own slot and keep pending releases charged until complete.
+| The decoded value borrows nothing from input, frame, or wire (only optional independent static or shared-ownership data), so the frame can be returned once decoding ends; that is all value independence establishes. What the binding's drop of the frame may do is stated separately: the binding's own code takes no waiting lock and never panics on frame drop or deferred return (on a non-native route, a non-exhaustion middleware panic path is tolerated only as a binding-specific accepted instance covering no owned-value destructor or allocator failure, and Class 2 exhaustion at exact permitted middleware operations follows its declared policy where conflict-free). Only on a serialized route whose declared heap class admits the binding's allocation and that does not require non-waiting release is the drop permitted its single wait: releasing that frame's binding-allocated storage inside the declared allocation domain. A finite duration for that wait is promised only where independent timing evidence establishes one. Lease drops release only their own slot and keep pending releases charged until complete.
 | <<decoding-and-overlay.adoc#req-ssr-wire-decoded-value-owned,Owned value independence>>; xref:../../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-frame-drop[binding frame drop]; xref:../../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-no-waiting-lock[no waiting lock in the drop]; xref:../../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-no-other-wait[the one permitted in-domain wait]; xref:../../../basics/resources/resource-guarantees-evidence.adoc#req-ssr-guarantee-separate-claims[finite timing bounds claimed separately]; xref:../../bindings/lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-drop-no-panic[panic-free binding own-code drop]; xref:../../bindings/lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-drop-middleware-panic-accepted-instance[middleware drop panic accepted-instance boundary]; xref:../../runtime/lease-drops.adoc#req-ssr-release-lease-drop[lease drop scope]; xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-charged[pending release charging]
 
 | 8. Value ended when its ownership ends
 | Element and release service
-| When an ownership-ending transition occurs for an admitted decoded value (post-decode refusal, overflow overwrite or discard, lease release, call cancellation or expiry, or peer failure), the element destroys that value exactly once under the route's declared policy. Eligible work excludes native work, work caused by a native operation, and native-route shared work; outcome, message identity, and deadline result are decided and recorded first. Without a non-waiting release requirement, destruction runs on the eligible transition path, or on an independent later eligible operation of the same serialized route if the transition occurred in prohibited work (zero endings in prohibited work). With a non-waiting release requirement, immediately proven non-waiting destruction may run inline in eligible work; otherwise the element uses lock-free submission to the route's release service, including possibly waiting lease drops on allocating routes. Any pending release stays charged until completion, and the sample charge is restored once, at completion. A forgotten lease has no ownership-ending transition: its value is never destroyed through another owner, and it and its slot stay charged.
+| When an ownership-ending transition occurs for an admitted decoded value (post-decode refusal, overflow overwrite or discard, lease release, call cancellation or expiry, or peer failure), the element destroys that value exactly once under the route's declared policy. Eligible work excludes native work, work caused by a native operation, and native-route shared work; outcome, message identity, and deadline result are decided and recorded first. Without a non-waiting release requirement, destruction runs on the eligible transition path, or on an independent later eligible operation of the same serialized route if the transition occurred in prohibited work (zero endings in prohibited work). With a non-waiting release requirement, immediately proven non-waiting destruction is permitted to run inline in eligible work; otherwise the element uses lock-free submission to the route's release service, including possibly waiting lease drops on allocating routes. Any pending release stays charged until completion, and the sample charge is restored once, at completion. A forgotten lease has no ownership-ending transition: its value is never destroyed through another owner, and it and its slot stay charged.
 | xref:../../runtime/value-ending-and-single-destruction.adoc#req-ssr-destroyed-exactly-once[Single destruction triggers]; xref:../../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path[inline on eligible transition path]; xref:../../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-later-route-op[later independent eligible route operation]; xref:../../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-destruction-inline-permitted[inline proven non-waiting destruction permitted]; xref:../../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-destruction-handed-over[non-waiting deferred release]; xref:../../runtime/deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff[non-waiting drop submission]; xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-charged[pending release stays charged]; xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion[charge restoration]; xref:../../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-forgotten-value-charged[forgotten value never destroyed through another owner]; xref:../../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-forgotten-value-slot-kept-charged[forgotten value's slot stays charged]
+|===
+
+[[stages-reporting]]
+== Reporting (stage R)
+
+[cols="2,2,4,3",options="header"]
+|===
+| Stage | Primary actor | What happens | Governing rules
 
 | R. Route reporting (per route, not per message)
 | Element

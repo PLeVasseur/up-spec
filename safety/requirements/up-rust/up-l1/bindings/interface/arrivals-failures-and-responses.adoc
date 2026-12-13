@@ -14,7 +14,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 On a route that a binding serves by pull, the element learns what happened on the route only from the binding.
-For each pull route, the binding declares either a bounded arrival-reporting latency `L` that it keeps or that it cannot report arrivals; setup refuses any deadline declared on a pull route whose binding cannot report arrivals (xref:../../runtime/qos-conflicts.adoc#req-ssr-qos-invalid-pull-no-arrivals[deadline on non-reporting pull route refused]), and on every admitted deadline-bearing pull route the binding reports every arrival within `L`.
+For each pull route, the binding declares either a bounded arrival-reporting latency `L` that it keeps or that it cannot report arrivals; setup refuses any deadline declared on a pull route whose binding cannot report arrivals (xref:../../runtime/qos-conflicts.adoc#req-ssr-qos-invalid-pull-no-arrivals[deadline on non-reporting pull route refused]), and on every admitted deadline-bearing pull route the binding reports every arrival within `L` on fresh, previously unreported queue-boundary evidence.
 On every pull route the binding reports failed queue reads and data connections of that receive route that its middleware drops or fails to set up without an error as receive failures, and every binding (push or pull) keeps each event class apart.
 On a response route served by push it delivers at most one response at a time (without overlap across threads), and a binding declares an exact receiver count only where it establishes that number at each transfer.
 
@@ -26,16 +26,28 @@ Part of xref:README.adoc[the common binding interface requirements].
 === Arrival reports
 
 On a pull route the element sees an arrival only when the binding reports it, and it counts a route's deadline from the arrivals that it records.
-A missing report, a report delayed past `L`, or a spurious report without a frame reaching the queue can distort the measured inter-arrival gap: a missing or late report can push an otherwise timely gap past the threshold `D + L` and create a false miss, while a spurious report can reset an open gap and hide a true miss.
+An *arrival* occurs at the queue boundary — when a distinct frame reaches the route's queue, either entering the queue or discarded at queue entry by the overflow policy — as distinct from a frame refused before reaching the queue (xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement]).
+A missing report, a report delayed past `L`, a spurious report with no queue-boundary event, or a replayed report reusing already-reported queue-boundary evidence can distort the measured inter-arrival gap: a missing or late report can push an otherwise timely gap past the threshold `D + L` and create a false miss, while a spurious or replayed report can reset an open gap and hide a true miss.
 For each pull route, the binding declares either a latency `L` that it keeps or that it cannot report arrivals; setup refuses any deadline on a non-reporting pull route, and on every admitted deadline-bearing pull route the binding reports every arrival within `L`.
 
-*Example (declared `L = 3 ms`, deadline `D = 20 ms`, threshold `T = 23 ms`).*
+*Example 1 (timely, late and spurious reports: declared `L = 3 ms`, deadline `D = 20 ms`, threshold `T = 23 ms`).*
 A frame reaches the queue at `0 ms`, the binding reports it at `2 ms` (within `L`), and the binding reads it at `8 ms`; the element records one arrival at `2 ms` and does not record a second arrival at `8 ms`.
 If the next frame reaches the queue at `20 ms` (true gap `20 ms`, within `D`), a report at `22 ms` leaves the recorded gap at `20 ms` (`0` misses), whereas a late report at `26 ms` (violating `L`) stretches the recorded gap from `2 ms` to `26 ms` (`24 ms > T`) and can produce a false miss.
 Conversely, if the second frame reaches the queue and is reported at `26 ms` (true gap `26 ms > D`), the recorded gap without a spurious report is `24 ms` (`2 ms` to `26 ms`, exceeding `T`); if a spurious report is recorded at `12 ms`, the recorded times are `2 ms`, `12 ms` and `26 ms`, so neither sub-gap (`10 ms`, `14 ms`) exceeds `T`, hiding the true miss.
 
+*Example 2 (fresh evidence, replay suppression and overlapping batches: declared `L = 5 ms`).*
+Queue-arrival events `A` (at `0 ms`) and `B` (at `1 ms`) are reported together in one aggregate report `{A, B}` at `2 ms`: the report is within `L` of both `A` (`2 ms <= 5 ms`) and `B` (`1 ms <= 5 ms`), and the element records one arrival baseline at `2 ms`.
+If the binding encounters the same `{A, B}` evidence again at `3 ms` (still within `L` of `A` and `B`), the binding suppresses the replay completely because neither `A` nor `B` is fresh; no report is emitted and the arrival baseline remains at `2 ms`.
+When a distinct frame `C` reaches the queue at `3 ms` (even if `C` carries payload bytes identical to `B`) and the reporting boundary sees an overlapping batch `{B, C}` at `4 ms`, prior coverage of `B` is stripped so the report stands solely for the previously unreported occurrence `C`: the latency check holds for `C` (`4 - 3 = 1 ms <= 5 ms`), and the element advances the arrival baseline once to `4 ms`.
+
+[NOTE]
+====
+Freshness tracks distinct queue-arrival occurrences at the reporting boundary, not payload uniqueness and not wire identifiers: two separate frames reaching the queue with identical payload bytes are two distinct reportable events, and the binding is free to track consumed coverage internally without introducing per-frame wire identifiers or prescribed deduplication storage.
+The freshness bar applies equally to voluntary arrival reports emitted on pull routes that declare no deadline, without creating any duty to emit reports on unmonitored pull routes.
+====
+
 .Arrival reporting on a pull route
-[cols="3,3,3",options="header"]
+[cols="3,4,3",options="header"]
 |===
 | Concern | What the binding does | Rule
 
@@ -48,27 +60,24 @@ Conversely, if the second frame reaches the queue and is reported at `26 ms` (tr
 | <<req-ssr-binding-arrival-unreportable-declared,unreportable declared>>
 
 | Each arrival on an admitted deadline-bearing pull route
-| Reports it through the runtime port within `L` of the frame reaching the queue; one report may stand for several arrivals if made within `L` of each.
+| Reports it through the runtime port within `L` of the frame reaching the queue; one report is permitted to stand for several previously unreported arrivals if made within `L` of each newly covered member.
 | <<req-ssr-binding-arrival-reports,within latency>>; <<req-ssr-binding-arrival-reports-runtime-port,runtime port>>; <<req-ssr-binding-arrival-report-aggregation-permitted,aggregation permitted>>
 
-| Evidence
-| Whenever it reports an arrival on any pull route (with or without a deadline), reports it only when a frame entered the queue or the overflow policy discarded one; a wake hint alone is not an arrival.
-| <<req-ssr-binding-arrival-evidence,queue evidence>>
+| Fresh queue-boundary evidence
+| Whenever it reports an arrival on any pull route (with or without a deadline), reports only on fresh, previously unreported evidence that a distinct frame entered the queue or was discarded at queue entry by overflow; suppresses replays, strips already-covered members from overlapping batches, and treats wake hints, reads, forwarder takes, pre-queue refusals and unchanged occupancy as non-evidence.
+| <<req-ssr-binding-arrival-evidence,fresh queue-boundary evidence>>
 |===
 
 *Scope of the pull arrival-reporting rules.*
 Each requirement below binds a binding on receive routes that it serves by pull (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,binding scope>>); on push routes, the element records arrivals at delivery with `L = 0` (xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement], xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push arrival recording]).
-Notice the condition on each rule: latency declaration and unreportability apply to every pull route, the duty to emit arrival reports (and the aggregation permission) applies to pull routes that declare a deadline, and the queue-evidence prohibition applies whenever a binding reports an arrival on any pull route.
+Notice the condition on each rule: latency declaration and unreportability apply to every pull route, the duty to emit arrival reports (and the aggregation permission) applies to pull routes that declare a deadline, and the fresh queue-boundary evidence prohibition applies whenever a binding reports an arrival on any pull route.
 
 [[req-ssr-binding-arrival-reports]]
-.Binding reports pull-route arrivals within declared latency (`+req~ssr-binding-arrival-reports~1+`)
 [.specitem,oft-sid="req~ssr-binding-arrival-reports~1",oft-title="A binding reports each arrival on a pull route within the latency that it declares",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This arrival-reporting duty binds a binding on each receive route that it serves by pull and that declares a deadline (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>); push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+On each receive route that a binding serves by pull and that declares a deadline (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), the binding *MUST* report every arrival to the element, each within L of the time at which its frame reached the route's queue (that is, entered the queue or was discarded at queue entry by the overflow policy, as distinct from a frame refused before reaching the queue, per xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement]).
 
-*Arrival reports.*
-An arrival is what xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] defines for an arrival.
-On a pull route that declares a deadline, the binding *MUST* report every arrival to the element, each within L of the time at which its frame reached the route's queue.
+Push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 
 *The element's side.*
 What the element records, monitors and counts from these reports is stated in the items listed below.
@@ -84,13 +93,11 @@ Allocated to:: each binding, for its arrival reports on each receive route that 
 Verification:: test (<<case-bi18,BI18>>)
 
 [[req-ssr-binding-arrival-reports-runtime-port]]
-.Binding reports pull-route arrivals via runtime port (`+req~ssr-binding-arrival-reports-runtime-port~1+`)
 [.specitem,oft-sid="req~ssr-binding-arrival-reports-runtime-port~1",oft-title="A binding makes its arrival reports on a pull route through the runtime port",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This reporting-channel duty binds a binding on each receive route that it serves by pull and that declares a deadline (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>); push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+On each receive route that a binding serves by pull and that declares a deadline (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), where the binding reports an arrival to the element as <<req-ssr-binding-arrival-reports,Binding reports pull-route arrivals within declared latency>> requires, the binding *MUST* make that report through the runtime port.
 
-*Arrival reports.*
-On a pull route that declares a deadline, where the binding reports an arrival to the element as <<req-ssr-binding-arrival-reports,Binding reports pull-route arrivals within declared latency>> requires, it *MUST* make that report through the runtime port.
+Push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 --
 
 [horizontal]
@@ -99,13 +106,11 @@ Allocated to:: each binding, for the arrival reports, on each receive route that
 Verification:: test (<<case-bi19,BI19>>)
 
 [[req-ssr-binding-arrival-report-aggregation-permitted]]
-.Aggregated pull-route arrival notifications permitted (`+req~ssr-binding-arrival-report-aggregation-permitted~1+`)
-[.specitem,oft-sid="req~ssr-binding-arrival-report-aggregation-permitted~1",oft-title="A binding may let one report on a pull route stand for several arrivals within the latency of each",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
+[.specitem,oft-sid="req~ssr-binding-arrival-report-aggregation-permitted~2",oft-title="A binding may let one report on a pull route stand for several previously unreported arrivals within the latency of each",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This aggregation permission applies to a binding on each receive route that it serves by pull and that declares a deadline (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>); push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+On each receive route that a binding serves by pull and that declares a deadline (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), one report of the binding *MAY* stand for several previously unreported arrivals (<<req-ssr-binding-arrival-evidence,fresh queue-boundary evidence>>), where the binding makes that report within L of each arrival that it newly covers.
 
-*Arrival reports.*
-On a pull route that declares a deadline, one report of the binding *MAY* stand for several arrivals, where the binding makes it within L of each of them.
+Push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 --
 
 [horizontal]
@@ -114,14 +119,11 @@ Allocated to:: each binding, for the arrival reports, on each receive route that
 Verification:: test (<<case-bi20,BI20>>)
 
 [[req-ssr-binding-arrival-latency-declared]]
-.Binding declares pull-route arrival latency (`+req~ssr-binding-arrival-latency-declared~1+`)
 [.specitem,oft-sid="req~ssr-binding-arrival-latency-declared~1",oft-title="A binding declares its arrival latency for each pull route on which it can report arrivals",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This item binds a binding, for its declared arrival latency, on each receive route that it serves by pull and on which it can report arrivals (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>).
-What the element records on a route that a binding serves by push, and that route's arrival latency, are stated in xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+For each receive route that a binding serves by pull and on which it can report arrivals (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), the binding *MUST* declare its arrival latency L, as xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] defines for arrival latency.
 
-*The declared latency.*
-For each pull route on which it can report arrivals, a binding *MUST* declare its arrival latency L, as xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] defines for arrival latency.
+What the element records on a route that a binding serves by push, and that route's arrival latency, are stated in xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 --
 
 [horizontal]
@@ -130,37 +132,33 @@ Allocated to:: each binding, for its declared arrival latency, on each pull rout
 Verification:: review (<<case-bi21,BI21>>)
 
 [[req-ssr-binding-arrival-latency-in-capability]]
-.Binding declares arrival latency in QoS capability (`+req~ssr-binding-arrival-latency-in-capability~1+`)
 [.specitem,oft-sid="req~ssr-binding-arrival-latency-in-capability~1",oft-title="A binding declares the arrival latency of each pull route on which it can report arrivals in its QoS capability",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-For each pull route on which it can report arrivals, the arrival latency L, as xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] defines for arrival latency, that a binding declares *MUST* be declared in its QoS capability.
+For each pull route on which it can report arrivals, a binding *MUST* declare its arrival latency L (as xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] defines for arrival latency) in its QoS capability.
 --
 
 [horizontal]
 ASIL:: B
-Allocated to:: each binding; for the place of the declared latency in its QoS capability, on each receive route that it serves by pull
+Allocated to:: each binding, for the place of the declared latency in its QoS capability, on each receive route that it serves by pull and on which it can report arrivals
 Verification:: review (<<case-bia1,BIA1>>)
 
 [[req-ssr-binding-arrival-latency-unit]]
-.Binding declares pull-route arrival latency with units (`+req~ssr-binding-arrival-latency-unit~1+`)
 [.specitem,oft-sid="req~ssr-binding-arrival-latency-unit~1",oft-title="A binding declares the arrival latency of each pull route on which it can report arrivals with its unit",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-For each pull route on which it can report arrivals, the arrival latency L, as xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] defines for arrival latency, that a binding declares *MUST* be declared with its unit.
+For each pull route on which it can report arrivals, a binding *MUST* declare its arrival latency L (as xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] defines for arrival latency) with its unit.
 --
 
 [horizontal]
 ASIL:: B
-Allocated to:: each binding; for the unit of the declared latency, on each receive route that it serves by pull
+Allocated to:: each binding, for the unit of the declared latency, on each receive route that it serves by pull and on which it can report arrivals
 Verification:: review (<<case-bia1,BIA1>>)
 
 [[req-ssr-binding-arrival-latency-kept]]
-.Binding honors declared arrival latency across targets (`+req~ssr-binding-arrival-latency-kept~1+`)
 [.specitem,oft-sid="req~ssr-binding-arrival-latency-kept~1",oft-title="A binding keeps its declared arrival latency on every claimed target and configuration",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This latency-keeping duty binds a binding on each pull receive route on which it declares an arrival latency (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>); push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+On each pull receive route on which a binding declares an arrival latency (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), the binding *MUST* keep its declared arrival latency on every target and in every configuration that its qualification record claims.
 
-*The declared latency.*
-The binding *MUST* keep its declared arrival latency on every target and in every configuration that its qualification record claims.
+Push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 --
 
 [horizontal]
@@ -169,13 +167,11 @@ Allocated to:: each binding, for its declared arrival latency on each pull recei
 Verification:: review (<<case-bi21,BI21>>)
 
 [[req-ssr-binding-arrival-unreportable-declared]]
-.Binding declares when arrivals cannot be reported (`+req~ssr-binding-arrival-unreportable-declared~1+`)
 [.specitem,oft-sid="req~ssr-binding-arrival-unreportable-declared~1",oft-title="A binding that cannot report every arrival within a declared latency declares that it cannot report arrivals",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This declaration duty binds a binding on each receive route that it serves by pull where it cannot report every arrival within a declared latency (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>); push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+On each receive route that a binding serves by pull where it cannot report every arrival within a declared latency (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), the binding *MUST* declare that it cannot report arrivals on that route.
 
-*The declared latency.*
-A binding that cannot report every arrival of a pull route within a declared latency *MUST* declare that it cannot report arrivals on that route.
+Push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 --
 
 [horizontal]
@@ -184,15 +180,14 @@ Allocated to:: each binding, on each receive route that it serves by pull where 
 Verification:: review (<<case-bi23,BI23>>)
 
 [[req-ssr-binding-arrival-evidence]]
-.Arrival report requires queue-entry frame evidence (`+req~ssr-binding-arrival-evidence~1+`)
-[.specitem,oft-sid="req~ssr-binding-arrival-evidence~1",oft-title="An arrival is reported only on evidence that a frame reached the route's queue",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
+[.specitem,oft-sid="req~ssr-binding-arrival-evidence~2",oft-title="An arrival is reported only on fresh, previously unreported queue-boundary evidence",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This evidence duty binds a binding whenever it reports an arrival on any receive route that it serves by pull, whether or not that route declares a deadline (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>); push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+Whenever a binding reports an arrival on any receive route that it serves by pull, whether or not that route declares a deadline (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), the binding *MUST NOT* report an arrival without fresh, previously unreported queue-boundary evidence that a distinct frame reached the route's queue — either entered the queue or was discarded at queue entry by the overflow policy (xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement]) — crediting each queue-arrival occurrence at most once on that route.
 
-*Arrival reports.*
-An arrival is what xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] defines for an arrival.
-On a pull route, the binding *MUST NOT* report an arrival without evidence that a frame reached the route's queue: that a frame entered it, or that its overflow policy discarded one.
-A wake hint alone is no such evidence, and is not an arrival.
+A frame refused before reaching the queue, a wake hint, a read, a forwarder's take, a peer-notification call result and an observation of unchanged queue occupancy provide no arrival evidence.
+Two distinct frames reaching the queue are distinct reportable occurrences even when their payload bytes are identical.
+An entirely repeated report reusing already-reported evidence (even within L or on a route with no deadline) is suppressed with no arrival report emitted and no arrival baseline change; for an overlapping batch containing both previously reported and previously unreported occurrences, prior coverage is stripped at the reporting boundary so the report covers only the previously unreported occurrences (and, where aggregation is permitted under <<req-ssr-binding-arrival-report-aggregation-permitted,aggregation permitted>>, one aggregate report records one arrival baseline at report time and meets L separately for every newly covered occurrence).
+This item prescribes no per-frame wire identifier or specific deduplication storage and creates no duty to emit reports on pull routes that declare no deadline; push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 --
 
 [horizontal]
@@ -212,7 +207,7 @@ Verification:: fault-injection, test (<<case-bi24,BI24>>, <<case-bi25,BI25>>)
 a|
 * Fixture D: the QoS contract suite's deadline checks on each supported pull route declaring a deadline (subscriber and forwarder ingress where supported; record configuration evidence for any unavailable role). Record the declared latency `L` and baseline arrival count.
 * Stimulus: inject single frames entering the queue, frames reaching the queue boundary and discarded by the overflow policy without insertion (where configured), and bursts of frames reaching the queue close together; timestamp each frame's arrival at the queue boundary (queue entry or overflow-discard decision) and the corresponding report receipt.
-* Expect: an arrival reported for every frame reaching the queue boundary—whether inserted or discarded by overflow—each within `L` of that queue-boundary timestamp (for an aggregated report, within `L` of the oldest arrival it covers).
+* Expect: an arrival reported for every frame reaching the queue boundary — whether inserted or discarded by overflow — each within `L` of that queue-boundary timestamp (for an aggregated report, within `L` of the oldest newly covered arrival it represents).
 | <<req-ssr-binding-arrival-reports,Binding reports pull-route arrivals within declared latency>>
 
 | [[case-bi19]]BI19
@@ -225,9 +220,9 @@ a|
 | [[case-bi20]]BI20
 | test
 a|
-* Setup: where the binding lets one report stand for several arrivals on a deadline-bearing pull route, record declared latency `L` and the queue-boundary timestamp of every frame (insertion or overflow-discard decision). Where the binding does not aggregate, record that configuration evidence and rely on <<case-bi18,BI18>>.
-* Stimulus: inject several frames reaching the queue boundary close together.
-* Expect: every aggregated report is delivered within `L` of the oldest arrival it covers and therefore within `L` of each arrival it represents.
+* Setup: where the binding lets one report stand for several arrivals on a deadline-bearing pull route, record declared latency `L` (for example, `L = 5 ms`) and the queue-boundary timestamp of every frame (insertion or overflow-discard decision). Where the binding does not aggregate, record that configuration evidence and rely on <<case-bi18,BI18>>.
+* Stimulus: (a) inject several fresh frames reaching the queue boundary close together (such as `A` at `0 ms` and `B` at `1 ms`, reported together as `{A, B}` at `2 ms`); (b) inject a fresh frame `C` at `3 ms` and present an overlapping batch `{B, C}` at `4 ms`.
+* Expect: (a) `{A, B}` sets one arrival baseline at `2 ms`, within `L` of the oldest newly covered arrival (`A`); (b) `{B, C}` strips previously covered `B`, credits `C` alone once, advances the arrival baseline once to `4 ms`, and satisfies `L` against the oldest newly covered member (`C`, `1 ms <= 5 ms`).
 | <<req-ssr-binding-arrival-report-aggregation-permitted,Aggregated pull-route arrival notifications permitted>>
 
 | [[case-bi21]]BI21
@@ -249,18 +244,18 @@ a|
 | [[case-bi24]]BI24
 | fault-injection
 a|
-* Setup: record baseline arrival, loss and failure reports and counts on a pull route declaring a deadline and separately on a pull route declaring no deadline (where the binding emits voluntary arrival reports).
-* Stimulus: force a peer-notification call to fail with no frame entering the queue or discarded by overflow.
-* Expect: no arrival and no lost frame is reported or counted on either route; where the binding reports or counts the failure, it does so solely as that notification failure.
-| <<req-ssr-binding-arrival-evidence,Arrival report requires queue-entry frame evidence>>
+* Setup: record baseline arrival reports, arrival baseline timestamp, loss reports and failure reports/counts on every supported pull route—both a pull route declaring a deadline (for example, `L = 5 ms`) and a pull route declaring no deadline.
+* Stimulus: (1) on every supported pull route (deadline-bearing and no-deadline alike), force a peer-notification call to fail with no frame entering the queue or discarded by overflow; (2) replay suppression within `L` on the deadline-bearing route (and on the no-deadline route only where the binding emits voluntary arrival reports; otherwise verify continued silence): where the binding aggregates arrival reports, emit `{A, B}` at `2 ms` (from `A` at `0 ms` and `B` at `1 ms`) and re-present the same `{A, B}` evidence at `3 ms` with no new queue arrival; where the binding emits single-arrival reports without aggregation, emit `A` at `1 ms`, re-present `A` at `2 ms` with no new queue arrival, and then inject fresh arrival `B` at `3 ms`.
+* Expect: (1) on every supported pull route, zero arrival reports and zero lost frames are reported or counted (a silent no-deadline route remains silent); where the binding reports or counts the failure, it does so solely as that notification failure; (2) the pure replay (`{A, B}` at `3 ms` for aggregating bindings, or `A` at `2 ms` for single-report bindings) is suppressed with zero new arrival reports and an unchanged arrival baseline (while fresh `B` on the single-report path advances the baseline once), and a non-voluntary no-deadline route remains silent throughout (verified also against the element-side recording contract in xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-pull[pull arrival recording] and xref:../../route-observation/deadlines-and-suspension.adoc#case-ro35[RO35]).
+| <<req-ssr-binding-arrival-evidence,Arrival report requires fresh queue-boundary evidence>>
 
 | [[case-bi25]]BI25
 | test
 a|
-* Setup: record baseline arrival count on a pull route declaring a deadline and separately on a pull route declaring no deadline (where the binding emits voluntary arrival reports).
-* Stimulus (negative control): deliver a wake hint with no frame entering the queue or discarded by overflow.
-* Expect: arrival count is unchanged and no arrival is reported on either route.
-| <<req-ssr-binding-arrival-evidence,Arrival report requires queue-entry frame evidence>>
+* Setup: record baseline arrival count and arrival baseline timestamp on every supported pull route—both a pull route declaring a deadline (for example, `L = 5 ms`) and a pull route declaring no deadline.
+* Stimulus: (1) negative controls on every supported pull route (deadline-bearing and no-deadline alike) — deliver a wake hint, perform a queue read, perform a forwarder take, inject a frame refused before reaching the queue, and re-observe unchanged queue occupancy, each with no new frame entering the queue or discarded by overflow; (2) overlap/replay control on the deadline-bearing route (and on the no-deadline route only where the binding emits voluntary arrival reports; otherwise verify silence) — where the binding aggregates arrival reports, after `{A, B}` at `2 ms` (from `A` at `0 ms`, `B` at `1 ms`), inject fresh frame `C` at `3 ms` and present overlapping batch `{B, C}` at `4 ms`; where the binding emits single-arrival reports without aggregation, after reporting `A` at `1 ms`, re-present `A` at `2 ms` and then inject fresh frame `C` at `3 ms`; (3) identical-bytes control — inject two distinct frames carrying identical payload bytes reaching the queue sequentially on the deadline-bearing route (and on the no-deadline route where voluntary reporting is enabled; verify silence otherwise).
+* Expect: (1) every negative control leaves arrival count and arrival baseline unchanged with zero arrival reports on every supported pull route; (2) on an aggregating binding, `{B, C}` at `4 ms` strips `B`, credits `C` alone once, and advances the arrival baseline once to `4 ms`, while on a single-report binding the replay of `A` is suppressed and `C` advances the arrival baseline once; (3) both distinct queue arrivals with identical payload bytes count as fresh arrivals on reporting routes, and non-voluntary no-deadline routes remain silent throughout.
+| <<req-ssr-binding-arrival-evidence,Arrival report requires fresh queue-boundary evidence>>
 
 | [[case-bia1]]BIA1
 | review
@@ -277,7 +272,7 @@ a|
 [[sec-bi-receive-failures]]
 === Receive failures and events
 
-A wake hint says that there may be something to read, and not that a frame arrived.
+A wake hint says that there might be something to read, and not that a frame arrived.
 A failed read is neither an arrival nor a loss that the element can see for itself, so the binding reports it as what it is.
 What a call that notifies a peer returns says what that call did; read as an arrival, a delivery or a loss, it would put into a count an event that nobody observed.
 
@@ -286,19 +281,17 @@ Every binding keeps the following events apart in what it reports and in what it
 
 * an arrival;
 * a wake hint;
-* a receive failure on a pull receive route: a failed read of the binding's own queue, a silent data-connection drop by the middleware on that receive route, or a silent data-connection setup failure by the middleware on that receive route (distinct from sending-path or other peer-connection faults and from an ordinary error result returned by a receive call);
+* a receive failure on a pull receive route: a failed read of the binding's own queue, a silent data-connection drop by the middleware on that receive route, or a silent data-connection setup failure by the middleware on that receive route (distinct from sending-path or other peer-connection faults; as illustrated in xref:binding-scope-and-qos.adoc#ex-two-failure-observations[two distinct failure observations on a pull route], a failed pull `receive` call both returns its error `UCode` as the call result and reports the failed queue read through the runtime port's receive-failure report);
 * a failure of a call that notifies or wakes a peer;
 * any other fault of a connection to a peer; and
 * the loss of a frame.
 
 [[req-ssr-binding-receive-failures-reported]]
-.Binding reports pull-route read and connection failures (`+req~ssr-binding-receive-failures-reported~1+`)
 [.specitem,oft-sid="req~ssr-binding-receive-failures-reported~1",oft-title="A binding reports each failed read and each silently dropped data connection of a pull route",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This receive-failure reporting duty binds a binding on every receive route that it serves by pull (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>); push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+On every receive route that a binding serves by pull (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), the binding *MUST* report to the element each failure of these two kinds: each failure to read its own queue, and each data connection of the route that its middleware drops or fails to set up without an error.
 
-*Failed reads.*
-On every pull route, the binding *MUST* report to the element each failure of these two kinds: each failure to read its own queue, and each data connection of the route that its middleware drops or fails to set up without an error.
+Push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 --
 
 [horizontal]
@@ -307,13 +300,11 @@ Allocated to:: each binding, on each receive route that it serves by pull
 Verification:: fault-injection (<<case-bi26,BI26>>)
 
 [[req-ssr-binding-receive-failure-report-channel]]
-.Binding reports failures through receive-failure channel (`+req~ssr-binding-receive-failure-report-channel~1+`)
 [.specitem,oft-sid="req~ssr-binding-receive-failure-report-channel~1",oft-title="A binding reports each failed read and each silently dropped data connection through the receive-failure report",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This reporting-channel duty binds a binding on every receive route that it serves by pull (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>); push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+On every receive route that a binding serves by pull (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), where the binding reports to the element a failure of these two kinds — a failure to read its own queue or a data connection of the route that its middleware drops or fails to set up without an error — as <<req-ssr-binding-receive-failures-reported,Binding reports pull-route read and connection failures>> requires, the binding *MUST* make that report through the runtime port's receive-failure report.
 
-*Failed reads.*
-On every pull route, where the binding reports to the element a failure of these two kinds, a failure to read its own queue or a data connection of the route that its middleware drops or fails to set up without an error, as <<req-ssr-binding-receive-failures-reported,Binding reports pull-route read and connection failures>> requires, it *MUST* make that report through the runtime port's receive-failure report.
+Push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 --
 
 [horizontal]
@@ -322,13 +313,11 @@ Allocated to:: each binding, on each receive route that it serves by pull
 Verification:: fault-injection (<<case-bi27,BI27>>)
 
 [[req-ssr-binding-receive-failure-not-arrival]]
-.Binding never reports receive failures as arrivals (`+req~ssr-binding-receive-failure-not-arrival~1+`)
 [.specitem,oft-sid="req~ssr-binding-receive-failure-not-arrival~1",oft-title="A binding does not report a failed read or a silently dropped data connection as an arrival",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
-This non-misclassification duty binds a binding on every receive route that it serves by pull (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>); push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
+On every receive route that a binding serves by pull (<<binding-scope-and-qos.adoc#req-ssr-binding-scope,what a binding is, and the binding contract>>), the binding *MUST NOT* report as an arrival any failure of these two kinds: a failure to read its own queue, or a data connection of the route that its middleware drops or fails to set up without an error.
 
-*Failed reads.*
-On every pull route, the binding *MUST NOT* report as an arrival any failure of these two kinds: a failure to read its own queue, or a data connection of the route that its middleware drops or fails to set up without an error.
+Push routes follow xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-arrival-push[push bindings record arrival at delivery].
 --
 
 [horizontal]
@@ -337,7 +326,6 @@ Allocated to:: each binding, on each receive route that it serves by pull
 Verification:: fault-injection (<<case-bi28,BI28>>)
 
 [[req-ssr-binding-events-kept-apart]]
-.Binding reports each event class separately (`+req~ssr-binding-events-kept-apart~1+`)
 [.specitem,oft-sid="req~ssr-binding-events-kept-apart~1",oft-title="A binding reports arrivals, hints, failures, faults and losses each as what it is",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
 *Each event as what it is.*
@@ -350,7 +338,6 @@ Allocated to:: each binding (push or pull), for every listed event that it repor
 Verification:: fault-injection (<<case-bi29,BI29>>)
 
 [[req-ssr-binding-events-counted-apart]]
-.Binding counts each event class separately (`+req~ssr-binding-events-counted-apart~1+`)
 [.specitem,oft-sid="req~ssr-binding-events-counted-apart~1",oft-title="A binding counts arrivals, hints, failures, faults and losses each as what it is",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
 *Each event as what it is.*
@@ -363,7 +350,6 @@ Allocated to:: each binding (push or pull), for every listed event that it count
 Verification:: fault-injection (<<case-bi30,BI30>>)
 
 [[req-ssr-binding-events-not-inferred]]
-.Binding infers no event class from another (`+req~ssr-binding-events-not-inferred~1+`)
 [.specitem,oft-sid="req~ssr-binding-events-not-inferred~1",oft-title="A binding infers none of arrivals, hints, failures, faults and losses from another",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyBindingPull"]
 --
 *Each event as what it is.*
@@ -386,16 +372,16 @@ Verification:: fault-injection (<<case-bi31,BI31>>)
 | [[case-bi26]]BI26
 | fault-injection
 a|
-* Setup: record baseline failure reports on a pull route. Record configuration or middleware evidence for any silent-drop or silent-setup-failure path that the middleware cannot exhibit.
-* Stimulus: inject a failing read of the binding's own queue; separately inject a data connection dropped by the middleware without an error; separately inject a data connection that the middleware fails to set up without an error.
-* Expect: each reachable failure produces a corresponding failure report to the element.
+* Setup: record baseline failure reports and call results on a pull route. Record configuration or middleware evidence for any silent-drop or silent-setup-failure path that the middleware cannot exhibit.
+* Stimulus: (1) inject a failing read of the binding's own queue during a pull `receive` call; (2) separately inject a data connection dropped by the middleware without an error; (3) separately inject a data connection that the middleware fails to set up without an error; (4) negative control — issue a pull `receive` call on a fault-free empty queue.
+* Expect: for (1), both observations occur — the pull `receive` call result returns its cause `UCode` error and the binding emits a receive-failure report to the element; for (2) and (3), each reachable silent fault produces a corresponding receive-failure report to the element; for (4), the fault-free empty queue returns an empty (non-error) call result and emits zero receive-failure reports.
 | <<req-ssr-binding-receive-failures-reported,Binding reports pull-route read and connection failures>>
 
 | [[case-bi27]]BI27
 | fault-injection
 a|
-* Stimulus: run each reachable fault from <<case-bi26,BI26>> (failing queue read, silently dropped data connection, silently failed connection setup).
-* Expect: every resulting report reaches the element exclusively through the runtime port's receive-failure report.
+* Stimulus: run each reachable fault and the fault-free empty-queue control from <<case-bi26,BI26>> (failing queue read, silently dropped data connection, silently failed connection setup, and fault-free empty queue), inspecting the pull `receive` call result separately from the runtime-port report channels.
+* Expect: for the failing queue read, the call result returns its `UCode` error while the runtime-port notification reaches the element solely through the runtime port's receive-failure report channel (never through the arrival or any other runtime-port event channel); for each reachable silent connection fault, the runtime-port notification reaches the element solely through the runtime port's receive-failure report channel; for the fault-free empty queue, zero runtime-port receive-failure reports are emitted.
 | <<req-ssr-binding-receive-failure-report-channel,Binding reports failures through receive-failure channel>>
 
 | [[case-bi28]]BI28
@@ -437,12 +423,11 @@ a|
 On a response route that it serves by push, a binding starts no delivery while another delivery on the same route is in progress, on any thread; successive non-overlapping deliveries on different threads are permitted (<<req-ssr-binding-response-delivery,never overlapping on one route>>).
 
 For lack of a server, the element fails a call at once only when the binding reports an exact per-transfer receiver count of `0` showing that its request reached no server.
-A count of listeners, or what discovery last found, says who might receive a request, not who received this one.
+A count of listeners, or what discovery last found, says who could receive a request, not who received this one.
 So a binding declares an exact receiver count only where it establishes that number at each transfer, then reports it for every request it hands over and never substitutes a listener count, a discovery result or a count taken at another time (<<req-ssr-binding-receiver-count,established per transfer>>, <<req-ssr-binding-receiver-count-reported,reported per request>>, <<req-ssr-binding-receiver-count-no-substitute,no substitute count>>).
 Without that count the element fails no call at once for want of a server, and a call that is still pending at its TTL ends then.
 
 [[req-ssr-binding-response-delivery]]
-.Push response deliveries on one route never overlap (`+req~ssr-binding-response-delivery~1+`)
 [.specitem,oft-sid="req~ssr-binding-response-delivery~1",oft-title="A binding delivers one response route from one thread at a time",oft-needs="impl,utest",oft-tags="SafetyBinding"]
 --
 On a response route that it serves by push, a binding *MUST NOT* start a delivery on that route while another delivery on the same route is in progress, on any thread.
@@ -456,13 +441,14 @@ ASIL:: B
 Allocated to:: each binding, for each response route that it serves by push
 Verification:: test, review (<<case-bi32,BI32>>, <<case-bi33,BI33>>)
 
-*Rationale.*
+[NOTE]
+====
 The element runs the arrival checks of one response route one at a time, and on a push route it runs them inside the binding's delivery.
 Two deliveries on one response route at once would put two of those checks side by side.
 On a pull route the element takes the frames itself.
+====
 
 [[req-ssr-binding-receiver-count]]
-.Exact receiver count requires per-transfer establishment (`+req~ssr-binding-receiver-count~1+`)
 [.specitem,oft-sid="req~ssr-binding-receiver-count~1",oft-title="A binding declares an exact receiver count only where it establishes the number at each transfer",oft-needs="impl,utest",oft-tags="SafetyBinding"]
 --
 A binding declares an exact receiver count where it declares, in its capability, that it reports to the element, for each request that it hands over, the exact number of servers that received the request at that transfer.
@@ -474,32 +460,24 @@ What the element does with that report, and on a binding that declares no exact 
 
 [horizontal]
 ASIL:: B
-Allocated to:: each binding, for what it declares; each binding that declares an exact receiver count, for its report
+Allocated to:: each binding, for its exact-receiver-count capability declaration
 Verification:: review (<<case-bi34,BI34>>)
 
 [[req-ssr-binding-receiver-count-reported]]
-.Binding reports exact receiver count per request (`+req~ssr-binding-receiver-count-reported~1+`)
 [.specitem,oft-sid="req~ssr-binding-receiver-count-reported~1",oft-title="A binding that declares an exact receiver count reports it for each request",oft-needs="impl,utest",oft-tags="SafetyBinding"]
 --
-A binding declares an exact receiver count where it declares, in its capability, that it reports to the element, for each request that it hands over, the exact number of servers that received the request at that transfer.
-
-*The report.*
-A binding that declares an exact receiver count *MUST* report that number to the element for each request that it hands over.
+A binding that declares an exact receiver count (that is, declares in its capability that it reports to the element, for each request that it hands over, the exact number of servers that received the request at that transfer) *MUST* report that number to the element for each request that it hands over.
 --
 
 [horizontal]
 ASIL:: B
-Allocated to:: each binding, for what it declares; each binding that declares an exact receiver count, for its report
+Allocated to:: each binding that declares an exact receiver count, for its per-request reports
 Verification:: fault-injection, test (<<case-bi35,BI35>>, <<case-bi36,BI36>>)
 
 [[req-ssr-binding-receiver-count-no-substitute]]
-.Exact receiver count forbids proxy or stale counts (`+req~ssr-binding-receiver-count-no-substitute~1+`)
 [.specitem,oft-sid="req~ssr-binding-receiver-count-no-substitute~1",oft-title="A binding that declares an exact receiver count reports no listener count, discovery result or stale count in its place",oft-needs="impl,utest",oft-tags="SafetyBinding"]
 --
-A binding declares an exact receiver count where it declares, in its capability, that it reports to the element, for each request that it hands over, the exact number of servers that received the request at that transfer.
-
-*The report.*
-A binding that declares an exact receiver count *MUST NOT* report, in place of the number that <<req-ssr-binding-receiver-count-reported,Binding reports exact receiver count per request>> requires, a count of notification listeners, a discovery result or a count that it took at another time.
+A binding that declares an exact receiver count (that is, declares in its capability that it reports to the element, for each request that it hands over, the exact number of servers that received the request at that transfer) *MUST NOT* report, in place of the number that <<req-ssr-binding-receiver-count-reported,Binding reports exact receiver count per request>> requires, a count of notification listeners, a discovery result or a count that it took at another time.
 --
 
 [horizontal]
@@ -568,4 +546,3 @@ a|
 * Expect: each request reports receiver count 0.
 | <<req-ssr-binding-receiver-count-no-substitute,Exact receiver count forbids proxy or stale counts>>
 |===
-

@@ -2,7 +2,7 @@
 :toc: preamble
 :sectnums:
 :usubscription_proto_link: link:../../../up-core-api/uprotocol/core/usubscription/v3/usubscription.proto[usubscription.proto]
-:communication_layer_api_ref: xref:../../../up-l2/api.adoc[Communication Layer API] 
+:communication_layer_api_ref: xref:../../../up-l2/api.adoc[Communication Layer API]
 :uuri_ref: xref:../../../basics/uri.adoc[uProtocol URI]
 :ucode_link: link:../../../up-core-api/uprotocol/v1/ucode.proto[UCode]
 
@@ -19,67 +19,52 @@
 // SPDX-License-Identifier: Apache-2.0
 
 uSubscription v3 tracks subscriptions between clients and topics across local and remote transport networks using the protobuf contract in {usubscription_proto_link}.
-Remote `Subscribe()` and `Unsubscribe()` RPCs use a minimum 5-minute timeout with indefinite retries while still needed, and `RegisterForNotifications()` opts a client in for a specific topic.
-For the version 4 contract (which uses a fixed 5-minute remote timeout, wildcard `FetchSubscriptions()` filters, and all-topic notification registration), see xref:../v4/README.adoc[uSubscription v4].
+It separates each client's tracked subscription state (`UNSUBSCRIBED`, `SUBSCRIBE_PENDING`, `SUBSCRIBED`) from outstanding remote command confirmation (`UNSUBSCRIBE_PENDING`), enforces a 5-minute minimum timeout with indefinite timeout retries while a remote command remains needed, and registers custom change notifications per topic.
+For the version 4 contract (fixed 5-minute remote timeout, wildcard `FetchSubscriptions()` filters, all-topic notification registration, and surviving-client pending cancellation), see xref:../v4/README.adoc[uSubscription v4].
 
 == Overview
 
 A distributed publish-subscribe network combines xref:../../../basics/uri.adoc[unified addressing], xref:../../../up-l2/dispatchers/README.adoc[message forwarding], xref:../../udiscovery/v3/README.adoc[service discovery], cross-system subscription tracking (this specification), and optional application use of xref:../../utwin/v2/README.adoc[uTwin local caching] (every uP-L3-capable device hosts a uTwin instance under xref:../../README.adoc#_core_uprotocol_uentities[Core uProtocol uEntities], while individual subscription flows need not consult it).
 Publishers publish without prior registration, while subscribers call `Subscribe()` and `Unsubscribe()` on their local uSubscription service in addition to registering transport listeners.
 
-.uSubscription v3 operations
+.uSubscription v3 operations (informative navigation; see linked sections for governing rules)
 [cols="2,3,2",options="header"]
 |===
-| Operation | Purpose | Error for invalid input or unauthorized caller
-
-| <<subscribe-operation,`Subscribe()`>>
-| Track client-topic subscription (locally or via remote uSubscription)
-| `UCode.InvalidArgument`
-
-| <<unsubscribe-operation,`Unsubscribe()`>>
-| Stop tracking client-topic subscription; send remote `Unsubscribe()` when the last subscriber leaves or a client cancels a pending remote subscription
-| `UCode.InvalidArgument`
-
-| <<fetch-subscribers-operation,`FetchSubscribers()`>>
-| Return `FetchSubscribersResponse` (`repeated SubscriberInfo`) for a topic
-| `UCode.InvalidArgument`
-
-| <<fetch-subscriptions-operation,`FetchSubscriptions()`>>
-| Filter tracked `Subscription` records (`repeated Subscription`) by subscriber or by topic
-| `UCode.InvalidArgument`
-
-| <<register-for-notifications-operation,`RegisterForNotifications()`>>
-| Opt in to subscription change notifications for a specific topic
-| `UCode.InvalidArgument`
-
-| <<unregister-for-notifications-operation,`UnregisterForNotifications()`>>
-| Opt out of subscription change notifications for a specific topic
-| `UCode.InvalidArgument`
-
-| <<reset-operation,`Reset()`>>
-| Private service-to-service reset clearing state and registrations
-| `UCode.PermissionDenied` if the caller's `ue_type_id` is not `0x0000`
+| Operation | Role | Rejection error
+| <<subscribe-operation,`Subscribe()`>> | Track a client-topic subscription locally or via a remote uSubscription service | `UCode.InvalidArgument`
+| <<unsubscribe-operation,`Unsubscribe()`>> | End a subscription; trigger remote stop for last confirmed or cancelling pending holder | `UCode.InvalidArgument`
+| <<fetch-subscribers-operation,`FetchSubscribers()`>> | Return `SubscriberInfo` identities of clients currently `SUBSCRIBED` for a topic | `UCode.InvalidArgument`
+| <<fetch-subscriptions-operation,`FetchSubscriptions()`>> | Filter tracked `Subscription` records across all tracked states by subscriber or topic | `UCode.InvalidArgument`
+| <<register-for-notifications-operation,`RegisterForNotifications()`>> | Opt in (identified by `UAttributes.source`) to change notifications for one topic | `UCode.InvalidArgument`
+| <<unregister-for-notifications-operation,`UnregisterForNotifications()`>> | Opt out of custom change notifications for one topic | `UCode.InvalidArgument`
+| <<reset-operation,`Reset()`>> | Private service-to-service reset clearing state and registrations in three phases | `UCode.PermissionDenied`
 |===
 
-Input validation distinguishes topic URIs from subscriber URIs (a rejected request changes no stored state and sends no remote request):
+Input validation runs before any state inspection, state mutation, or peer RPC (a rejected request changes no stored state and triggers no remote request):
 
 * *Topic URIs* (in `Subscribe()`, `Unsubscribe()`, `FetchSubscribers()`, `FetchSubscriptions()` with the `topic` selector, `RegisterForNotifications()`, and `UnregisterForNotifications()`): rejected with `UCode.InvalidArgument` if invalid per {uuri_ref}, if `authority_name`, `ue_type_id`, `ue_instance_id` (<<usubscription-v3-ue-id,v3 uEntity ID mapping>>), or `resource_id` is a wildcard, or if `ue_version_major` is the wildcard `0xFF` (<<usubscription-topic,topic rules>>).
 * *Subscriber URIs* (in `FetchSubscriptionsRequest.subscriber.uri`): rejected with `UCode.InvalidArgument` if invalid per {uuri_ref} or if `authority_name`, `ue_type_id`, `ue_instance_id`, or `resource_id` is a wildcard. The topic major-version wildcard rule (<<usubscription-topic,topic rules>>) applies only to Topic URIs, so a subscriber URI with `ue_version_major = 0xFF` is not rejected by the wildcard checks and is compared literally against stored `SubscriberInfo.uri` entries.
 * *Unset `FetchSubscriptionsRequest` selector:* callers select either `topic` or `subscriber` in the `request` `oneof`. The items below define no outcome for an unset `oneof`.
+* *Caller identity:* `SubscriptionRequest`, `UnsubscribeRequest`, and `NotificationsRequest` carry no subscriber field (field `2` is `reserved` in {usubscription_proto_link}); the service identifies the calling uEntity from `UAttributes.source`.
 
 [#usubscription-local-remote-subscriptions]
 == Local and Remote Subscriptions
 
-A topic is _remote_ when it is not published by a uEntity on the local host, that is, when the topic's authority names another host. Every other topic is _local_. The <<subscribe-operation,remote subscribe rules>> use this definition to decide whether uSubscription service sends a `Subscribe()` request to another uSubscription service.
+uSubscription v3 classifies every validated topic strictly by host authority, independently of the local transport technology.
 
-The pubsub implementation does not change the decision. Two cases show the difference:
+[[def-usubscription-v3-local-and-remote]]
+[.specitem,oft-sid="def~usubscription-v3-local-and-remote~1",oft-title="v3 local and remote topic classification",oft-tags="uSubscription"]
+--
+In uSubscription v3, a topic is _remote_ when it is not published by a uEntity on the local host — that is, when the topic UURI's `authority_name` names another host. Every other topic (whose `authority_name` names the local host, regardless of transport or pubsub implementation) is _local_.
+--
 
-* *Same host, different transports:* a client on host `vehicle` uses an MQTT broker and subscribes to a topic that another uEntity on `vehicle` publishes over SOME/IP. The topic is local. The local dispatcher bridges the two transports, and uSubscription service sends no remote `Subscribe()` request.
-* *Different hosts:* a client on host `vehicle` subscribes to a topic published on host `cloud`. The topic is remote. uSubscription service sends a `Subscribe()` request to the uSubscription service on `cloud`.
+NOTE: This definition is specific to uSubscription v3. Same-host, different-transport topics stay _local_ here, whereas xref:../v4/overview-and-subscriber.adoc#local-remote-subscriptions[uSubscription v4] adds distinct transport-domain and peer-instance classification branches.
 
-A remote subscription needs a dispatcher (`uStreamer`) that forwards published messages from one pubsub network to another.
-To forward only traffic that a remote entity requested, the dispatcher needs bookkeeping of local and remote subscriptions, synchronized with the matching bookkeeping on the remote system.
-The `uSubscription` service provides this bookkeeping and serves subscription states to the dispatcher.
+.Local versus remote classification in v3
+====
+* *Same host, different transports:* a client on host `vehicle` uses an MQTT broker and subscribes to a topic that another uEntity on `vehicle` publishes over SOME/IP. Both share authority `vehicle`, so the topic is _local_ under <<def-usubscription-v3-local-and-remote,v3 classification>>; the local dispatcher bridges the transports and uSubscription sends no remote `Subscribe()`.
+* *Different hosts:* a client on host `vehicle` subscribes to a topic published on host `cloud`. Because `cloud` names another host, the topic is _remote_, and uSubscription relays a `Subscribe()` request to the uSubscription service on `cloud` so the dispatcher (`uStreamer`) forwards only requested cross-host traffic.
+====
 
 [#usubscription-publisher]
 == Publisher
@@ -152,7 +137,7 @@ When uSubscription service returns a response message to a client's `Subscribe()
 
 .Status returned for a repeated subscription
 ====
-Client C is subscribed to remote topic T, and the remote `Subscribe(T)` still awaits its reply. C calls `Subscribe(T)` again and receives `SUBSCRIBE_PENDING`. After a remote reply carrying `SUBSCRIBED`, a repeated call returns `SUBSCRIBED`.
+Client C holds a tracked `SUBSCRIBE_PENDING` relationship for remote topic T while the current remote `Subscribe(T)` still awaits its reply. C calls `Subscribe(T)` again and receives `SUBSCRIBE_PENDING`. After positive confirmation carrying `SUBSCRIBED`, a repeated call returns `SUBSCRIBED`.
 ====
 
 [.specitem,oft-sid="req~usubscription-v3-subscribe-expiration-extension~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -160,9 +145,9 @@ Client C is subscribed to remote topic T, and the remote `Subscribe(T)` still aw
 When a client calls the `Subscribe()` function for a topic that it is already subscribed to where the value in the `expire` field of `SubscriptionRequest.attributes` differs from the current expiration time, uSubscription service *MUST* update the expiration time of the subscription with the new value.
 --
 
-[.specitem,oft-sid="req~usubscription-v3-subscribe-remote~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="req~usubscription-v3-subscribe-remote~2",oft-title="Establish remote subscription for remote topic",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When uSubscription service accepts the first `Subscribe()` call for a _remote_ topic (<<usubscription-local-remote-subscriptions,published off the local host>>) while it holds no remote subscription for that topic, uSubscription service *MUST* establish a remote subscription to that topic by sending a `Subscribe()` request to the (remote) uSubscription service running on the host indicated by the remote topic's _authority_.
+When uSubscription service accepts a `Subscribe()` call for a _remote_ topic (<<def-usubscription-v3-local-and-remote,v3 local and remote topic classification>>) while it holds neither a covering confirmed remote subscription nor a covering in-flight remote `Subscribe()` request for that topic, uSubscription service *MUST* establish a remote subscription by sending a `Subscribe()` request to the remote uSubscription service running on the host indicated by the remote topic's `authority_name`.
 --
 
 [.specitem,oft-sid="dsn~usubscription-v3-subscribe-remote-subscriber-change~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -170,15 +155,39 @@ When uSubscription service accepts the first `Subscribe()` call for a _remote_ t
 When sending a `Subscribe()` request to a remote uSubscription service, uSubscription service *MUST* identify itself (`core.usubscription`) as the subscriber through the request message's source URI (`UAttributes.source`), because `SubscriptionRequest` has no subscriber field (field `2` is reserved in {usubscription_proto_link}).
 --
 
-.A relayed remote Subscribe() request
+[[req-usubscription-v3-remote-shared-lifetime]]
+[.specitem,oft-sid="req~usubscription-v3-remote-shared-lifetime~1",oft-title="Shared remote subscription covers latest live local demand",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When sending a remote `Subscribe()` request for a remote topic, uSubscription service *MUST* set the relayed `SubscribeAttributes.expire` so that the requested peer coverage lasts at least through the latest live local expiration for that topic, omitting `expire` whenever any tracked local subscriber has an indefinite subscription.
+--
+
+[[req-usubscription-v3-remote-coverage-extend]]
+[.specitem,oft-sid="req~usubscription-v3-remote-coverage-extend~1",oft-title="Insufficient remote coverage triggers a covering replacement Subscribe",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When an accepted `Subscribe()` call for a remote topic requires coverage beyond the currently confirmed or in-flight remote subscription's expiration (including an indefinite local subscription against a finite peer grant or request), uSubscription service *MUST* send a replacement remote `Subscribe()` request under its `core.usubscription` identity with sufficient coverage.
+--
+
+[[req-usubscription-v3-subscribe-remote-no-duplicate]]
+[.specitem,oft-sid="req~usubscription-v3-subscribe-remote-no-duplicate~1",oft-title="Sufficient confirmed or in-flight remote coverage suppresses duplicate remote Subscribe",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When uSubscription service accepts a validated `Subscribe()` call for a _remote_ topic (<<def-usubscription-v3-local-and-remote,v3 local and remote topic classification>>) while it already holds either a covering confirmed remote subscription or a covering in-flight remote `Subscribe()` request for that topic and no earlier remote `Unsubscribe()` for that topic awaits positive confirmation, uSubscription service *MUST NOT* send another remote `Subscribe()` request for that topic.
+--
+
+NOTE: The local service tracks each client's own `expire` individually rather than blindly copying the first client's `SubscribeAttributes` unchanged. An already sufficient remote grant (such as an unlimited peer grant with omitted `expire`, or a finite grant longer than the new demand) is retained without sending another remote `Subscribe()` when no earlier remote `Unsubscribe()` awaits confirmation. A remote refusal (`status.state = UNSUBSCRIBED`) establishes no peer coverage, and a local client's expiry removes only that client without sending a remote `Unsubscribe()`.
+
+.Relayed remote `Subscribe()` and shared peer lifetime (C1 expires while C2 still needs T)
 ====
-Client C on host `vehicle` subscribes to topic T published on host `cloud`. The relayed RPC request carries:
+Client C1 on host `vehicle` subscribes to remote topic T on host `cloud` with `expire = 12:05`. Because `vehicle` holds no remote subscription for T, its uSubscription service relays an RPC request carrying:
 
-* `UAttributes.source`: the `core.usubscription` URI on `vehicle`, which identifies the subscribing service;
-* `UAttributes.sink`: the `Subscribe()` method URI of the uSubscription service on `cloud`;
-* payload `SubscriptionRequest`: `topic` = T and, if C supplied them, the `attributes`. Field `2` is never set.
+* `UAttributes.source`: the `core.usubscription` URI on `vehicle` (identifying the subscribing relay);
+* `UAttributes.sink`: the `Subscribe()` method URI of uSubscription on `cloud`;
+* payload `SubscriptionRequest`: `topic = T`, `expire = 12:05` (or omitted for unlimited relay coverage); field `2` is reserved and never set.
 
-The service on `cloud` therefore tracks `core.usubscription` on `vehicle`, not client C, as the subscriber of T.
+The service on `cloud` tracks `core.usubscription` on `vehicle`, not C1. At `12:02`, client C2 on `vehicle` calls `Subscribe(T)` with `expire = 12:15` (or omitted for indefinite coverage):
+
+* If `vehicle` requested finite peer coverage ending at `12:05`, that coverage is insufficient for C2; `vehicle` sends a covering replacement remote `Subscribe(T)` with `expire >= 12:15` (or omitted if C2 is indefinite) under `core.usubscription`, setting both C1-T and C2-T to `SUBSCRIBE_PENDING` until positive confirmation.
+* If `vehicle` already holds a confirmed unlimited peer grant (omitted `expire`) and no remote `Unsubscribe(T)` awaits confirmation, C2 reuses that grant directly (`SUBSCRIBED`) with no second remote send.
+* At `12:05`, C1 expires: C1-T leaves tracking and becomes `UNSUBSCRIBED`, no remote `Unsubscribe(T)` is sent for expiry alone, and C2 continues receiving T under the covering peer subscription through `12:15` (or indefinitely).
 ====
 
 [.specitem,oft-sid="req~usubscription-v3-subscribe-remote-pending~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -186,33 +195,52 @@ The service on `cloud` therefore tracks `core.usubscription` on `vehicle`, not c
 When uSubscription service sends a `Subscribe()` request to a remote uSubscription service, uSubscription service *MUST* set the subscription state for any client-topic combination involving the subscribed remote topic to `SUBSCRIBE_PENDING`.
 --
 
+[[def-usubscription-v3-positive-confirmation]]
+[.specitem,oft-sid="def~usubscription-v3-positive-confirmation~1",oft-title="Positive confirmation of remote Subscribe and Unsubscribe requests",oft-tags="uSubscription"]
+--
+In uSubscription v3:
+
+* The _current_ remote `Subscribe(topic)` request for a remote topic is the latest unsuperseded remote `Subscribe(topic)` attempt issued by this uSubscription service for that peer and topic, correlated by RPC identity within the current local tracking interval; any subsequent remote `Unsubscribe(topic)`, replacement remote `Subscribe(topic)`, timeout supersession, `Reset()`, or loss of all tracked local demand supersedes earlier attempts.
+* _Positive confirmation_ of a remote `Subscribe(topic)` request for a `(client, topic)` pair is a timely successful `SubscriptionResponse` to that current (non-superseded) remote `Subscribe(topic)` request carrying `status.state = SUBSCRIBED` while that `(client, topic)` pair is still tracked for that attempt. Replies to superseded requests, failure statuses carrying a {ucode_link}, and replies carrying `UNSUBSCRIBED` or `SUBSCRIBE_PENDING` are not positive confirmation; a stale reply never revives a removed pair.
+* _Positive confirmation_ of a remote `Unsubscribe(topic)` request is the correlated successful empty `UnsubscribeResponse` (`OK`) to that specific command; it confirms only that command and neither changes client-topic state nor proves a fresh subscription attempt.
+--
+
 [.specitem,oft-sid="req~usubscription-v3-subscribe-remote-response~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
 When uSubscription service receives a successful `SubscriptionResponse` to a current (non-superseded) remote `Subscribe()` request whose `SubscriptionResponse.status.state` is a valid client-topic state (`SUBSCRIBED`, `UNSUBSCRIBED`, or `SUBSCRIBE_PENDING` — excluding command-only `UNSUBSCRIBE_PENDING`), uSubscription service *MUST* set the subscription state of each client-topic combination involving the subscribed remote topic whose client it still tracks as a subscriber to that topic to `SubscriptionResponse.status.state`.
 --
 
-In {usubscription_proto_link}, `SubscriptionResponse.status` is a `SubscriptionStatus` message carrying `state` (the enum driving state transitions) and an optional `message` string, alongside optional `config` (`EventDeliveryConfig`) and `topic`. For example, a confirmed reply decodes as `{ topic: "//cloud/A1B/1/1/9A10", status: { state: SUBSCRIBED, message: "" } }`; any diagnostic `status.message` or `config` metadata is preserved separately from the state transition.
+In {usubscription_proto_link}, `SubscriptionResponse.status` is a `SubscriptionStatus` message carrying `state` (the enum driving state transitions) and a plain proto3 `string` `message` field whose default is the empty string `""` (decoded values do not distinguish omission from an explicit empty string), alongside the message-typed `config` (`EventDeliveryConfig`, which has explicit field presence when set) and `topic`.
+For example, a confirmed reply decodes as `{ topic: "//cloud/A1B/1/1/9A10", status: { state: SUBSCRIBED, message: "" } }`; diagnostic `status.message` text and `config` metadata are preserved separately from the state transition.
 
-.Status returned by a remote uSubscription service and the v3 pending-cancellation race
+.Remote reply outcomes and the v3 pending-cancellation chronology (C1, C2, and non-member C9)
 ====
-* *Success carrying `status.state = SUBSCRIBED`:* clients C1 and C2 are tracked for remote topic T and are `SUBSCRIBE_PENDING`. Both become `SUBSCRIBED`.
-* *Success carrying `status.state = UNSUBSCRIBED`:* the remote service refuses the subscription in a successful reply. Both C1-T and C2-T become `UNSUBSCRIBED`.
-* *Failure status:* the reply is a failure status with a {ucode_link} and carries no `SubscriptionResponse`. No relationship takes a status from it; C1-T and C2-T stay `SUBSCRIBE_PENDING` until a status-carrying reply, `Unsubscribe(T)` or expiry ends that state (<<usubscription-state-machine,state diagram>>). This version defines no resend after a failure status; xref:../v4/overview-and-subscriber.adoc#_remote_subscriptions_and_change_notifications[uSubscription v4] permits one.
-* *Pending cancellation by C1 while C2 survives (v3 two-ordering reconciliation):* C1 and C2 both hold `SUBSCRIBE_PENDING` for remote topic T. C1 calls `Unsubscribe(T)`. C1-T becomes `UNSUBSCRIBED` and C1 is no longer tracked. Under v3 (`+req~usubscription-v3-unsubscribe-subscribe-pending~1+`), uSubscription service sends a remote `Unsubscribe(T)` under its shared `core.usubscription` identity and considers the remote topic `UNSUBSCRIBED` (`+req~usubscription-v3-unsubscribe-remote-unsubscribed~1+`), even though C2 is still tracked:
-  - *Ordering A (superseded `Subscribe(T)` reply arrives first with `status.state = SUBSCRIBED`, before the peer processes or replies to `Unsubscribe(T)`):* because the subsequent remote `Unsubscribe(T)` already superseded the original `Subscribe(T)` and can tear down the peer's shared `core.usubscription` subscription, applying that stale reply alone would leave C2 locally `SUBSCRIBED` without a peer subscription. As this example's policy, the local service ignores the superseded reply, keeps C2-T `SUBSCRIBE_PENDING` and waits for confirmation that the peer has applied the cancellation. C2 then repeats `Subscribe(T)`; that explicit client call is the trigger for the fresh remote `Subscribe(T)` (<<req-usubscription-v3-subscribe-unsubscribe-pending>> applies only if the cancellation is still unconfirmed at that point). C2-T moves to `SUBSCRIBED` only when that fresh attempt confirms `status.state = SUBSCRIBED`. Sending the replacement while the earlier `Unsubscribe(T)` may still be unprocessed would let the peer process the replacement first and then remove the shared subscription.
-  - *Ordering B (remote `Unsubscribe(T)` completes before the old `Subscribe(T)` reply, or the peer removes the subscription first):* the peer holds no subscription for `core.usubscription`. As this example's policy, C2-T stays `SUBSCRIBE_PENDING` and C2 repeats `Subscribe(T)`; that explicit client call is the trigger for the local service to send a fresh remote `Subscribe(T)`. C2-T moves to `SUBSCRIBED` once the fresh attempt confirms `status.state = SUBSCRIBED`.
-  - *Version distinction from v4:* xref:../v4/overview-and-subscriber.adoc#usubscription-v4-two-pending-cancel[uSubscription v4] avoids this teardown-and-resubscribe race by sending remote `Unsubscribe(T)` on pending cancellation only when no other client remains tracked for T.
+* *Current reply with `status.state = SUBSCRIBED`:* C1 and C2 are tracked `SUBSCRIBE_PENDING` for remote topic T; positive confirmation moves both C1-T and C2-T to `SUBSCRIBED`.
+* *Current reply with `status.state = UNSUBSCRIBED`:* the remote peer refuses the subscription in a successful reply; both C1-T and C2-T become tracked refusals in state `UNSUBSCRIBED`, establishing no peer coverage.
+* *Failure status (`UCode` error):* carries no `SubscriptionResponse`; C1-T and C2-T remain `SUBSCRIBE_PENDING` until a status-carrying reply, `Unsubscribe(T)`, expiry, or `Reset()` ends that state. v3 defines no automatic resend after a failure status (whereas xref:../v4/overview-and-subscriber.adoc#_remote_subscriptions_and_change_notifications[uSubscription v4] permits one).
+
+When C1 and C2 both hold `SUBSCRIBE_PENDING` for T (initial remote `Subscribe #1` in flight), unrelated non-member C9 calling `Unsubscribe(T)` changes nothing and triggers no peer traffic. When pending holder C1 calls `Unsubscribe(T)`, C1-T becomes `UNSUBSCRIBED` and leaves tracking, the service sends one remote `Unsubscribe #1` under `core.usubscription` (superseding `Subscribe #1`), considers T locally `UNSUBSCRIBED` while command confirmation is `UNSUBSCRIBE_PENDING`, and leaves C2-T tracked in `SUBSCRIBE_PENDING`:
+
+[cols="2,2,2,2",options="header"]
+|===
+| Event / ordering | Local client state | Local command state | Peer state & effect
+| *Order A:* Superseded `Subscribe #1` (`SUBSCRIBED`) arrives before `Unsubscribe #1` confirms | C1 absent; C2 stays `SUBSCRIBE_PENDING` (stale reply ignored per <<def-usubscription-v3-positive-confirmation,positive confirmation>>) | `UNSUBSCRIBE_PENDING` (`Unsubscribe #1` unconfirmed) | Peer held `core.usubscription`, then tears it down once `Unsubscribe #1` runs
+| *Order B:* `Unsubscribe #1` confirms (`OK`) before late `Subscribe #1` reply (or peer removes first) | C1 absent; C2 stays `SUBSCRIBE_PENDING` (stop `OK` confirms only `Unsubscribe #1`; late reply ignored) | `UNSUBSCRIBED` (no current `Subscribe` in flight) | Peer holds no subscription for `core.usubscription`
+| *Case 1 — Silent survivor:* C2 makes no further call (after Order A or B) | C2 stays tracked `SUBSCRIBE_PENDING`; *no v3 progress guarantee* (no auto-resubscribe) | No remote `Subscribe` sent until another trigger (`Subscribe`, cancel, expiry, `Reset`) | Peer holds no guaranteed subscription for T
+| *Case 2 — Early repeat:* C2 calls `Subscribe(T)` before `Unsubscribe #1` confirms | C2 stays `SUBSCRIBE_PENDING` (<<req-usubscription-v3-subscribe-unsubscribe-pending-status,pending status during unconfirmed unsubscribe>>) | Sends fresh `Subscribe #2` at once (<<req-usubscription-v3-subscribe-unsubscribe-pending,remote Subscribe during unconfirmed unsubscribe>>); stops retrying `Unsubscribe #1` | No cross-RPC order guarantee if `Unsubscribe #1` runs after `Subscribe #2`; order peer effects or reassert demand on stale stop
+| *Case 3 — Post-confirmation repeat:* C2 calls `Subscribe(T)` after `Unsubscribe #1` confirms | C2 stays `SUBSCRIBE_PENDING`, moving to `SUBSCRIBED` on positive confirmation of `Subscribe #2` | Sends fresh `Subscribe #2` (no established or in-flight coverage) | Peer establishes fresh subscription for `core.usubscription`
+|===
+
+*Version distinction:* xref:../v4/overview-and-subscriber.adoc#usubscription-v4-two-pending-cancel[uSubscription v4] avoids this teardown when another client survives by sending remote `Unsubscribe(T)` on pending cancellation only when no other client remains tracked for T.
 ====
 
 [[req-usubscription-v3-subscribe-unsubscribe-pending]]
-.Subscribe while remote unsubscribe pending sends Subscribe (`+req~usubscription-v3-subscribe-unsubscribe-pending~1+`)
 [.specitem,oft-sid="req~usubscription-v3-subscribe-unsubscribe-pending~1",oft-title="Subscribe while remote unsubscribe pending sends Subscribe",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
 When a client calls the `Subscribe()` function for a remote topic for which a remote `Unsubscribe()` request that uSubscription service sent has not yet received positive confirmation, uSubscription service *MUST* send a `Subscribe()` request to the remote uSubscription service.
 --
 
 [[req-usubscription-v3-subscribe-unsubscribe-pending-status]]
-.Subscribe while remote unsubscribe pending sets pending status (`+req~usubscription-v3-subscribe-unsubscribe-pending-status~1+`)
 [.specitem,oft-sid="req~usubscription-v3-subscribe-unsubscribe-pending-status~1",oft-title="Subscribe while remote unsubscribe pending sets pending status",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
 When a client calls the `Subscribe()` function for a remote topic for which a remote `Unsubscribe()` request that uSubscription service sent has not yet received positive confirmation, uSubscription service *MUST* set the subscription status for that client-topic combination to `SUBSCRIBE_PENDING`.
@@ -242,6 +270,8 @@ a uSubscription service *MUST* return a failure status message with {ucode_link}
 [#unsubscribe-operation]
 === Unsubscribe()
 
+Topic validation runs first; for a validated, non-wildcard topic, the service samples the calling client's own tracked membership and state immediately before removal to decide local cleanup and whether to send a remote `Unsubscribe()`.
+
 [.specitem,oft-sid="dsn~usubscription-v3-unsubscribe-protobuf~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
 The uSubscription service `Unsubscribe()` function *MUST* implement the corresponding protobuf definition in {usubscription_proto_link}.
@@ -252,20 +282,20 @@ The uSubscription service `Unsubscribe()` function *MUST* implement the correspo
 When a client calls the `Unsubscribe()` function with a validated, non-wildcard topic UURI (passing the validation rules below and <<usubscription-topic,topic rules>>), uSubscription service *MUST* stop tracking the client as a subscriber to the topic provided with the function call.
 --
 
-[.specitem,oft-sid="req~usubscription-v3-unsubscribe-multiple~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="req~usubscription-v3-unsubscribe-multiple~2",oft-title="Non-member Unsubscribe returns empty OK without altering other clients",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a client calls the `Unsubscribe()` function with a validated, non-wildcard topic UURI (passing the validation rules below and <<usubscription-topic,topic rules>>) for a topic that it has not subscribed to, uSubscription service *MUST* return the successful, empty `UnsubscribeResponse` defined in {usubscription_proto_link}, leaving that client-topic relationship in state `UNSUBSCRIBED`.
+When a client that is not currently tracked as a subscriber (sampled immediately before removal) calls `Unsubscribe()` with a validated, non-wildcard topic UURI, uSubscription service *MUST* return the successful, empty `UnsubscribeResponse` defined in {usubscription_proto_link}, leaving that client-topic relationship in state `UNSUBSCRIBED` and leaving all other clients' tracked relationships unchanged.
 --
 
-.Unsubscribe() without a subscription (valid versus invalid topic)
-====
-* *Valid unknown topic:* Client C never subscribed to `//vehicle/A1B/1/1/9A10` and calls `Unsubscribe("//vehicle/A1B/1/1/9A10")`. Validation succeeds, the RPC returns an empty `UnsubscribeResponse` (`OK`) with no status field, C-T remains `UNSUBSCRIBED`, and because the relationship did not change, no `Update` is sent.
-* *Invalid or wildcard unknown topic:* Client C never subscribed to `//vehicle/A1B/1/1/FFFF` and calls `Unsubscribe("//vehicle/A1B/1/1/FFFF")`. Validation runs first and rejects the request with `UCode.InvalidArgument`; the idempotent `OK` branch applies only to validated topics.
-====
-
-[.specitem,oft-sid="req~usubscription-v3-unsubscribe-last-remote~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[[req-usubscription-v3-unsubscribe-nonmember-no-remote]]
+[.specitem,oft-sid="req~usubscription-v3-unsubscribe-nonmember-no-remote~1",oft-title="Non-member Unsubscribe triggers no remote peer request",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When the last client subscribed to a remote topic calls the `Unsubscribe()` function on that topic, uSubscription service *MUST* perform a remote unsubscribe on that topic by sending an `Unsubscribe()` request to the remote uSubscription service. 
+When a client that is not currently tracked as a subscriber (sampled immediately before removal) calls `Unsubscribe()` with a validated, non-wildcard remote topic UURI, uSubscription service *MUST NOT* send a remote `Unsubscribe()` request or supersede an in-flight remote command for that topic.
+--
+
+[.specitem,oft-sid="req~usubscription-v3-unsubscribe-last-remote~2",oft-title="Last confirmed holder triggers one remote Unsubscribe",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When the last client holding a tracked `SUBSCRIBED` relationship (sampled immediately before removal) calls `Unsubscribe()` with a validated, non-wildcard remote topic UURI, uSubscription service *MUST* send one remote `Unsubscribe()` request for that topic to the remote uSubscription service (coalescing with a pending-cancellation trigger into a single request; removing a tracked refusal already in state `UNSUBSCRIBED`, or local expiry alone, triggers no remote `Unsubscribe()`).
 --
 
 [.specitem,oft-sid="dsn~usubscription-v3-unsubscribe-remote-subscriber-change~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -278,17 +308,27 @@ When sending an `Unsubscribe()` request to a remote uSubscription service, uSubs
 When sending an `Unsubscribe()` request to a remote uSubscription service, uSubscription service *MUST* consider the remote topic to be in state `UNSUBSCRIBED`, regardless of the status returned from the remote uSubscription service.
 --
 
-[.specitem,oft-sid="req~usubscription-v3-unsubscribe-subscribe-pending~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="req~usubscription-v3-unsubscribe-subscribe-pending~2",oft-title="Pending holder Unsubscribe triggers one remote Unsubscribe",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a client calls the `Unsubscribe()` function with a validated, non-wildcard topic UURI for a remote topic that is in state `SUBSCRIBE_PENDING`, uSubscription service *MUST* send an `Unsubscribe()` request to the remote uSubscription service.
+When a client whose own tracked relationship for a validated, non-wildcard remote topic UURI is in state `SUBSCRIBE_PENDING` (sampled immediately before removal) calls `Unsubscribe()` for that topic, uSubscription service *MUST* send one remote `Unsubscribe()` request for that topic to the remote uSubscription service, even if another local client remains tracked for that topic (coalescing into a single request if the caller is also the last tracked subscriber).
 --
 
-NOTE: Unlike xref:../v4/overview-and-subscriber.adoc#usubscription-v4-two-pending-cancel[uSubscription v4], v3 sends this remote `Unsubscribe()` even if another local client remains tracked for the topic; see the two-ordering reconciliation trace under <<subscribe-operation,Subscribe()>> for how surviving local demand is re-subscribed with the peer.
+[.specitem,oft-sid="req~usubscription-v3-unsubscribe-subscribe-pending-status~2",oft-title="Pending holder Unsubscribe transitions caller to UNSUBSCRIBED",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When a client whose own tracked relationship for a validated, non-wildcard remote topic UURI is in state `SUBSCRIBE_PENDING` (sampled immediately before removal) calls `Unsubscribe()` for that topic, uSubscription service *MUST* transition that caller's client-topic relationship to `UNSUBSCRIBED` immediately and stop tracking it.
+--
 
-[.specitem,oft-sid="req~usubscription-v3-unsubscribe-subscribe-pending-status~1",oft-needs="impl,utest",oft-tags="uSubscription"]
---
-When a client calls the `Unsubscribe()` function for a remote topic that is in state `SUBSCRIBE_PENDING`, uSubscription service *MUST* set the subscription status for that client-topic combination to `UNSUBSCRIBED`.
---
+NOTE: Unlike xref:../v4/overview-and-subscriber.adoc#usubscription-v4-two-pending-cancel[uSubscription v4], v3 sends a remote `Unsubscribe()` when any genuine pending holder leaves, even if another client survives; a bystander non-member never triggers teardown. See the chronology table under <<subscribe-operation,Subscribe()>> for how surviving local demand behaves.
+
+.Unsubscribe() with two pending holders (C1, C2), a non-member (C9), a tracked refusal, and an invalid topic
+====
+Clients C1 and C2 both hold `SUBSCRIBE_PENDING` for valid remote topic `T = //cloud/A1B/1/1/9A10`; client C9 has never subscribed to T:
+
+* *Non-member C9 calls `Unsubscribe(T)`:* validation succeeds, the service samples C9 as untracked, returns empty `UnsubscribeResponse` (`OK`), alters neither C1 nor C2, emits no `Update` (no relationship changed), and sends *no* remote `Unsubscribe(T)`.
+* *Pending holder C1 calls `Unsubscribe(T)`:* validation succeeds, the service samples C1-T as `SUBSCRIBE_PENDING`, transitions C1-T to `UNSUBSCRIBED` and removes C1 from tracking, returns empty `OK`, sends the departing `Update(UNSUBSCRIBED)` to C1 and topic observers, sends *one* remote `Unsubscribe(T)` under `core.usubscription`, and considers T locally `UNSUBSCRIBED` (`UNSUBSCRIBE_PENDING` tracks command confirmation only); C2 stays tracked in `SUBSCRIBE_PENDING`.
+* *Tracked refusal caller:* if a client's tracked pair is already `UNSUBSCRIBED` from a remote refusal and it calls `Unsubscribe(T)`, the service removes the tracked refusal record, returns empty `OK`, and sends *no* remote `Unsubscribe(T)`.
+* *Invalid or wildcard topic (`//cloud/A1B/1/1/FFFF`):* validation runs first and rejects the call with `UCode.InvalidArgument`, before any membership check or state change.
+====
 
 [.specitem,oft-sid="req~usubscription-v3-unsubscribe-notifications~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
@@ -319,10 +359,12 @@ a uSubscription service *MUST* return a failure status message with {ucode_link}
 The uSubscription service `FetchSubscribers()` function *MUST* implement the corresponding protobuf definition in {usubscription_proto_link}.
 --
 
-[.specitem,oft-sid="req~usubscription-v3-fetch-subscribers~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="req~usubscription-v3-fetch-subscribers~2",oft-title="FetchSubscribers returns only confirmed SUBSCRIBED identities",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a client calls the `FetchSubscribers()` function, uSubscription service *MUST* return a list of subscribers that are currently subscribed to a given topic.
+When a client calls the `FetchSubscribers()` function with a validated, non-wildcard topic UURI, uSubscription service *MUST* return a `FetchSubscribersResponse` containing only the `SubscriberInfo` identities of clients whose tracked relationship for that topic is currently in state `SUBSCRIBED` (excluding `SUBSCRIBE_PENDING`, tracked remote refusals in state `UNSUBSCRIBED`, and untracked clients).
 --
+
+NOTE: `FetchSubscribersResponse` carries only `repeated SubscriberInfo` with no status field, so dispatchers rely on it for active forwarding targets; callers needing pending or tracked-refusal records query <<fetch-subscriptions-operation,`FetchSubscriptions()`>> instead.
 
 [.specitem,oft-sid="dsn~usubscription-v3-fetch-subscribers-invalid-topic~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
@@ -358,9 +400,19 @@ When a client calls the `FetchSubscriptions()` function with a `SubscriberInfo` 
 When a client calls the `FetchSubscriptions()` function with a topic UURI argument, uSubscription service *MUST* return a `FetchSubscriptionsResponse` containing the tracked `Subscription` records (each carrying `topic`, `subscriber`, `status`, and any `attributes`/`config`) whose topic matches the given topic UURI.
 --
 
-.`FetchSubscriptions()` versus `FetchSubscribers()` return shapes and pending records
+.Fetch membership inclusion by tracked state (informative summary of <<fetch-subscribers-operation>> and <<fetch-subscriptions-operation>>)
+[cols="2,2,2",options="header"]
+|===
+| Client-topic relationship state | `FetchSubscribers(topic)` (`repeated SubscriberInfo`) | `FetchSubscriptions(topic \| subscriber)` (`repeated Subscription`)
+| Confirmed (`SUBSCRIBED`) | Included (subscriber identity only) | Included (full tracked record)
+| Pending (`SUBSCRIBE_PENDING`) | Excluded | Included (full tracked record)
+| Tracked remote refusal (`UNSUBSCRIBED`) | Excluded | Included (full tracked record)
+| Absent, cancelled, or expired (not tracked) | Excluded | Excluded
+|===
+
+.`FetchSubscriptions()` record shape for a pending remote subscription
 ====
-Whereas <<fetch-subscribers-operation,`FetchSubscribers()`>> returns `FetchSubscribersResponse` (`repeated SubscriberInfo`, naming only subscriber URIs), `FetchSubscriptions()` filters tracked `Subscription` records using the `request` `oneof` selector (`topic` or `subscriber`; the items define no outcome for an unset `oneof`) and returns full `Subscription` records including pending relationships (`SUBSCRIBE_PENDING`) and tracked remote refusals (`UNSUBSCRIBED`):
+Callers select either `topic` or `subscriber` in `FetchSubscriptionsRequest.request` (these items define no outcome for an unset `oneof`). A matching pending pair is excluded from `FetchSubscribers()` and returned by `FetchSubscriptions()` with its status and attributes:
 
 [source]
 ----
@@ -412,7 +464,7 @@ a uSubscription service *MUST* return a failure status message with {ucode_link}
 [#usubscription-topic]
 == Topics
 
-A topic identifies the message resource that a link:#usubscription-subscriber[Subscriber] wants to subscribe to. Topics are expressed in {uuri_ref} format and specify a concrete (non-wildcard) `ue_version_major`.
+A topic identifies the message resource that a <<usubscription-subscriber,Subscriber>> wants to subscribe to. Topics are expressed in {uuri_ref} format and specify a concrete (non-wildcard) `ue_version_major`.
 
 [.specitem,oft-sid="dsn~usubscription-v3-uri-version-major~1",oft-needs="impl,utest",oft-tags="ServiceConsumer"]
 --
@@ -424,7 +476,7 @@ A uEntity calling a uSubscription API with a Topic URI *MUST* supply a Topic URI
 A uSubscription service *MUST* reject any Topic URI received through uSubscription APIs that contains a wildcard `ue_version_major` with a failure status message carrying {ucode_link} `InvalidArgument`.
 --
 
-NOTE: As the major version is part of the topic URI, a change in the major version changes the topic URI. The item under <<usubscription-subscriber,subscriber>> states how Subscribers indicate the topics that they subscribe to.
+NOTE: As the major version is part of the topic URI, a change in the major version changes the topic URI. The items under <<usubscription-subscriber,Subscriber>> state how Subscribers indicate the topics that they subscribe to.
 
 [#usubscription-v3-ue-id]
 === v3 uEntity ID mapping
@@ -435,65 +487,66 @@ The v3 checks map onto those fields as follows. Version 3 keeps both wildcard ha
 [cols="2,3,3",options="header"]
 |===
 | v3 wording | UUri fields | Example
-
-| Wildcard uEntity ID (`ue_id`)
-| `ue_type_id = 0xFFFF` or `ue_instance_id = 0xFFFF`
-| Topics with type `0xFFFF` and instance `0x0001`, or type `0x0A1B` and instance `0xFFFF`, are both rejected with `InvalidArgument`.
-
-| `Reset()` caller is another uSubscription service
-| Source `ue_type_id = 0x0000` (the uSubscription service type); any concrete instance
-| A source with type `0x0000` and instance `0x0002` is admitted. A source with type `0x0A1B` receives `PermissionDenied`.
+| Wildcard uEntity ID (`ue_id`) | `ue_type_id = 0xFFFF` or `ue_instance_id = 0xFFFF` | Topics with type `0xFFFF`, instance `0x0001`, or type `0x0A1B`, instance `0xFFFF` are rejected (`InvalidArgument`).
+| `Reset()` caller is another uSubscription service | Source `ue_type_id = 0x0000` (any concrete instance) | Type `0x0000`, instance `0x0002` is admitted; type `0x0A1B` receives `PermissionDenied`.
 |===
 
 [#usubscription-states]
 == Subscription States
 
-A subscription state describes the relationship between one subscriber and one topic as driven by uSubscription API calls and remote confirmations.
+A subscription state describes the relationship between one subscriber and one topic as driven by *validated, accepted* uSubscription API calls and <<def-usubscription-v3-positive-confirmation,current remote confirmations>>.
+Requests rejected during input validation (`UCode.InvalidArgument`) or authorization (`UCode.PermissionDenied`) cause no state transition.
 
-.Subscription State Machine
+.Subscription State Machine (illustrative; see the rules below and <<def-usubscription-v3-positive-confirmation,positive confirmation>> for exact entry and confirmation guards)
 [#usubscription-state-machine]
 [mermaid]
 ifdef::env-github[[source,mermaid]]
 ----
 stateDiagram-v2
     [*] --> UNSUBSCRIBED
-    UNSUBSCRIBED --> SUBSCRIBED: local Subscribe(topic), or remote Subscribe(topic) reusing confirmed remote subscription (no unconfirmed remote Unsubscribe)
-    UNSUBSCRIBED --> SUBSCRIBE_PENDING: remote Subscribe(topic) sent, or joining in-flight unconfirmed remote Subscribe(topic)
-    SUBSCRIBED --> SUBSCRIBE_PENDING: remote Subscribe(topic) sent
+    UNSUBSCRIBED --> SUBSCRIBED: validated local Subscribe(topic), or remote Subscribe(topic) reusing covering confirmed grant (no unconfirmed remote Unsubscribe)
+    UNSUBSCRIBED --> SUBSCRIBE_PENDING: validated remote Subscribe(topic) sent, or joining covering in-flight remote Subscribe(topic)
+    SUBSCRIBED --> SUBSCRIBE_PENDING: remote Subscribe(topic) sent (coverage extension or unconfirmed remote Unsubscribe)
     SUBSCRIBE_PENDING --> SUBSCRIBE_PENDING: remote Subscribe(topic) sent again
-    SUBSCRIBE_PENDING --> SUBSCRIBED: current remote reply status.state = SUBSCRIBED
-    SUBSCRIBE_PENDING --> UNSUBSCRIBED: current remote reply status.state = UNSUBSCRIBED
-    SUBSCRIBE_PENDING --> UNSUBSCRIBED: Unsubscribe(topic) or expiration exceeded
-    SUBSCRIBED --> UNSUBSCRIBED: Unsubscribe(topic) or expiration exceeded
+    SUBSCRIBE_PENDING --> SUBSCRIBED: positive confirmation (current remote reply status.state = SUBSCRIBED while tracked)
+    SUBSCRIBE_PENDING --> UNSUBSCRIBED: current remote reply status.state = UNSUBSCRIBED (tracked refusal)
+    SUBSCRIBE_PENDING --> UNSUBSCRIBED: validated Unsubscribe(topic) by holder or expiration exceeded
+    SUBSCRIBED --> UNSUBSCRIBED: validated Unsubscribe(topic) by holder or expiration exceeded
     note left of SUBSCRIBE_PENDING
         Each remote Subscribe(topic) send sets pending for
-        every client-topic relationship of that topic,
-        including a new subscription during unconfirmed remote unsubscribe.
-        Joining an in-flight remote Subscribe enters pending
+        every tracked pair of that topic, including coverage
+        extensions and sends during unconfirmed remote unsubscribe.
+        Joining a covering in-flight Subscribe enters pending
         without sending a second remote request.
     end note
     note right of UNSUBSCRIBED
-        Unsubscribe ends the relationship at once for local
-        and remote topics. A remote Unsubscribe(topic) is sent
-        when the last subscribed client calls Unsubscribe(topic)
-        or a client cancels a pending remote subscription.
-        Expiry alone sends no remote Unsubscribe(topic).
+        Unsubscribe ends the caller's relationship immediately.
+        A remote Unsubscribe(topic) is sent only when the last
+        SUBSCRIBED holder leaves or a tracked SUBSCRIBE_PENDING
+        holder cancels (sampled before removal). Non-member
+        Unsubscribe, refusal removal, and expiry send no remote stop.
     end note
 ----
 
-[.specitem,oft-sid="dsn~usubscription-v3-state-subscribe-local~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="dsn~usubscription-v3-state-subscribe-local~2",oft-title="Validated local Subscribe transitions relationship to SUBSCRIBED",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When `Subscribe(topic)` is invoked for a local topic while the client-topic subscription relationship is in the initial state or `UNSUBSCRIBED`, uSubscription service *MUST* transition that relationship to `SUBSCRIBED` (as illustrated in <<usubscription-state-machine,the state diagram>>).
---
-
-[.specitem,oft-sid="dsn~usubscription-v3-state-machine-remote-subscribe-pending~1",oft-needs="impl,utest",oft-tags="uSubscription"]
---
-When `Subscribe(topic)` is invoked for a remote topic while the client-topic subscription relationship is in the initial state or `UNSUBSCRIBED` and the remote subscription for that topic has not received positive confirmation (whether the call sends the first remote `Subscribe(topic)` or another remote send is still awaiting its reply), uSubscription service *MUST* transition that relationship to `SUBSCRIBE_PENDING`.
+When a validated, non-wildcard `Subscribe(topic)` request is accepted for a _local_ topic (<<def-usubscription-v3-local-and-remote,v3 local and remote topic classification>>) while the client-topic subscription relationship is in the initial state or `UNSUBSCRIBED`, uSubscription service *MUST* transition that relationship to `SUBSCRIBED` (as illustrated in <<usubscription-state-machine,the state diagram>>).
 --
 
-[.specitem,oft-sid="dsn~usubscription-v3-state-machine-remote-subscribe-confirmed~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="dsn~usubscription-v3-state-machine-remote-subscribe-pending~2",oft-title="Validated remote Subscribe without covering confirmation transitions to SUBSCRIBE_PENDING",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a client-topic subscription relationship is in state `SUBSCRIBE_PENDING` and the remote `Subscribe(topic)` request receives positive confirmation, uSubscription service *MUST* transition that relationship to `SUBSCRIBED`.
+When a validated, non-wildcard `Subscribe(topic)` request is accepted for a _remote_ topic (<<def-usubscription-v3-local-and-remote,v3 local and remote topic classification>>) while the client-topic subscription relationship is in the initial state or `UNSUBSCRIBED` and the topic has no covering confirmed remote subscription (or an earlier remote `Unsubscribe(topic)` still awaits positive confirmation), uSubscription service *MUST* transition that relationship to `SUBSCRIBE_PENDING`.
+--
+
+[[dsn-usubscription-v3-state-machine-remote-subscribe-reused]]
+[.specitem,oft-sid="dsn~usubscription-v3-state-machine-remote-subscribe-reused~1",oft-title="Validated remote Subscribe reusing covering confirmation transitions directly to SUBSCRIBED",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When a validated, non-wildcard `Subscribe(topic)` request is accepted for a _remote_ topic (<<def-usubscription-v3-local-and-remote,v3 local and remote topic classification>>) while the client-topic subscription relationship is in the initial state or `UNSUBSCRIBED`, the topic already has a covering confirmed remote subscription, and no earlier remote `Unsubscribe(topic)` awaits positive confirmation, uSubscription service *MUST* transition that relationship directly to `SUBSCRIBED`.
+--
+
+[.specitem,oft-sid="dsn~usubscription-v3-state-machine-remote-subscribe-confirmed~2",oft-title="Positive confirmation transitions SUBSCRIBE_PENDING to SUBSCRIBED",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When a client-topic subscription relationship is in state `SUBSCRIBE_PENDING` and receives <<def-usubscription-v3-positive-confirmation,positive confirmation>> for the current (non-superseded) remote `Subscribe(topic)` request while that client-topic pair is still tracked, uSubscription service *MUST* transition that relationship to `SUBSCRIBED`.
 --
 
 [.specitem,oft-sid="dsn~usubscription-v3-state-machine-local-unsubscribe~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -502,104 +555,64 @@ When `Unsubscribe(topic)` is invoked for a local topic while the client-topic su
 --
 
 [[dsn-usubscription-v3-state-machine-remote-unsubscribe]]
-.Remote unsubscribe ends the relationship immediately (`+dsn~usubscription-v3-state-machine-remote-unsubscribe~1+`)
 [.specitem,oft-sid="dsn~usubscription-v3-state-machine-remote-unsubscribe~1",oft-title="Remote unsubscribe ends the relationship immediately",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
 When `Unsubscribe(topic)` is invoked for a remote topic while the client-topic subscription relationship is in state `SUBSCRIBED`, uSubscription service *MUST* transition that relationship to `UNSUBSCRIBED` (as illustrated in <<usubscription-state-machine,the state diagram>>), without waiting for a reply to any remote `Unsubscribe(topic)` request.
 --
 
 Subscription status values describe two different subjects.
-A client-topic subscription relationship holds `UNSUBSCRIBED`, `SUBSCRIBE_PENDING` or `SUBSCRIBED`, as the first table below shows. Only a link:#usubscription-local-remote-subscriptions[remote topic subscription] can be `SUBSCRIBE_PENDING`.
+A client-topic subscription relationship holds `UNSUBSCRIBED`, `SUBSCRIBE_PENDING` or `SUBSCRIBED`, as the first state table below summarizes. Only a <<def-usubscription-v3-local-and-remote,remote topic subscription>> enters `SUBSCRIBE_PENDING`.
 When sending a remote `Unsubscribe(topic)`, uSubscription service considers the remote topic `UNSUBSCRIBED` regardless of the reply (<<unsubscribe-operation,remote unsubscribe rules>>).
-The second table uses `UNSUBSCRIBE_PENDING` for the outstanding confirmation of that remote command. A client-topic subscription relationship never holds `UNSUBSCRIBE_PENDING`.
+The second state table uses `UNSUBSCRIBE_PENDING` strictly for outstanding confirmation of that remote command; a client-topic relationship never holds `UNSUBSCRIBE_PENDING`.
 
-.Remote `Subscribe(topic)` join and confirmation decision order
+.Remote `Subscribe(topic)` join, coverage, and confirmation order (informative navigation of <<subscribe-operation,Subscribe()>>)
 [cols="3,2,2,2",options="header"]
 |===
-| Prior remote topic state | Remote send | Client transition and initial `status.state` | Effect on other tracked clients of the topic
-
-| Earlier remote `Unsubscribe(topic)` still awaits positive confirmation (`UNSUBSCRIBE_PENDING`)
-| Send a new remote `Subscribe(topic)` (<<req-usubscription-v3-subscribe-unsubscribe-pending>>)
-| `UNSUBSCRIBED` → `SUBSCRIBE_PENDING`
-| Every tracked relationship for the topic (including any already `SUBSCRIBED`, as in <<usubscription-v3-both-subjects-trace>>) moves to `SUBSCRIBE_PENDING`.
-
-| No unconfirmed remote `Unsubscribe`; remote subscription already confirmed (`SUBSCRIBED`)
-| None (reuse established remote subscription)
-| `UNSUBSCRIBED` → `SUBSCRIBED` directly (see <<_between_udevices,Remote Subscription Flow>>)
-| Unchanged.
-
-| No unconfirmed remote `Unsubscribe`; remote `Subscribe(topic)` already in flight (unconfirmed)
-| None (join outstanding request)
-| `UNSUBSCRIBED` → `SUBSCRIBE_PENDING`
-| Unchanged (already `SUBSCRIBE_PENDING`).
-
-| No unconfirmed remote `Unsubscribe`; no remote subscription held and none in flight
-| Send remote `Subscribe(topic)`
-| `UNSUBSCRIBED` → `SUBSCRIBE_PENDING`
-| Every tracked relationship for the topic moves to `SUBSCRIBE_PENDING`.
+| Prior remote topic & coverage state | Remote send | Caller transition | Other tracked clients
+| Earlier remote `Unsubscribe(topic)` still awaits confirmation (`UNSUBSCRIBE_PENDING`) | Send fresh remote `Subscribe(topic)` (<<req-usubscription-v3-subscribe-unsubscribe-pending,subscribe during unconfirmed unsubscribe>>) | `UNSUBSCRIBED` → `SUBSCRIBE_PENDING` | Every tracked pair moves to `SUBSCRIBE_PENDING` (<<usubscription-v3-both-subjects-trace,both-subjects trace>>)
+| No unconfirmed stop; confirmed grant covers new demand | None (reuse covering grant; <<req-usubscription-v3-subscribe-remote-no-duplicate,no duplicate remote send>>) | `UNSUBSCRIBED` → `SUBSCRIBED` (<<dsn-usubscription-v3-state-machine-remote-subscribe-reused,direct confirmed reuse>>, <<remote-subscription-flow,remote subscription flow>>) | Unchanged
+| No unconfirmed stop; in-flight `Subscribe(topic)` covers new demand | None (join in-flight request; <<req-usubscription-v3-subscribe-remote-no-duplicate,no duplicate remote send>>) | `UNSUBSCRIBED` → `SUBSCRIBE_PENDING` | Unchanged (`SUBSCRIBE_PENDING`)
+| No unconfirmed stop; no covering grant or in-flight request (incl. shorter finite grant) | Send covering `Subscribe(topic)` (<<req-usubscription-v3-remote-shared-lifetime,shared remote lifetime>>, <<req-usubscription-v3-remote-coverage-extend,covering replacement Subscribe>>) | `UNSUBSCRIBED` → `SUBSCRIBE_PENDING` | Every tracked pair moves to `SUBSCRIBE_PENDING`
 |===
 
-.Client-Topic Subscription State Details
-[width="100%",cols="17%,20%,19%,26%,18%",options="header",]
+.Client-Topic Subscription State Details (informative summary of the governing transition items above)
+[width="100%",cols="17%,18%,22%,23%,20%",options="header",]
 |===
 |State |Description |Entry |Action |Exit
-
-| `*UNSUBSCRIBED*`
-|Subscriber uEntity is not subscribed to the topic
-a|* Initial state
-* Subscriber unsubscribed or its subscription expired
-* A current remote reply carried `status.state = UNSUBSCRIBED`
-|
-a|* `Subscribe(topic)` for a local topic
-* `Subscribe(topic)` reusing a confirmed remote subscription (when no prior remote `Unsubscribe` awaits confirmation)
-* A remote `Subscribe(topic)` send, or joining an in-flight unconfirmed remote `Subscribe(topic)`
-
-| `*SUBSCRIBED*`
-|Subscriber uEntity is subscribed to the topic
-a|* Valid local `Subscribe(topic)`
-* Valid remote `Subscribe(topic)` reusing a confirmed remote subscription when no prior remote `Unsubscribe(topic)` awaits confirmation
-* Current remote reply carrying `status.state = SUBSCRIBED` while tracked
-|
-a|* Subscriber calls `Unsubscribe(topic)`
-* The subscription expires
-* uSubscription service sends a remote `Subscribe(topic)` for this topic, which returns the relationship to `SUBSCRIBE_PENDING`
-
-|`*SUBSCRIBE_PENDING*`
-|Subscription is pending, awaiting acknowledgement from the remote uSubscription service
-a|* uSubscription service sends a remote `Subscribe(topic)` for this topic
-* Client joins an already in-flight unconfirmed remote `Subscribe(topic)` (no second remote send)
-a|* Await the reply from the destination device uSubscription service
-* Retry a timed-out remote `Subscribe(topic)` while it is still required; each further send keeps the relationship `SUBSCRIBE_PENDING`
-a|* Apply `status.state` from a current remote reply
-* Subscriber calls `Unsubscribe(topic)` or the subscription expires
-
+| `*UNSUBSCRIBED*` | Not subscribed a|* Initial state
+* Validated `Unsubscribe` by holder or expiry
+* Current remote refusal (`UNSUBSCRIBED`) | a|* Validated local `Subscribe`
+* Remote `Subscribe` reusing covering grant
+* Remote `Subscribe` send or joining covering in-flight send
+| `*SUBSCRIBED*` | Subscribed a|* Validated local `Subscribe`
+* Remote `Subscribe` reusing covering grant (no unconfirmed stop)
+* <<def-usubscription-v3-positive-confirmation,Positive confirmation>> while tracked | a|* Holder `Unsubscribe` or expiry
+* Remote `Subscribe` send for topic (extension or unconfirmed stop) → `SUBSCRIBE_PENDING`
+|`*SUBSCRIBE_PENDING*` | Awaiting remote reply a|* Remote `Subscribe` send for topic
+* Joining covering in-flight remote `Subscribe` a|* Await current remote reply
+* Retry timed-out `Subscribe` while required a|* Apply admissible `status.state` from current reply while tracked
+* Holder `Unsubscribe` or expiry
 |===
 
-.Remote Topic Tracking State Details
-[width="100%",cols="17%,20%,19%,26%,18%",options="header",]
+.Remote Topic Tracking State Details (informative summary of command confirmation)
+[width="100%",cols="17%,21%,22%,20%,20%",options="header",]
 |===
 |State |Description |Entry |Action |Exit
-
-| `*UNSUBSCRIBE_PENDING*`
-|Outstanding confirmation of a remote `Unsubscribe(topic)` request; never the status of a client-topic relationship (<<dsn-usubscription-v3-state-machine-remote-unsubscribe,remote unsubscribe ends the relationship immediately>>)
-a|* uSubscription service sends a remote `Unsubscribe(topic)` when the last subscribed client calls `Unsubscribe(topic)` for that remote topic or when a client cancels a pending remote subscription
-a|* Retry a timed-out remote `Unsubscribe(topic)` while it is still required
-* A client's `Subscribe(topic)` on that remote topic sends a remote `Subscribe(topic)` request (<<req-usubscription-v3-subscribe-unsubscribe-pending,subscribe while remote unsubscribe pending sends Subscribe>>)
-a|* Positive confirmation of the remote `Unsubscribe(topic)` request ends the wait
-* Retrying stops when the command is no longer required; a client's `Subscribe(topic)` on that remote topic can remove that need without confirming the earlier command
-
+| `*UNSUBSCRIBE_PENDING*` | Outstanding confirmation of remote `Unsubscribe`; never a client-topic state (<<dsn-usubscription-v3-state-machine-remote-unsubscribe,immediate remote unsubscribe>>) a|* Remote `Unsubscribe` sent by last `SUBSCRIBED` holder or tracked `SUBSCRIBE_PENDING` holder a|* Retry timed-out `Unsubscribe` while required
+* Client `Subscribe` sends fresh remote `Subscribe` (<<req-usubscription-v3-subscribe-unsubscribe-pending,remote Subscribe during unconfirmed unsubscribe>>) a|* Positive confirmation of that `Unsubscribe`
+* Retries stop when superseded (without confirming earlier stop)
 |===
 
 [#usubscription-v3-both-subjects-trace]
 .Both subjects in one trace
 ====
-. Client C1, the last local subscriber to remote topic T, calls `Unsubscribe(T)`. The C1-T relationship becomes `UNSUBSCRIBED` at once. uSubscription service sends a remote `Unsubscribe(T)` request and considers T `UNSUBSCRIBED`; the confirmation is outstanding (`UNSUBSCRIBE_PENDING`).
-. Before the remote reply arrives, client C2 calls `Subscribe(T)`. uSubscription service sends a remote `Subscribe(T)` request (<<req-usubscription-v3-subscribe-unsubscribe-pending,subscribe while remote unsubscribe pending sends Subscribe>>) and sets the C2-T relationship to `SUBSCRIBE_PENDING` (<<req-usubscription-v3-subscribe-unsubscribe-pending-status,pending status rule>>). The new subscription supersedes the pending unsubscribe.
-. The remote reply to `Subscribe(T)` carries `SUBSCRIBED`, and the C2-T relationship becomes `SUBSCRIBED`. The earlier remote `Unsubscribe(T)` still has no positive confirmation.
-. Client C3 now calls `Subscribe(T)`. Because that remote `Unsubscribe(T)` is still unconfirmed, uSubscription service sends another remote `Subscribe(T)` request. That send sets every relationship for T to `SUBSCRIBE_PENDING` (<<subscribe-operation,remote pending rule under subscribe()>>), so C2-T moves from `SUBSCRIBED` back to `SUBSCRIBE_PENDING` alongside C3-T until the next remote reply.
+. Client C1, the last local `SUBSCRIBED` holder for remote topic T, calls `Unsubscribe(T)`. C1-T becomes `UNSUBSCRIBED` immediately. uSubscription sends a remote `Unsubscribe(T)` and considers T locally `UNSUBSCRIBED`; confirmation of that command is outstanding (`UNSUBSCRIBE_PENDING`).
+. Before that stop confirms, client C2 calls `Subscribe(T)`. uSubscription sends a remote `Subscribe(T)` (<<req-usubscription-v3-subscribe-unsubscribe-pending,remote Subscribe during unconfirmed unsubscribe>>) and sets C2-T to `SUBSCRIBE_PENDING` (<<req-usubscription-v3-subscribe-unsubscribe-pending-status,pending status during unconfirmed unsubscribe>>), stopping retries of the superseded `Unsubscribe(T)`.
+. Positive confirmation of `Subscribe(T)` (`status.state = SUBSCRIBED`) moves C2-T to `SUBSCRIBED`. The earlier remote `Unsubscribe(T)` still has no positive confirmation.
+. Client C3 now calls `Subscribe(T)`. Because that earlier remote `Unsubscribe(T)` is still unconfirmed, uSubscription sends another remote `Subscribe(T)`, which sets every tracked pair for T — both C2-T and C3-T — to `SUBSCRIBE_PENDING` until the new attempt confirms.
 ====
 
-NOTE: The items under <<subscribe-operation,subscribe()>> and <<unsubscribe-operation,unsubscribe()>> state the requests in the Action column of the tables above.
+NOTE: The items under <<subscribe-operation,`Subscribe()`>> and <<unsubscribe-operation,`Unsubscribe()`>> govern the requests referenced in the Action column of the tables above.
 
 == Subscription Change Notifications
 
@@ -613,6 +626,7 @@ The uSubscription service *MUST* format each subscription change notification as
 The uSubscription service *MUST* publish subscription change notifications on topic `SubscriptionChange` with resource id `0x8000` as defined in {usubscription_proto_link}.
 --
 
+[#default-subscriber-notifications]
 === Default subscriber notifications
 
 [.specitem,oft-sid="dsn~usubscription-v3-change-notification-update~1",oft-needs="impl,utest",oft-tags="uSubscription"]
@@ -622,7 +636,7 @@ If a subscriber-topic relationship changes, uSubscription service *MUST* send a 
 
 === Custom notifications
 
-uEntities may register with uSubscription service to be directly sent subscription change notifications when the subscription state of specific topics changes.
+uEntities can register with uSubscription service to be directly sent subscription change notifications when the subscription state of specific topics changes.
 
 [#register-for-notifications-operation]
 ==== RegisterForNotifications()
@@ -632,10 +646,12 @@ uEntities may register with uSubscription service to be directly sent subscripti
 The uSubscription service `RegisterForNotifications()` function *MUST* implement the corresponding protobuf definition in {usubscription_proto_link}.
 --
 
-[.specitem,oft-sid="req~usubscription-v3-register-notifications~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="req~usubscription-v3-register-notifications~2",oft-title="Send custom Updates to source-identified topic observers regardless of subscriber role",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-uSubscription service *MUST* send subscription change notification messages to clients that have previously called `RegisterForNotifications()` to _opt-in_ to receive notifications for a specific topic specified in `NotificationsRequest.topic` field. 
+uSubscription service *MUST* send custom subscription change `Update` messages to each client (identified by the `RegisterForNotifications()` request's source URI `UAttributes.source`, whether or not that client is also a subscriber to the topic) that has opted in for the topic specified in `NotificationsRequest.topic`.
 --
+
+NOTE: Caller identity for `Subscribe()`, `Unsubscribe()`, `RegisterForNotifications()`, and `UnregisterForNotifications()` comes strictly from `UAttributes.source`, because field `2` (`subscriber`) is `reserved` in each request message in {usubscription_proto_link}. Subscriber and custom-observer roles can coexist on the same uEntity for the same topic (see <<unregister-for-notifications-operation,`UnregisterForNotifications()`>> and the dual-role example under <<reset-operation,`Reset()`>>).
 
 [.specitem,oft-sid="dsn~usubscription-v3-register-notifications-invalid-topic~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
@@ -666,7 +682,7 @@ The uSubscription service `UnregisterForNotifications()` function *MUST* impleme
 uSubscription service *MUST* stop sending a client the custom subscription change notifications for the topic in `NotificationsRequest.topic` after that client has _opted out_ for that topic by calling `UnregisterForNotifications()`.
 --
 
-Opting out for one topic leaves the client's registrations for other topics in place. A client that is itself subscribed to the topic still receives the <<_default_subscriber_notifications,default subscriber notifications>>.
+Opting out for one topic leaves the client's registrations for other topics in place. A client that is itself subscribed to the topic still receives the <<default-subscriber-notifications,default subscriber notifications>>.
 
 [.specitem,oft-sid="dsn~usubscription-v3-unregister-notifications-invalid-topic~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
@@ -687,7 +703,7 @@ a uSubscription service *MUST* return a failure status message with {ucode_link}
 == Timeout & Retry Logic
 
 Remote `Subscribe()` and `Unsubscribe()` run as RPCs between uSubscription services on different devices.
-Devices are not always connected, so uSubscription service applies a minimum timeout to each remote command and retries it while the command is still needed.
+Devices are not always connected, so uSubscription service applies a minimum 5-minute timeout to each remote command and retries timed-out commands while still needed (distinct from an answered failure status, which carries no retry guarantee in v3).
 
 [.specitem,oft-sid="req~usubscription-v3-remote-max-timeout~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
@@ -707,19 +723,25 @@ The uSubscription service *MUST* retry each timed-out remote command indefinitel
 .A remote command that is no longer required
 ====
 A remote `Subscribe(T)` times out while client C1, the only subscriber, is `SUBSCRIBE_PENDING` for T.
-Before the retry, C1 calls `Unsubscribe(T)`. uSubscription service sends a remote `Unsubscribe(T)` and stops retrying `Subscribe(T)`, because no subscriber needs it.
+Before the retry, C1 calls `Unsubscribe(T)`. uSubscription service sends a remote `Unsubscribe(T)` and stops retrying the superseded `Subscribe(T)`, because no subscriber needs it.
 ====
 
 [#reset-operation]
 == Reset
 
-`Reset()` is a private service-to-service API. Its _authorized caller_ is another uSubscription service, identified by a source `ue_type_id` of `0x0000` (<<usubscription-v3-ue-id,v3 uEntity ID mapping>>).
-Every other caller receives `UCode.PermissionDenied`, and the denied call leaves subscription state, registrations and notifications untouched, because each phase below applies only to an authorized caller.
-An authorized `Reset()` runs in three ordered phases:
+`Reset()` is a private service-to-service API checked for authorization before any phase runs.
+
+[[def-usubscription-v3-reset-authorized-caller]]
+[.specitem,oft-sid="def~usubscription-v3-reset-authorized-caller~1",oft-title="Authorized caller for v3 Reset",oft-tags="uSubscription"]
+--
+In uSubscription v3, an _authorized caller_ of `Reset()` is another uSubscription service identified by a request source URI (`UAttributes.source`) whose `ue_type_id` equals `0x0000` (any concrete `ue_instance_id`, per <<usubscription-v3-ue-id,v3 uEntity ID mapping>>).
+--
+
+An authorized `Reset()` preserves the pre-clear sets of tracked `(topic, subscriber)` pairs and topic notification registrations, then runs in three ordered phases:
 
 . *Phase 1 — Subscription state:* Clear in-memory local subscription state, in-memory remote subscription state, and any persistent store for subscription state.
 . *Phase 2 — Notification registrations:* After Phase 1 completes, clear in-memory and persistent `RegisterForNotifications()` registrations.
-. *Phase 3 — Reset updates:* After Phases 1 and 2 complete, iterate over every cleared `(topic, subscriber)` subscription pair from Phase 1 and send an `Update` message (`topic`, `subscriber`, `status.state = UNSUBSCRIBED`) for that pair: one to its former subscriber (holder) and one to each client that held a `RegisterForNotifications()` registration for that topic before the reset (holder and observer duties are independent with no deduplication).
+. *Phase 3 — Reset updates:* After Phases 1 and 2 complete, iterate over every cleared tracked `(topic, subscriber)` pair from Phase 1 (including `SUBSCRIBED`, `SUBSCRIBE_PENDING`, and tracked `UNSUBSCRIBED` refusals) and send an `Update` message (`topic`, `subscriber`, `status.state = UNSUBSCRIBED`) for that pair: one to its prior subscriber (holder) and one to each client that held a `RegisterForNotifications()` registration for that topic before the reset (holder and observer duties are independent with no deduplication).
 
 [.specitem,oft-sid="dsn~usubscription-v3-reset-protobuf~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
@@ -770,7 +792,7 @@ When an authorized caller invokes the uSubscription service's `Reset()` operatio
 
 .Reset `Update` messages for two holders of T, one observer, and an overlapping holder-observer
 ====
-Before an authorized `Reset()`, holders H1 and H2 are subscribed to topic T (cleared pairs `(T, H1)` and `(T, H2)`), observer O is registered for notifications on T, and H1 is also registered for notifications on T. Because each `Update` names one `(topic, subscriber)` pair and the holder and observer duties are independent (no deduplication), the service sends:
+Before an authorized `Reset()`, holders H1 and H2 are subscribed to topic T (cleared pairs `(T, H1)` and `(T, H2)`), observer O is registered for notifications on T, and H1 is also registered for notifications on T. Because each `Update` names one `(topic, subscriber)` pair and the holder and observer duties are independent (no deduplication), the service sends 6 `Update` messages:
 
 * to H1 as holder (1 send): `Update(topic: T, subscriber: H1, status.state: UNSUBSCRIBED)`;
 * to H2 as holder (1 send): `Update(topic: T, subscriber: H2, status.state: UNSUBSCRIBED)`;
@@ -783,9 +805,17 @@ Before an authorized `Reset()`, holders H1 and H2 are subscribed to topic T (cle
 When receiving a `Reset()` call from a source that is not another uSubscription service (i.e. from a source URI whose `ue_type_id` does not equal `0x0000`; <<usubscription-v3-ue-id,v3 uEntity ID mapping>>), uSubscription service *MUST* return a failure status message with {ucode_link} `PermissionDenied`.
 --
 
+[[req-usubscription-v3-reset-denied-no-effect]]
+[.specitem,oft-sid="req~usubscription-v3-reset-denied-no-effect~1",oft-title="Denied Reset causes no state, registration, command, or Update effect",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When receiving a `Reset()` call from a caller that is not an <<def-usubscription-v3-reset-authorized-caller,authorized caller>>, uSubscription service *MUST* leave all local and remote subscription state, outstanding remote commands, notification registrations, and persistence stores unchanged and emit no subscription change or reset `Update` messages.
+--
+
 == uSubscription Sequences
 
-The sequence diagrams below illustrate local and remote subscribe and unsubscribe flows; for remote topics, the local uSubscription service relays requests to the remote uSubscription service using its own `core.usubscription` identity.
+The sequence diagrams below are *illustrative* walks through local and remote subscribe and unsubscribe flows; for remote topics, the local uSubscription service relays requests to the remote uSubscription service using its own `core.usubscription` identity.
+
+NOTE: *Omitted traffic in the diagrams below:* for visual clarity, the diagrams omit (1) empty `NotificationsResponse` RPC replies to `RegisterForNotifications()` and `UnregisterForNotifications()`, (2) the remote peer's default holder `Update` to `local uSubscription` (as subscriber `core.usubscription`, including a departing holder's final `Update` before notifications cease), (3) local per-topic observer `Update` messages, (4) `SubscriptionChange` (`0x8000`) topic publications emitted on actual state changes, and (5) subsequent application topic publications forwarded by the dispatcher.
 
 .Message arrows used in the sequence diagrams
 ====
@@ -813,7 +843,7 @@ sequenceDiagram
 
 === Subscription
 
-Local subscriptions settle immediately within one device; remote subscriptions enter `SUBSCRIBE_PENDING` on the first request until the remote uSubscription service responds.
+Local subscriptions settle immediately within one device; remote subscriptions enter `SUBSCRIBE_PENDING` when a remote `Subscribe()` is sent (or when joining a covering in-flight attempt) until positive confirmation arrives.
 
 ==== Within a uDevice
 
@@ -828,9 +858,9 @@ sequenceDiagram
         participant uSubscription
     end
 
-    uApp->>+uSubscription: Subscribe(SubscriptionRequest)   
+    uApp->>+uSubscription: Subscribe(SubscriptionRequest)
 
-    alt success
+    alt valid non-wildcard topic
         uSubscription-->>uApp: SubscriptionResponse(status.state: SUBSCRIBED)
         uSubscription--)uApp: Update(status.state: SUBSCRIBED)
     else invalid or wildcard topic
@@ -839,6 +869,7 @@ sequenceDiagram
 ----
 ====
 
+[#remote-subscription-flow]
 ==== Between uDevices
 
 .Remote Subscription Flow
@@ -855,25 +886,23 @@ sequenceDiagram
         participant remote uSubscription
         participant uEntity
     end
-    
+
     uEntity->>+remote uSubscription: RegisterForNotifications(NotificationsRequest(topic: T))
     uApp->>+local uSubscription: Subscribe(SubscriptionRequest(topic: T))
 
-    alt first subscription for T (no remote subscription held)
+    alt no covering remote subscription held or in flight
         local uSubscription-->>uApp: SubscriptionResponse(status.state: SUBSCRIBE_PENDING)
         local uSubscription--)uApp: Update(status.state: SUBSCRIBE_PENDING)
         local uSubscription->>remote uSubscription: Subscribe(SubscriptionRequest(topic: T))
-        alt remote accepts
+        alt remote accepts (positive confirmation)
             remote uSubscription-->>local uSubscription: SubscriptionResponse(status.state: SUBSCRIBED)
             remote uSubscription--)uEntity: Update(status.state: SUBSCRIBED)
-            
             local uSubscription--)uApp: Update(status.state: SUBSCRIBED)
         else remote refuses in a successful reply
             remote uSubscription-->>local uSubscription: SubscriptionResponse(status.state: UNSUBSCRIBED)
-
             local uSubscription--)uApp: Update(status.state: UNSUBSCRIBED)
         end
-    else another client subscribes after remote confirmation AND no prior remote Unsubscribe awaits positive confirmation (no remote send)
+    else covering confirmed remote grant exists AND no prior remote Unsubscribe awaits confirmation (no remote send)
         local uSubscription-->>uApp: SubscriptionResponse(status.state: SUBSCRIBED)
         local uSubscription--)uApp: Update(status.state: SUBSCRIBED)
     end
@@ -881,9 +910,9 @@ sequenceDiagram
 ----
 ====
 
-NOTE: If an earlier remote `Unsubscribe(T)` still awaits positive confirmation (`UNSUBSCRIBE_PENDING`), even a post-confirmation `Subscribe(T)` sends a fresh remote `Subscribe(T)` and sets every tracked client of T to `SUBSCRIBE_PENDING`; see <<usubscription-v3-both-subjects-trace>>.
+NOTE: If an earlier remote `Unsubscribe(T)` still awaits positive confirmation (`UNSUBSCRIBE_PENDING`), or if the new subscriber requires coverage beyond the current finite peer grant, `Subscribe(T)` sends a fresh remote `Subscribe(T)` and sets every tracked client of T to `SUBSCRIBE_PENDING`; see <<usubscription-v3-both-subjects-trace>> and <<req-usubscription-v3-remote-coverage-extend,covering replacement Subscribe>>.
 
-uSubscription services subscribe to each other under their own identity (`core.usubscription`). The local dispatcher can then query its local uSubscription for local subscribers and multicast each returned publication to them.
+uSubscription services subscribe to each other under their own identity (`core.usubscription`). The local dispatcher can then query its local uSubscription via `FetchSubscribers()` for confirmed local subscribers and multicast each returned publication to them.
 
 === Unsubscribe
 
@@ -925,19 +954,21 @@ sequenceDiagram
         participant remote uSubscription
         participant uEntity
     end
-    
+
     uEntity->>+remote uSubscription: RegisterForNotifications(NotificationsRequest(topic: T))
     uApp->>+local uSubscription: Unsubscribe(UnsubscribeRequest(topic: T))
-    alt valid topic
+    alt valid non-wildcard topic
         local uSubscription-->>uApp: Ok (empty UnsubscribeResponse)
-        opt uApp was subscribed to T (state actually changed; omitted on idempotent no-op)
+        opt uApp held a tracked subscription to T (state actually changed; omitted on non-member no-op)
             local uSubscription--)uApp: Update(status.state: UNSUBSCRIBED)
         end
-        opt last subscriber left, or the client cancelled a pending remote subscription
+        opt caller was last SUBSCRIBED holder OR held SUBSCRIBE_PENDING (sampled before removal)
             local uSubscription->>remote uSubscription: Unsubscribe(UnsubscribeRequest(topic: T))
             alt success
                 remote uSubscription-->>local uSubscription: Ok
-                remote uSubscription--)uEntity: Update(status.state: UNSUBSCRIBED)
+                opt peer held a tracked subscription for local uSubscription (state actually changed; omitted on idempotent no-op)
+                    remote uSubscription--)uEntity: Update(status.state: UNSUBSCRIBED)
+                end
             else failure
                 remote uSubscription-->>local uSubscription: Failure
             end

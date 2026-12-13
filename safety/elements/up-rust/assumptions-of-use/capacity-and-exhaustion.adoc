@@ -19,7 +19,13 @@ Part of xref:README.adoc[up-rust SEooC: Assumptions of use].
 [[sec-aou-capacity]]
 == Capacity and exhaustion
 
-Because every capacity is fixed at setup, nothing grows in runtime mode: a full route queue applies exactly its declared overflow policy, evicting the oldest frame, refusing the newest or waiting within a bound (xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-qos-overflow[full route applies its declared overflow policy]); an operation that the element refuses because a fixed capacity is exhausted returns an error instead of growing (xref:../../../requirements/up-rust/basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refuse-before-heap[runtime refusal before heap]); and exhaustion at a declared allocation point does what its declared failure policy states (xref:../../../requirements/up-rust/basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-declared-exhaustion-error[declared exhaustion error]), only the integrator — who knows the item's worst-case load and fault reaction — can size capacities and justify exhaustion tolerance.
+The element's own queues, slot pools and tables are fixed at setup, so none of them grows in runtime mode. That invariant covers the element's fixed capacities only: a middleware heap that an admitted Class 2 permit or Class 3 declaration covers can still grow or resize within its declared envelope, as the binding's declaration states. Three different outcomes follow, and only the third involves an allocation:
+
+. *Overflow of a full route queue.* The queue applies exactly its declared overflow policy, evicting the oldest frame, refusing the newest or waiting within a bound (xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-qos-overflow[full route applies its declared overflow policy]). Fullness alone is not an error.
+. *Refusal for an exhausted fixed capacity.* An operation that needs an entry of a fixed slot pool or table that is already full (slots, held messages, the peer table or the call table) is refused with an error instead of growing (xref:../../../requirements/up-rust/basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refuse-before-heap[runtime refusal before heap]).
+. *Exhaustion at a declared allocation point.* Where an admitted permit or declaration lets middleware allocate, its exhaustion does what that declared failure policy states, and is returned as an error only where the policy or the covered scope requires recoverable exhaustion (xref:../../../requirements/up-rust/basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-declared-exhaustion-error[declared exhaustion error]).
+
+Only the integrator, who knows the item's worst-case load and fault reaction, can size the fixed capacities and justify whether the item tolerates each of these outcomes.
 
 .Worst-case sizing inputs and exhaustion tolerance
 [cols="2,4,3",options="header"]
@@ -41,11 +47,12 @@ Because every capacity is fixed at setup, nothing grows in runtime mode: a full 
 
 .Worked example: a full call table on a request-response route
 ====
-Consider an ASIL B RPC client route whose declared worst case is 100 requests per second, 512-byte payloads, 16-byte tokens, 1 retained response frame per call, 2 peers and 4 calls in flight. The rate alone does not say how calls overlap; the calls-in-flight figure does, and setup sizes the call table from it (<<aou-seooc-capacity-sizing,traffic>> through <<aou-seooc-capacity-sizing-calls-in-flight,calls in flight>>). A computation may overprovision; this example assumes a table of exactly 4 entries, and a larger table would change the outcomes below. The byte layout is the element's to compute.
+Consider an ASIL B RPC client route whose declared worst case is 100 requests per second, 512-byte payloads, 16-byte tokens, 1 retained response frame per call, 2 peers and 4 calls in flight. The rate alone does not say how calls overlap; the calls-in-flight figure does, and setup sizes the call table from it (<<aou-seooc-capacity-sizing,traffic>> through <<aou-seooc-capacity-sizing-calls-in-flight,calls in flight>>). A computation can overprovision; this example assumes a table of exactly 4 entries, and a larger table would change the outcomes below. The byte layout is the element's to compute.
 
-* *Exhaustion:* all 4 entries are held by admitted calls when the application attempts a fifth call. That attempt exceeds the declared worst case of 4 calls in flight, so the declaration was wrong or the application misbehaves. The attempt is not admitted and does not allocate: it returns an error for call-table exhaustion (xref:../../../requirements/up-rust/basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refuse-before-heap[runtime refusal before heap]), and the four admitted calls are unaffected.
+* *Exhaustion:* in this branch all 4 entries are held by admitted calls that are still in flight, none of them answered yet, when the application attempts a fifth call. That attempt exceeds the declared worst case of 4 calls in flight, so the calls-in-flight declaration was wrong or the application misbehaves. The attempt is not admitted and does not allocate: it returns an error for call-table exhaustion (xref:../../../requirements/up-rust/basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refuse-before-heap[runtime refusal before heap]), and the four admitted calls are unaffected.
+* *Contrast, a completed call still holding its entry:* suppose instead that one of the 4 calls has already been answered, but the application still holds the response's lease, or its release is still pending. The table is full with only 3 calls in flight, so the fifth attempt is refused in the same way, yet the calls-in-flight declaration was not exceeded. What the sizing missed here is retention: the time an answered call keeps its entry until its lease is dropped and any pending release completes (<<aou-seooc-capacity-sizing-retention,worst-case retention>>).
 * *Tolerable:* the item assumption is that a refused call is retried on the next 10 ms cycle and the item's reaction tolerates one missed cycle. The retry succeeds only if an entry has been returned by then. A call's completion does not return its entry by itself (xref:../../../requirements/up-rust/up-l1/runtime/lease-drops.adoc#req-ssr-rpc-completion-no-slot-return[completing an RPC call keeps its slot]); the entry returns when the call's lease is dropped, and only after any pending release completes (xref:../../../requirements/up-rust/up-l1/runtime/lease-drops.adoc#req-ssr-release-lease-drop-immediate[slot without pending release returns at once] and xref:../../../requirements/up-rust/up-l1/runtime/lease-drops.adoc#req-ssr-release-lease-drop-after-release[slot with pending release returns after completion]). So the integrator shows that an entry is returned and reused within the cycle, or accounts for repeated refusals, then records that decision (<<aou-seooc-exhaustion-tolerance,tolerance determined>>) and justifies it (<<aou-seooc-exhaustion-tolerance-argued,tolerance argued>>).
-* *Intolerable:* if instead the item needs every call answered within its fault tolerant time interval, the refusal is not tolerable: the integrator raises the declared calls in flight, or argues that the fifth call cannot occur, before relying on the route.
+* *Intolerable:* if instead the item needs every call answered on its first attempt, for example because only 4 ms of its fault tolerant time interval remain when the call is made, which is less than the 10 ms until the next cycle's retry, then a refused first attempt cannot be recovered in time and the refusal is not tolerable: the integrator raises the declared calls in flight, or argues that the fifth call cannot occur, before relying on the route.
 ====
 
 [[sec-aou-capacity-load-declarations]]
@@ -54,7 +61,6 @@ Consider an ASIL B RPC client route whose declared worst case is 100 requests pe
 The worst-case semantic load of a route is the six declarations of this section together: traffic, payload sizes, token sizes, retention, peers and calls in flight.
 
 [[aou-seooc-capacity-sizing]]
-.The integrator declares each route's worst-case traffic (`+aou~seooc-capacity-sizing~1+`)
 [.specitem,oft-sid="aou~seooc-capacity-sizing~1",oft-title="The integrator declares each route's worst-case traffic",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
 --
 The integrator *SHALL* declare, as part of the item's worst-case semantic load in ISO 26262's sense, the worst-case traffic for each route.
@@ -75,7 +81,6 @@ ISO 26262:: 6-7.4.13 (part-clause numbers only)
 
 
 [[aou-seooc-capacity-sizing-payload-sizes]]
-.The integrator declares each route's worst-case payload sizes (`+aou~seooc-capacity-sizing-payload-sizes~1+`)
 [.specitem,oft-sid="aou~seooc-capacity-sizing-payload-sizes~1",oft-title="The integrator declares each route's worst-case payload sizes",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
 --
 The integrator *SHALL* declare, as part of the item's worst-case semantic load in ISO 26262's sense, the worst-case payload sizes for each route.
@@ -91,7 +96,6 @@ ISO 26262:: 6-7.4.13 (part-clause numbers only)
 
 
 [[aou-seooc-capacity-sizing-token-sizes]]
-.The integrator declares each route's worst-case token sizes (`+aou~seooc-capacity-sizing-token-sizes~1+`)
 [.specitem,oft-sid="aou~seooc-capacity-sizing-token-sizes~1",oft-title="The integrator declares each route's worst-case token sizes",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
 --
 The integrator *SHALL* declare, as part of the item's worst-case semantic load in ISO 26262's sense, the worst-case token sizes for each route.
@@ -107,7 +111,6 @@ ISO 26262:: 6-7.4.13 (part-clause numbers only)
 
 
 [[aou-seooc-capacity-sizing-retention]]
-.The integrator declares each route's worst-case retention (`+aou~seooc-capacity-sizing-retention~1+`)
 [.specitem,oft-sid="aou~seooc-capacity-sizing-retention~1",oft-title="The integrator declares each route's worst-case retention",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
 --
 The integrator *SHALL* declare, as part of the item's worst-case semantic load in ISO 26262's sense, the worst-case retention for each route.
@@ -123,7 +126,6 @@ ISO 26262:: 6-7.4.13 (part-clause numbers only)
 
 
 [[aou-seooc-capacity-sizing-peers]]
-.The integrator declares each route's worst-case peers (`+aou~seooc-capacity-sizing-peers~1+`)
 [.specitem,oft-sid="aou~seooc-capacity-sizing-peers~1",oft-title="The integrator declares each route's worst-case peers",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
 --
 The integrator *SHALL* declare, as part of the item's worst-case semantic load in ISO 26262's sense, the worst-case peers for each route.
@@ -139,7 +141,6 @@ ISO 26262:: 6-7.4.13 (part-clause numbers only)
 
 
 [[aou-seooc-capacity-sizing-calls-in-flight]]
-.Integrator declares each route's worst-case calls in flight (`+aou~seooc-capacity-sizing-calls-in-flight~1+`)
 [.specitem,oft-sid="aou~seooc-capacity-sizing-calls-in-flight~1",oft-title="The integrator declares each route's worst-case calls in flight",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
 --
 The integrator *SHALL* declare, as part of the item's worst-case semantic load in ISO 26262's sense, the worst-case calls in flight for each route.
@@ -169,7 +170,6 @@ The element knows its own layout, so it computes the sizes that the declared loa
 === Capacity-exhaustion tolerance
 
 [[aou-seooc-exhaustion-tolerance]]
-.Item tolerance of capacity-exhaustion refusals is determined (`+aou~seooc-exhaustion-tolerance~1+`)
 [.specitem,oft-sid="aou~seooc-exhaustion-tolerance~1",oft-title="Whether the item tolerates a refusal on exhaustion of a route's capacity is determined for the item",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
 --
 The integrator *SHALL* determine whether the item, in ISO 26262's sense, tolerates a refusal on exhaustion of a route's capacity, sized from the worst-case semantic load that the integrator declares in the six <<sec-aou-capacity-load-declarations,worst-case semantic load declarations>>, from <<aou-seooc-capacity-sizing,worst-case traffic>> through <<aou-seooc-capacity-sizing-calls-in-flight,worst-case calls in flight>>.
@@ -189,11 +189,10 @@ ASIL:: B
 ISO 26262:: 6-7.4.13 (part-clause numbers only)
 
 *Rationale.*
-So only the integrator, who knows the item's load, can say what it must carry.
+So only the integrator, who knows the item's load, can say what it has to carry.
 In runtime mode a capacity never grows: a full queue applies its overflow policy and an exhausted capacity refuses with an error, so whether that outcome is tolerable depends on the item's reaction to it, which only the integrator can analyse.
 
 [[aou-seooc-exhaustion-tolerance-argued]]
-.Item tolerance of capacity-exhaustion refusals is argued (`+aou~seooc-exhaustion-tolerance-argued~1+`)
 [.specitem,oft-sid="aou~seooc-exhaustion-tolerance-argued~1",oft-title="Whether the item tolerates a refusal on exhaustion of a route's capacity is argued for the item",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
 --
 The integrator *SHALL* justify, for the item in ISO 26262's sense, its decision about whether the item tolerates a refusal on exhaustion of a route's capacity, made under <<aou-seooc-exhaustion-tolerance,Item tolerance of capacity-exhaustion refusals is determined>>.

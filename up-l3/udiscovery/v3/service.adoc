@@ -17,22 +17,23 @@
 // SPDX-FileType: DOCUMENTATION
 // SPDX-License-Identifier: Apache-2.0
 
-uDiscovery locates local and remote service instances and returns their topic metadata for uEntities (xref:../../../terms.adoc[Definition of Terms]).
-Instances form a DNS-like tree with leaf nodes on each device, domain nodes per vehicle, and a central root node in the back end, replicating and caching metadata along each branch.
-The service exposes a Client API ({client-proto-ref}) for queries and an internal Replication API ({replicator-proto-ref}) for propagating updates and reconciling caches.
+uDiscovery locates local and remote service instances and returns their `ServiceTopicInfo` descriptors for uEntities (xref:../../../terms.adoc[Definition of Terms]).
+Instances form a DNS-like tree with device-level local nodes (`uLDS`), domain nodes (`uDDS`) per vehicle, and a central root node (`uCDS`) in the back end, replicating and caching metadata along each branch.
+The single hosted uDiscovery core component exposes two separately named and versioned interfaces: the public Client API (`core.udiscovery` v3, `service_id = 1`, {client-proto-ref}) for queries, and the internal Replication API (`core.udiscovery_replicator` v1, `service_id = 2`, {replicator-proto-ref}) for propagating updates and reconciling caches.
 
 == Overview
 
 uDiscovery Service implements two APIs:
 
-- *Client APIs ({client-proto-ref}):* Used by uEntities to find services and their topic metadata.
-- *Replication API ({replicator-proto-ref}):* Used internally by uDiscovery service instances (and authorized deployment entities) to add, update, or remove service metadata along branches of the tree.
+- *Client APIs (`core.udiscovery` v3, {client-proto-ref}):* Used by uEntities to locate service instances (`FindServices()`) and read topic descriptors (`GetServiceTopics()`).
+- *Replication API (`core.udiscovery_replicator` v1, {replicator-proto-ref}):* Used internally by uDiscovery service instances (and authorized deployment entities) to add, update, or remove topic metadata along branches of the tree (`SetServiceTopics()`).
 
-.uProtocol Discovery Design
+.uProtocol Discovery hierarchy: uLDS, uDDS, and uCDS (informative example)
 [#udiscovery-design]
-image::design.drawio.svg["Tree of uDiscovery service instances: a local uDiscovery service on each device, a domain uDiscovery service per vehicle and a central uDiscovery service at the root, with clients calling FindServices() and GetServiceTopics() on their local instance"]
+image::design.drawio.svg["Tree of uDiscovery service instances: a local uDiscovery service (uLDS) on each device, a domain uDiscovery service (uDDS) per vehicle, and a central uDiscovery service (uCDS) at the root, with clients calling FindServices() and GetServiceTopics() on their local instance"]
 
-The figure shows the three hierarchy roles: the device-level local instance (`uLDS`), the per-vehicle domain instance (`uDDS`), and the central root instance. (Note: the SVG asset currently prints `FindService()` where the protobuf RPC is `FindServices()`, and labels the local node box `Domain Discovery` instead of `Local Discovery`.)
+The example diagram shows the three hierarchy roles used throughout this chapter: the device-level local instance (`uLDS`, Local Discovery), the per-vehicle domain instance (`uDDS`, Domain Discovery), and the central root instance (`uCDS`, Central Discovery).
+Worked examples on this page use illustrative vendor-range service types (`0x8123` and `0x8456`, within `0x8000`–`0xFFFE` per xref:../../../basics/name_number_registry.adoc[name and number registry]).
 
 === Terms
 
@@ -40,251 +41,353 @@ The figure shows the three hierarchy roles: the device-level local instance (`uL
   - *authority_name:* The name of the authority that hosts the service.
   - *ue_type_id* and *ue_instance_id:* The type and the instance identifiers of the service, as xref:../../../basics/uri.adoc#data-model-definition[data model] defines them.
   - *ue_version_major:* The version of the service.
-  - *resource_id:* The resource ID (value of 0 is used to indicate the default ID for the service).
+  - *resource_id:* The resource ID (value of `0` indicates the default ID for the service).
 
-
+[[udiscovery-apis]]
 == uDiscovery APIs
 
-The server-side handlers for {client-proto-ref} evaluate each incoming request in this strict order (and the xref:client.adoc[Language Library client stub] propagates server-returned `PermissionDenied` and `NotFound` to the caller):
+Both query handlers (`FindServices()` and `GetServiceTopics()`) follow one deterministic four-stage pipeline—*validate -> authorize -> look up -> merge and filter*—stopping at the first deciding stage.
 
-. *Input validation:* validate the `UUri` and method-specific parameter rules (such as rejecting wildcard `ue_type_id = 0xFFFF` on `FindServices()`). Invalid inputs fail immediately with `UCode.InvalidArgument`.
-. *Caller authorization:* verify that the caller is permitted to invoke the API and query the requested service or topic. An unauthorized caller receives `UCode.PermissionDenied` *before* lookup completes, so an unauthorized miss never leaks existence via `UCode.NotFound`. For a wildcard query with mixed visibility across multiple services or topics, the handler returns every matching entry the caller is permitted to view and omits unauthorized entries; if matching entries exist but the caller is permitted to view none of them, it returns `UCode.PermissionDenied`.
-. *Lookup:* only after validation and authorization succeed, if the completed search finds no matching entry, the handler returns `UCode.NotFound`.
+[[dsn-discovery-query-evaluation-order]]
+[.specitem,oft-sid="dsn~discovery-query-evaluation-order~1",oft-title="uDiscovery query handlers evaluate requests in strict validate-authorize-lookup-filter order",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+When handling a `FindServices()` or `GetServiceTopics()` request, the uDiscovery Service *MUST* evaluate the request in strict four-stage order, stopping at the first deciding stage: (1) validate the `UUri` and applicable method restrictions (returning `UCode.InvalidArgument` immediately even for an unauthorized caller, without lookup or parent calls); (2) test caller permission to invoke the API (returning `UCode.PermissionDenied` immediately without testing existence or invoking parents); (3) complete lookup over the admitted scope (local-only, or local first and recursively through parents up to and including the root when `recursive == true` and `authority_name == "*"`); and (4) merge unexpired matches by full `UUri` and apply per-entry caller visibility filtering over the completed scope.
+--
+
+[[dsn-discovery-query-visibility-filtering]]
+[.specitem,oft-sid="dsn~discovery-query-visibility-filtering~1",oft-title="uDiscovery query handlers filter winning matches by caller visibility over the completed scope",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+At stage 4 of `+dsn~discovery-query-evaluation-order~1+`, after completing the admitted lookup and merging unexpired matches by full `UUri` under `+dsn~discovery-recursive-merge-precedence~1+`, the uDiscovery Service *MUST* return `UCode.NotFound` if the completed match set is empty, return `UCode.PermissionDenied` if the completed match set is nonempty and no winning entry is visible to the caller (never substituting a less-restricted duplicate), and otherwise—conditioned on every visible winning entry being representable under `+dsn~discovery-cached-entry-no-zero-ttl-reexport~1+` after any budgeted upstream refresh (failing the whole call with `UCode.Unavailable` while query time remains, or `UCode.DeadlineExceeded` on deadline exhaustion, rather than omitting a live winner or emitting `ttl = 0` for finite validity)—return `UCode.Ok` containing all and only the winning entries visible to the caller.
+--
+
+NOTE: *Why the four stages sit in this order.* Putting input validation ahead of authorization ensures malformed requests fail identically regardless of caller identity. Putting invocation authorization ahead of lookup prevents an unauthorized caller from probing existence or triggering parent RPCs. Waiting until the admitted recursive scope completes before applying per-entry visibility ensures an all-restricted local subset never terminates recursion prematurely when a parent holds a visible match. A completed parent `UCode.NotFound` contributes zero matches to the merged set, whereas an unfinished or failed parent branch supplies neither a miss nor partial success and cannot be treated as an all-hidden success.
+
+.Query evaluation order and per-entry visibility outcomes (informative example)
+====
+* *Invalid and unauthorized:* a caller lacking invoke permission sends `FindServices(up://*/FFFF/1/FF/0, recursive: true)` (wildcard service type) or `GetServiceTopics(up://a*b/8123/1/2/8000, recursive: false)` (invalid authority syntax `a*b`). Stage 1 wins immediately with `UCode.InvalidArgument`; no lookup and no parent RPC occur.
+* *Valid but unauthorized recursive query:* a caller lacking invoke permission sends `FindServices(up://*/8123/FFFF/FF/0, recursive: true)`. Stage 2 wins immediately with `UCode.PermissionDenied`; no lookup and no parent RPC occur.
+* *Completed empty match set:* an authorized caller queries `up://*/8123/FFFF/2/8000` (`recursive: true`); local `uLDS`, `uDDS`, and `uCDS` all complete with zero matches -> stage 4 returns `UCode.NotFound`.
+* *Completed all-restricted match set:* an authorized caller queries `up://ecu1/8123/1/2/FFFF` (`recursive: false`); two matching topics exist locally, both restricted from the caller -> stage 4 returns `UCode.PermissionDenied`.
+* *Restricted local match plus visible parent match (recursive):* an authorized caller invokes `GetServiceTopics(up://*/8123/1/2/8000, recursive: true)`. Local `uLDS` matches restricted entry A (`up://ecu1/8123/1/2/8000`). Recursion continues to `uDDS`/`uCDS`, which returns visible entry B (`up://ecu2/8123/1/2/8000`). Stage 4 omits A and returns `UCode.Ok` with `[B]`.
+====
 
 === FindServices()
 
-A client uEntity calls `FindServices()` to obtain the authority, major version, and instance ID of deployed service instances matching a search URI.
-The rules below cover generic URI validity, lookup failure after authorization, and permission. A valid pattern can still break a method restriction: the handler also applies the xref:client.adoc#dsn-discovery-findservices-mandatory-ue-id[rejection of a wildcard service type].
+A client uEntity calls `FindServices()` to obtain the authority, major version, and instance ID of deployed service instances matching a search `UUri`.
+Stage 1 also enforces xref:client.adoc#dsn-discovery-findservices-mandatory-ue-id[rejection of wildcard `ue_type_id = 0xFFFF`].
 
-[.specitem,oft-sid="dsn~discovery-findservices-error-invalid~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-findservices-error-invalid]]
+[.specitem,oft-sid="dsn~discovery-findservices-error-invalid~3",oft-title="FindServices handler rejects invalid UUri at stage 1",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When handling a `FindServices()` request, the uDiscovery Service *MUST* return `UCode.InvalidArgument` if the passed in URI is not a valid xref:../../../basics/uri.adoc[uProtocol URI].
---
-
-[.specitem,oft-sid="dsn~discovery-findservices-error-notfound~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
---
-When handling a valid, authorized `FindServices()` request, the uDiscovery Service *MUST* return `UCode.NotFound` if the completed search finds no service matching the URI.
+Subject to `+dsn~discovery-query-evaluation-order~1+`, when handling a `FindServices()` request whose passed `UUri` is not a valid xref:../../../basics/uri.adoc[uProtocol URI], the uDiscovery Service *MUST* return `UCode.InvalidArgument` at stage 1.
 --
 
-[.specitem,oft-sid="dsn~discovery-findservices-error-permission~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-findservices-error-permission]]
+[.specitem,oft-sid="dsn~discovery-findservices-error-permission~3",oft-title="FindServices handler returns PermissionDenied on invocation denial or all-restricted match set",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When handling a `FindServices()` request, the uDiscovery Service *MUST* return `UCode.PermissionDenied` if the caller is not permitted to invoke this API (or, for a concrete or all-restricted query, not permitted to query the matching service).
+Subject to `+dsn~discovery-query-evaluation-order~1+` and `+dsn~discovery-query-visibility-filtering~1+`, when handling a `FindServices()` request that passes stage 1, the uDiscovery Service *MUST* return `UCode.PermissionDenied` if the caller is not permitted to invoke this API (stage 2) or if the completed match set is nonempty and no winning matching service is visible to the caller (stage 4).
 --
 
-
+[[dsn-discovery-findservices-error-notfound]]
+[.specitem,oft-sid="dsn~discovery-findservices-error-notfound~3",oft-title="FindServices handler returns NotFound when admitted completed search finds no match",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+Subject to `+dsn~discovery-query-evaluation-order~1+` and `+dsn~discovery-query-visibility-filtering~1+`, when handling a `FindServices()` request admitted past stages 1 and 2, the uDiscovery Service *MUST* return `UCode.NotFound` if the completed search finds no service matching the URI.
+--
 
 === GetServiceTopics()
 
-`GetServiceTopics()` returns metadata (message format, resource ID, and minimum permission level) for one or more topics matching the requested `UUri`.
-For a wildcard search the handler also applies the xref:client.adoc#dsn-discovery-getservicetopics-wildcard-support[duty to return every matching topic] that the caller is authorized to view.
+`GetServiceTopics()` returns `ServiceTopicInfo` descriptors—topic `UUri`, `UServiceTopic` (`id`, `name`, Protobuf `message` type name, `resources`, and optional `permission_level`), and metadata `ttl` in whole seconds (no wire payload format identifier)—for matching topics.
+For any valid wildcard pattern across all five `UUri` fields, the handler applies xref:client.adoc#dsn-discovery-getservicetopics-wildcard-support[all-five-field wildcard completion].
 
-[.specitem,oft-sid="dsn~discovery-getservicetopics-error-invalid~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-getservicetopics-error-invalid]]
+[.specitem,oft-sid="dsn~discovery-getservicetopics-error-invalid~3",oft-title="GetServiceTopics handler rejects invalid UUri at stage 1",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When handling a `GetServiceTopics()` request, the uDiscovery Service *MUST* return `UCode.InvalidArgument` if the passed in URI is not a valid xref:../../../basics/uri.adoc[uProtocol URI].
---
-
-[.specitem,oft-sid="dsn~discovery-getservicetopics-error-notfound~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
---
-When handling a valid, authorized `GetServiceTopics()` request, the uDiscovery Service *MUST* return `UCode.NotFound` if the completed search finds no topic matching the URI.
+Subject to `+dsn~discovery-query-evaluation-order~1+`, when handling a `GetServiceTopics()` request whose passed `UUri` is not a valid xref:../../../basics/uri.adoc[uProtocol URI], the uDiscovery Service *MUST* return `UCode.InvalidArgument` at stage 1.
 --
 
-[.specitem,oft-sid="dsn~discovery-getservicetopics-error-permission~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-getservicetopics-error-permission]]
+[.specitem,oft-sid="dsn~discovery-getservicetopics-error-permission~3",oft-title="GetServiceTopics handler returns PermissionDenied on invocation denial or all-restricted match set",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When handling a `GetServiceTopics()` request, the uDiscovery Service *MUST* return `UCode.PermissionDenied` if the caller is not permitted to invoke this API (or, for a concrete or all-restricted query, not permitted to query the matching topic).
+Subject to `+dsn~discovery-query-evaluation-order~1+` and `+dsn~discovery-query-visibility-filtering~1+`, when handling a `GetServiceTopics()` request that passes stage 1, the uDiscovery Service *MUST* return `UCode.PermissionDenied` if the caller is not permitted to invoke this API (stage 2) or if the completed match set is nonempty and no winning matching topic is visible to the caller (stage 4).
 --
 
+[[dsn-discovery-getservicetopics-error-notfound]]
+[.specitem,oft-sid="dsn~discovery-getservicetopics-error-notfound~3",oft-title="GetServiceTopics handler returns NotFound when admitted completed search finds no match",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+Subject to `+dsn~discovery-query-evaluation-order~1+` and `+dsn~discovery-query-visibility-filtering~1+`, when handling a `GetServiceTopics()` request admitted past stages 1 and 2, the uDiscovery Service *MUST* return `UCode.NotFound` if the completed search finds no topic matching the URI.
+--
 
-=== Recursive Lookups
+[[udiscovery-recursive-lookups]]
+=== Recursive Lookups, Caching, and Merge Precedence
 
-A recursive lookup runs only when `recursive` is `true` and `authority_name` is the wildcard `+*+` (equality, as in the xref:../../../basics/uri.adoc#pattern-matching[authority pattern predicate]; an authority such as `a*b` that merely contains an asterisk is not the wildcard).
-The receiving uDiscovery instance checks its local data first. It then searches parent nodes up to and including the root node, even after a local hit, using the call's `UAttributes.ttl` as the timeout.
-The comment in {client-proto-ref} describes escalation when the local instance cannot find the information; for a recursive request the rules below govern and continue to the root.
-It returns the response only after the recursive search completes. A parent timeout before completion supplies no completed search result, and a local match alone cannot complete a recursive request: the instance continues within the remaining budget where possible, or lets the call time out under its deadline contract. It never turns the timeout into `UCode.NotFound` or partial success.
-
-*Merging results and resolving duplicate-URI conflicts:*
-The merged response contains at most one entry per unique `UUri` (`FindServicesResponse.uris` or `GetServiceTopicsResponse.topics`).
-Because updates originate at the publishing device and replicate strictly upward from child to parent (`+dsn~discovery-data-reconciliation-one-direction~1+`), when both the local node and a parent node hold a non-expired entry for the same topic URI with differing `info` or `ttl`, the node closer to the source (local before domain before central) takes precedence: the parent's lagging copy does not overwrite a valid local entry.
-For entries learned only from a parent response, two `ttl` values bound how long the receiving node may cache the parent's result, and the shorter positive bound applies:
-
-* the positive `UAttributes.ttl` of the parent's RPC response message, in milliseconds (copied from the positive request `UAttributes.ttl` per xref:../../../basics/uattributes.adoc#response-attributes[RPC response `ttl`] and xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-server-response-ttl[RpcServer response `ttl`]), as the <<_recursive_lookups,cache rule>> requires;
-* for `GetServiceTopics()`, each `ServiceTopicInfo.ttl` in {client-proto-ref}, in seconds (`0` means the metadata does not expire, so only `UAttributes.ttl` bounds caching).
-
-`FindServicesResponse` has only `uris` and no `ttl` field, so only `UAttributes.ttl` applies to it. The `ttl` of a `SetServiceTopicsRequest` is a third, unrelated field, where `0` means removal.
-(Nonconforming-peer edge case: a conforming responder never emits an RPC response with `UAttributes.ttl = 0`, though single-message transport validation accepts `ttl = 0` in isolation per xref:../../../basics/uattributes.adoc#response-attributes[responder copy obligations]; if such a nonconforming parent response arrives, `UAttributes.ttl` sets no cap of its own and only a positive `ServiceTopicInfo.ttl` bounds caching.)
-
-.Cache bounds and conflict resolution for one recursive lookup
-====
-* *Response `UAttributes.ttl` is tighter:* a parent's `GetServiceTopics()` response arrives with `UAttributes.ttl = 500` ms and `ServiceTopicInfo.ttl = 60` s. The entry may be cached for at most `500 ms`.
-* *Metadata `ServiceTopicInfo.ttl` is tighter:* a parent's `GetServiceTopics()` response arrives with `UAttributes.ttl = 90000` ms (90 s) and `ServiceTopicInfo.ttl = 60` s. The entry may be cached for at most `60 s` (`60000 ms`).
-* *No metadata expiry (`ServiceTopicInfo.ttl = 0`):* a parent's response arrives with `UAttributes.ttl = 30000` ms and `ServiceTopicInfo.ttl = 0`. Metadata does not expire on its own, so `UAttributes.ttl` bounds caching at `30000 ms` (`30 s`).
-* *Duplicate URI with conflicting metadata:* local `uLDS` holds `up://ecu1/1234/1/2/8000` with permission level `2` and remaining `ttl = 120` s. The parent (`uDDS`) returns a lagging copy of `up://ecu1/1234/1/2/8000` with permission level `1` and `ttl = 300` s, plus a parent-only topic `up://ecu2/1234/1/2/8000` with `ttl = 60` s (in a response with `UAttributes.ttl = 90000` ms). The merged response contains two entries—`ecu1` keeps the local authoritative metadata (`permission level 2`, `ttl = 120` s), and `ecu2` carries `ttl = 60` s (cached locally for at most `60 s`).
-====
+Stage 3 executes a recursive lookup only when `recursive` is `true` and `authority_name` equals `+*+` (exact equality per xref:../../../basics/uri.adoc#pattern-matching[authority pattern predicate]).
+A valid concrete authority such as `ecu1` is non-wildcard and stays local-only even if `recursive` is `true`; a malformed authority such as `a*b` (containing `*` alongside other characters) is invalid under the xref:../../../basics/uri.adoc#uri-definition[URI authority grammar] and fails stage 1 with `UCode.InvalidArgument`.
 
 [[lookup-scope-by-request-input]]
-.Lookup scope by request input
-[cols="1,1,3",options="header"]
+.Lookup scope for valid, admitted requests (informative navigation)
+[cols="1,1,3,2",options="header"]
 |===
-| `recursive` | Wildcard `+*+` in `authority_name` | Lookup behavior
+| `recursive` | `authority_name == "*"` | Admitted stage-3 scope | Governing owners
 
-| `false` | no | Local only.
-| `false` | yes | Local only: instances known to the local uDiscovery service.
-| `true` | yes | Local data first, then recursive search up to and including the root node.
-| `true` | no | Invalid recursive request: callers set `+*+` in `authority_name` to request recursion; for `FindServices()`, the client stub rejects this combination with `UCode.InvalidArgument` (xref:client.adoc[uDiscovery Client APIs]); a uDiscovery service receiving such a request for either method treats it as local-only.
+| `false` | no (e.g. `ecu1` or local `""`) | Local only. | <<dsn-discovery-recursive-authority-wildcard-service,non-wildcard local-only rule>>
+| `false` | yes | Local only: entries known to the local uDiscovery instance (no parent RPC). | <<dsn-discovery-recursive-authority-wildcard-service,non-wildcard local-only rule>>
+| `true` | yes | Local data first, then recursive search through parents up to and including the root node even after a local hit. | <<dsn-discovery-recursive-local-first,local-first check>>, <<dsn-discovery-recursive-central,recursive parent search>>, <<dsn-discovery-recursive-async,reply after completion>>
+| `true` | no (e.g. `ecu1` or local `""`) | Invalid recursive request: callers set `+*+` to request recursion; `FindServices()` stub rejects locally with `UCode.InvalidArgument`; a service handler receiving such a request for either method treats it as local-only. | <<dsn-discovery-recursive-authority-wildcard,wildcard authority requirement>>, xref:client.adoc#dsn-discovery-findservices-error-invalid-argument[FindServices stub], <<dsn-discovery-recursive-authority-wildcard-service,non-wildcard local-only rule>>
 |===
 
-[.specitem,oft-sid="dsn~discovery-recursive-authority-wildcard~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-recursive-authority-wildcard]]
+[.specitem,oft-sid="dsn~discovery-recursive-authority-wildcard~2",oft-title="Calling client sets wildcard authority to request recursive lookup",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 To request a recursive lookup in a `FindServices()` or `GetServiceTopics()` request, the calling client *MUST* set `authority_name` to the wildcard `*`.
 --
 
-[.specitem,oft-sid="dsn~discovery-recursive-authority-wildcard-service~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-recursive-authority-wildcard-service]]
+[.specitem,oft-sid="dsn~discovery-recursive-authority-wildcard-service~1",oft-title="uDiscovery service treats non-wildcard authority requests as local-only",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 When handling a `FindServices()` or `GetServiceTopics()` request, the uDiscovery Service *MUST* perform a recursive lookup only when `authority_name` is the wildcard `+*+`, treating any request whose `authority_name` is not the wildcard `+*+` as local-only, including a request whose `recursive` flag is `true`.
 --
 
-[.specitem,oft-sid="dsn~discovery-recursive-local-first~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-recursive-local-first]]
+[.specitem,oft-sid="dsn~discovery-recursive-local-first~2",oft-title="Admitted recursive lookup checks local data before querying parent",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-If the `recursive` flag of a `FindServicesRequest` or `GetServiceTopicsRequest` is set to `true` and its `authority_name` is the wildcard `+*+`, the uDiscovery service instance that receives that request *MUST* first try to respond to that request from its local data, before it performs the recursive search that `+dsn~discovery-recursive-central~2+` states.
---
-
-[.specitem,oft-sid="dsn~discovery-recursive-central~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
---
-If the `recursive` flag of a `FindServicesRequest` or `GetServiceTopicsRequest` is set to `true` and its `authority_name` is the wildcard `+*+`, the uDiscovery service instance that receives that request *MUST* search recursively along the branch within the uDiscovery service instance hierarchy up to and including the root node of the tree.
+For a `FindServicesRequest` or `GetServiceTopicsRequest` admitted past stages 1 and 2 of `+dsn~discovery-query-evaluation-order~1+` with `recursive == true` and `authority_name == "*"`, the receiving uDiscovery service instance *MUST* check its local data first before performing the recursive parent search of `+dsn~discovery-recursive-central~3+`.
 --
 
-[.specitem,oft-sid="dsn~discovery-recursive-async~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-recursive-central]]
+[.specitem,oft-sid="dsn~discovery-recursive-central~3",oft-title="Admitted recursive lookup searches parents up to and including root",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-For a recursive lookup, the uDiscovery Service *MUST* return the response message for the original local search only after the recursive search has completed.
+For a `FindServicesRequest` or `GetServiceTopicsRequest` admitted past stages 1 and 2 of `+dsn~discovery-query-evaluation-order~1+` with `recursive == true` and `authority_name == "*"`, the receiving uDiscovery service instance *MUST* search recursively along its branch within the uDiscovery hierarchy up to and including the root node, even after local matches (visible or restricted) are found.
 --
 
-[.specitem,oft-sid="dsn~discovery-recursive-async-ttl-timeout~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-recursive-async]]
+[.specitem,oft-sid="dsn~discovery-recursive-async~3",oft-title="Admitted recursive lookup replies only after recursive search completes",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+For an admitted recursive lookup under `+dsn~discovery-query-evaluation-order~1+`, the uDiscovery Service *MUST* return the response message for the original search only after the recursive search has completed (never returning partial success or `UCode.NotFound` on an unfinished or failed parent branch, while requests rejected at stage 1 or stage 2 return immediately without waiting for recursion).
+--
+
+[[dsn-discovery-recursive-async-ttl-timeout]]
+[.specitem,oft-sid="dsn~discovery-recursive-async-ttl-timeout~1",oft-title="Recursive lookup honors incoming UAttributes.ttl as timeout",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 During a recursive lookup, the uDiscovery Service *MUST* honor the link:../../../up-core-api/uprotocol/v1/uattributes.proto[`UAttributes.ttl`] passed to the method invocation as the timeout for the recursive lookup.
 --
 
-[.specitem,oft-sid="dsn~discovery-recursive-internal~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-recursive-budget-propagation]]
+[.specitem,oft-sid="dsn~discovery-recursive-budget-propagation~1",oft-title="Child computes whole-millisecond remaining budget and omits parent call below 1 ms",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-A uDiscovery service instance *MUST NOT* cache the result of a recursive search for longer than the duration indicated in the `ttl` attribute (`UAttributes.ttl`, in milliseconds) from the parent uDiscovery instance's response message.
+Immediately before constructing each outbound parent `RpcClient` request during an admitted recursive lookup, the uDiscovery Service *MUST* compute remaining whole milliseconds `B = floor(max(0, remaining_time) / 1 ms)` against the incoming request's original deadline (request creation plus its positive `UAttributes.ttl` in ms on its applicable clock), omitting the parent invocation when `B < 1` (including any positive sub-millisecond remainder) and otherwise setting the outbound RPC timeout to a whole-millisecond value in `[1, min(B, 0xFFFFFFFF)]`.
 --
 
-*Remaining timeout budget, parent timeouts, and late replies:*
+NOTE: *Sub-millisecond cutoff rationale.* `RpcClient` rounds positive sub-millisecond caller timeouts upward to `1 ms` (xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-call-options-ttl[`RpcClient` TTL rounding]). Flooring the remaining budget before calling `RpcClient` guarantees an outbound parent hop never overshoots the original caller's deadline when less than `1 ms` remains. Timely completion at exact deadline equality remains governed by xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-timeout-deadline-exceeded[`RpcClient` deadline semantics].
 
-* *Budget propagation:* When forwarding a recursive query to its parent, the child sets the outbound RPC's `UAttributes.ttl` to no more than the remaining positive time from the caller's original `UAttributes.ttl` budget (at least `1` ms; if the budget is already exhausted, the child does not forward).
-* *Parent timeout:* If the parent fails to reply within the timeout budget and the local node had no local match, the lookup fails with `UCode.DeadlineExceeded` (not `UCode.NotFound`, because the recursive search did not complete). A parent timeout before completion supplies no completed search result, and a local match alone cannot complete a recursive request, so local matching entries do not change this: the node continues within the remaining budget where possible, or lets the call time out under its deadline contract (once the caller's own `UAttributes.ttl` expires, `RpcClient` completes the call with `UCode.DeadlineExceeded`). The node never turns the timeout into `UCode.NotFound` or partial success.
-* *Late parent replies:* A parent response arriving after the original caller has already received a reply or timed out does not emit a second RPC response; the receiving node may either cache valid entries from that late response (subject to `+dsn~discovery-recursive-internal~2+` and `ServiceTopicInfo.ttl`) or discard it.
+==== Three independent clocks, caching, and provenance merge
 
+Keep three independent query-path clocks separate (the fourth TTL field, `SetServiceTopicsRequest.ttl`, belongs solely to the Replication API):
+
+.Three query-path clocks (informative overview)
+[cols="2,1,2,3",options="header"]
+|===
+| Field | Unit | Origin | Role and expiry rule
+
+| Request `UAttributes.ttl`
+| ms (positive)
+| Request creation (`RpcClient` deadline clock)
+| Bounds how long the incoming recursive RPC remains active; governs outbound budget `B` (<<dsn-discovery-recursive-budget-propagation,budget propagation>>) and `UCode.DeadlineExceeded` (<<dsn-discovery-recursive-async-ttl-timeout,recursive TTL timeout>>).
+
+| Parent response `UAttributes.ttl`
+| ms (positive)
+| Response creation `t_id`
+| Local cache residence cap for entries learned from that parent response (<<dsn-discovery-recursive-internal,cache expiry bounds>>); never replaces metadata validity. Transport message expiry is checked independently per xref:../../../basics/uattributes.adoc#common-attributes[message TTL expiry].
+
+| `ServiceTopicInfo.ttl` (`GetServiceTopics()` only)
+| whole seconds (`0` = no metadata expiry)
+| Response creation `t_id` (preserving any earlier source expiry)
+| Remaining metadata validity of the topic descriptor; absent on `FindServicesResponse`. Re-exported conservatively as whole-second floor without emitting `0` for finite remainders (<<dsn-discovery-cached-entry-no-zero-ttl-reexport,whole-second floor re-export>>).
+|===
+
+[[dsn-discovery-recursive-internal]]
+[.specitem,oft-sid="dsn~discovery-recursive-internal~3",oft-title="Parent-cached entries expire at the earliest positive residence or metadata deadline",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+For an entry cached from a parent uDiscovery instance's recursive response, the uDiscovery Service *MUST NOT* retain or serve that entry at or after the earliest applicable positive absolute deadline (half-open usability `now < end`): the parent response's positive `UAttributes.ttl` residence cap (measured in milliseconds from response creation `t_id`, never restarted on cache insertion or reread) and, for `GetServiceTopics()`, the entry's positive `ServiceTopicInfo.ttl` metadata validity (measured in seconds from response creation `t_id`, debiting transit and elapsed residence and preserving any known earlier source deadline).
+--
+
+[[dsn-discovery-cached-entry-no-zero-ttl-reexport]]
+[.specitem,oft-sid="dsn~discovery-cached-entry-no-zero-ttl-reexport~1",oft-title="Finite ServiceTopicInfo.ttl re-exports as whole-second floor without emitting zero",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+When encoding a finite-lifetime `ServiceTopicInfo` entry in a `GetServiceTopicsResponse`, the uDiscovery Service *MUST* set `ServiceTopicInfo.ttl` to the whole-second floor of its remaining finite metadata validity at response creation without extending any known source or replication deadline (and without turning a local cache residence cap into metadata validity), refreshing from upstream within the remaining call budget when less than one whole second remains or failing the affected lookup with `UCode.Unavailable` while time remains (never emitting `0`, rounding up, or silently omitting a live visible match).
+--
+
+[[dsn-discovery-recursive-merge-precedence]]
+[.specitem,oft-sid="dsn~discovery-recursive-merge-precedence~1",oft-title="Merged query responses emit one record per UUri by provenance precedence",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+When merging unexpired matches across sources for a `FindServices()` or `GetServiceTopics()` response, the uDiscovery Service *MUST* emit at most one entry per unique full `UUri`, keeping the winning record as an indivisible unit (metadata, permissions, and lifetime together) in strict provenance order: (1) live locally authored authoritative data, (2) live child-replicated source data on its authoritative child branch, and (3) a fresh parent response from the current lookup ahead of any surviving older parent-cached copy from that parent (breaking same-source ties by latest authoritative update and equal-rank distinct-branch ties by stable deployment priority; expired records never win).
+--
+
+NOTE: *Nonconforming zero-TTL response and late parent replies (informative edge cases).* A conforming parent responder copies the positive request `UAttributes.ttl` (xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-server-response-ttl[`RpcServer` response `ttl`]); this specification never authorizes emitting `UAttributes.ttl = 0` on an RPC response. If a nonconforming parent response carrying `UAttributes.ttl = 0` is independently accepted at transport reception, `UAttributes.ttl` contributes no residence cap of its own and only a positive `ServiceTopicInfo.ttl` bounds caching. Separately, a parent response arriving after the original caller has already received a reply or timed out never emits a second RPC response or reopens the call; as an optional local choice, the receiving instance can either discard that late reply or—if the message is not expired and still has positive remaining bounds—cache its entries under their unchanged absolute bounds without overwriting fresher data.
+
+.Cache bounds, sub-second re-export, deadline budget, and provenance conflicts (informative example)
+====
+* *Delayed response, `UAttributes.ttl` tighter:* a parent `GetServiceTopics()` response created at `t = 0` carries `UAttributes.ttl = 500 ms` and `ServiceTopicInfo.ttl = 60 s`, and arrives at `t = 400 ms`. Residence ends at `t = 500 ms` (`100 ms` left) while metadata ends at `t = 60000 ms`; the cached entry is usable only while `now < 500 ms`.
+* *Delayed response, `ServiceTopicInfo.ttl` tighter:* a response created at `t = 0` carries `UAttributes.ttl = 90000 ms` and `ServiceTopicInfo.ttl = 60 s`, and arrives at `t = 400 ms`. Metadata ends at `t = 60000 ms` (`59.6 s` left), which governs ahead of the `90000 ms` residence cap.
+* *Delayed response, aligned timers:* a response created at `t = 0` carries `UAttributes.ttl = 2000 ms` and `ServiceTopicInfo.ttl = 2 s`, and arrives at `t = 600 ms`. Both residence and metadata end at `t = 2000 ms` (`1400 ms` left); re-exporting at `t = 600 ms` encodes `floor(1.4) = 1 s`.
+* *Indefinite metadata (`ServiceTopicInfo.ttl = 0`):* a response created at `t = 0` carries `UAttributes.ttl = 30000 ms` and `ServiceTopicInfo.ttl = 0`. Local cache residence ends at `t = 30000 ms`; re-export while resident encodes `ServiceTopicInfo.ttl = 0`.
+* *Sub-second finite remainder on wildcard re-export:* a wildcard query matches two visible topics: `T1` (`45 s` remaining) and `T2` (created at `t = 0` with `ServiceTopicInfo.ttl = 1 s`, received at `t = 300 ms`, so `0.7 s` remains and `floor(0.7) = 0`). The service attempts to refresh `T2` within the remaining call budget; if no representable `>= 1 s` copy is obtained, the whole lookup fails with `UCode.Unavailable` while time remains (or `UCode.DeadlineExceeded` on timeout)—never emitting `ttl = 0` for `T2` and never returning `[T1]` alone.
+* *Outbound budget cutoffs:* with `0.4 ms` remaining before forwarding, `B = floor(0.4) = 0 < 1`, so the child sends no parent RPC and the original deadline governs (`UCode.DeadlineExceeded`). With `1.9 ms` remaining, `B = floor(1.9) = 1`, so the child forwards with outbound timeout `1 ms`.
+* *Provenance conflict 1 (local authoritative vs lagging parent):* local `uLDS` holds locally authored `up://ecu1/8123/1/2/8000` (`permission_level = 2`, remaining `120 s`). Parent `uDDS` returns a lagging copy (`permission_level = 1`, `300 s`). Local authoritative data wins as a unit (`permission_level = 2`, `120 s`).
+* *Provenance conflict 2 (fresh parent vs surviving parent-cached copy):* `uLDS` holds a still-valid parent-cached copy of remote `up://ecu2/8123/1/2/8000` (`permission_level = 1`, `60 s` left). A fresh recursive response from `uDDS` returns `up://ecu2/8123/1/2/8000` with `permission_level = 3` and `ttl = 180 s`. The fresh parent response supersedes the stale parent-cached copy as an atomic unit (`permission_level = 3`, `180 s`), and stage-4 visibility checks the caller against `permission_level = 3` without falling back to the superseded copy.
+====
 
 [#recursive-search-central]
-.Recursive Search to Central
+.Recursive Search from uLDS through uDDS to uCDS (informative example)
 ====
 [mermaid]
 ifdef::env-github[[source,mermaid]]
 ----
 sequenceDiagram
 
-Client ->> Local-uDiscovery: FindServices()
-Local-uDiscovery ->> Domain-uDiscovery: FindServices()
-Domain-uDiscovery ->> Central-uDiscovery: FindServices()
-Central-uDiscovery -->> Domain-uDiscovery: FindServicesResponse
-Domain-uDiscovery -->> Local-uDiscovery: FindServicesResponse
-Local-uDiscovery -->> Client: FindServicesResponse
+Client ->> uLDS: FindServices()
+uLDS ->> uDDS: FindServices()
+uDDS ->> uCDS: FindServices()
+uCDS -->> uDDS: FindServicesResponse
+uDDS -->> uLDS: FindServicesResponse
+uLDS -->> Client: FindServicesResponse
 ----
 ====
 
-
 == Replication API
 
-
+[[udiscovery-setservicetopics]]
 === SetServiceTopics()
 
 `SetServiceTopics()` adds, updates, or removes `ServiceTopicInfo` entries along branches of the uDiscovery tree.
-`SetServiceTopicsRequest` carries a repeated list of `ServiceTopicInfo` records (`topics`) and an optional batch `ttl` (in *seconds*, measured from the moment `SetServiceTopics()` is invoked on the receiving instance per {replicator-proto-ref}; when that lifetime expires, the receiving service flushes the replicated entries).
-Success returns the empty `SetServiceTopicsResponse`; errors are reported through the RPC status (`UCode`).
-The comment in {replicator-proto-ref} describes the API as internal and not accessible to client uEntities, and lists only `INVALID_ARGUMENT` and `PERMISSION_DENIED`; this specification makes two authoritative refinements over those non-normative comments: the <<dsn-discovery-setservicetopic-grant-deployment-entities,deployment-entity grant>> allows authorized deployment entities such as a software manager to call it, and `+dsn~discovery-setservicetopic-error-notfound~2+` requires `UCode.NotFound` when a removal (`ttl = 0`) names a topic that is not present.
-Permission to call is separate from client stubs: language libraries ship no client stub for this API in either case.
+`SetServiceTopicsRequest` carries a repeated list of `ServiceTopicInfo` records (`topics`) and an optional batch `ttl` (in whole *seconds*, measured from invocation on the receiving instance per {replicator-proto-ref}).
+Success returns the empty `SetServiceTopicsResponse` (a conforming Protobuf provider sends a present zero-byte payload per xref:../../../basics/error_model.adoc#dsn-service-error-model-success-payload[provider success payload]); errors are reported through the RPC status (`UCode`).
+Two authoritative refinements extend the brief commentary in {replicator-proto-ref}: <<dsn-discovery-setservicetopic-grant-deployment-entities,authorized deployment entities>> (such as a software manager) can be granted access, and <<dsn-discovery-setservicetopic-error-notfound,absent-topic NotFound>> returns `UCode.NotFound` when an explicit removal (`ttl = 0`) names any absent topic.
+Permission to call is separate from client stubs: Language Libraries ship no client stub for this API in either case.
 
-*Interaction between batch `SetServiceTopicsRequest.ttl` and per-entry `ServiceTopicInfo.ttl`:*
-`SetServiceTopicsRequest.ttl` controls the operation mode and batch replication lifetime, while each `ServiceTopicInfo.ttl` (in seconds, `0` = no metadata expiry) carries that entry's metadata validity:
+==== Governing rules (client-stub ban, caller batching, receiver retention, and error precedence)
 
-* When `SetServiceTopicsRequest.ttl = 0`, the request is a *removal* for every listed topic regardless of each entry's `ServiceTopicInfo.ttl`.
-* When `SetServiceTopicsRequest.ttl` is positive or omitted (add/update), the receiving service retains and serves each entry for the *shorter* of the positive batch `SetServiceTopicsRequest.ttl` and that entry's positive `ServiceTopicInfo.ttl` (measured from invocation; an omitted batch `ttl` or `ServiceTopicInfo.ttl = 0` imposes no expiry of its own, and when both are omitted/`0`, the entry lives indefinitely). When an entry's effective lifetime expires, the service flushes it.
-
-*Check order and mixed-batch atomicity (illustrative implementation policy):*
-The three status items each fix the code for one failing condition; they set no precedence among simultaneous failures and require no rollback. One possible implementation policy checks caller authorization first (`UCode.PermissionDenied`), then validates every `UUri` in `topics` (`UCode.InvalidArgument`), and for removal (`ttl = 0`) verifies that every listed topic exists (`UCode.NotFound`), evaluating the batch atomically so that a failing request leaves existing cached entries unchanged. No normative precedence or rollback follows from the status items.
-
-.`SetServiceTopics()` `ttl` modes and failure codes
-[cols="2,3",options="header"]
-|===
-| Input or condition | Effect or error status
-
-| Positive `SetServiceTopicsRequest.ttl` (seconds from invocation)
-| Adds or updates metadata; each entry is flushed when the shorter of batch `ttl` and positive `ServiceTopicInfo.ttl` expires.
-
-| Omitted `SetServiceTopicsRequest.ttl`
-| Adds or updates metadata with no batch expiry (each entry still honors its own positive `ServiceTopicInfo.ttl`, or lives indefinitely if `ServiceTopicInfo.ttl = 0`).
-
-| `SetServiceTopicsRequest.ttl = 0`
-| Removes the listed topic entries. If a listed topic is absent, the service returns `UCode.NotFound`; whether other entries are removed is implementation policy (the illustrative policy above removes none).
-
-| Any invalid `UUri` in `topics`
-| Returns `UCode.InvalidArgument`.
-
-| Caller neither an upstream-order uDiscovery service (local -> domain -> central) nor an authorized deployment entity
-| Returns `UCode.PermissionDenied`.
-|===
-
-.Mixed removal batch (one present topic and one absent topic)
-====
-The cache holds topic A (`up://ecu1/1234/1/2/8000`) and does not hold topic B (`up://ecu1/1234/1/2/8001`).
-An authorized caller invokes `SetServiceTopics(topics: [A, B], ttl: 0)`.
-Because topic B is absent, the service returns `UCode.NotFound` (per `+dsn~discovery-setservicetopic-error-notfound~2+`, which governs over the shorter error list in the {replicator-proto-ref} comment). Under this example's atomic batch policy, the service also leaves the cache unchanged: topic A remains cached. The status item alone does not fix the fate of topic A.
-====
-
-
-[.specitem,oft-sid="dsn~discovery-replicator-no-language-library-client~1",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
+[[dsn-discovery-replicator-no-language-library-client]]
+[.specitem,oft-sid="dsn~discovery-replicator-no-language-library-client~1",oft-title="Language Libraries do not implement a replicator client stub",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
 xref:../../../languages.adoc[uProtocol Language Libraries] *MUST NOT* implement the client-side of the {replicator-proto-ref} API.
 --
 
-[.specitem,oft-sid="dsn~discovery-setservicetopic-update~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-setservicetopic-update]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-update~3",oft-title="Caller groups finite-validity add/update entries by common positive batch TTL",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-To replicate new or updated `UServiceTopic` metadata that has a finite validity duration, the authorized `SetServiceTopics()` caller (a replicating uDiscovery service instance or other authorized caller) *MUST* set the `ttl` value in `SetServiceTopicsRequest` to the duration the metadata is valid for.
---
-
-[.specitem,oft-sid="dsn~discovery-setservicetopic-update-forever~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
---
-To replicate new or updated `UServiceTopic` metadata that is valid forever, the authorized `SetServiceTopics()` caller (a replicating uDiscovery service instance or other authorized caller) *MUST* omit the `ttl` value from `SetServiceTopicsRequest` to indicate the metadata is valid forever.
+To replicate new or updated `UServiceTopic` metadata that has a finite batch validity duration, the authorized `SetServiceTopics()` caller (a replicating uDiscovery service instance or other authorized caller) *MUST* group entries sharing that common positive whole-second batch lifetime into a `SetServiceTopicsRequest` whose `ttl` is set to that positive duration (decreasing remaining validity on onward replication without extending known bounds, and without mixing entries intended for a different batch lifetime, unlimited batch lifetime, or removal).
 --
 
-[.specitem,oft-sid="dsn~discovery-setservicetopic-remove~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-setservicetopic-update-forever]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-update-forever~2",oft-title="Caller groups unlimited-batch-validity entries into a request omitting batch TTL",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+To replicate new or updated `UServiceTopic` metadata with unlimited batch validity, the authorized `SetServiceTopics()` caller (a replicating uDiscovery service instance or other authorized caller) *MUST* group those entries into a separate `SetServiceTopicsRequest` that omits the `ttl` field (setting `ServiceTopicInfo.ttl = 0` for entries with no metadata expiry, and without mixing finite-batch entries or removals).
+--
+
+[[dsn-discovery-setservicetopic-remove]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-remove~2",oft-title="Caller sets explicit batch TTL 0 to replicate topic removal",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 To replicate removal of `UServiceTopic` metadata, the authorized `SetServiceTopics()` caller (a replicating uDiscovery service instance or other authorized caller) *MUST* set the `ttl` value in `SetServiceTopicsRequest` to 0.
 --
 
-[.specitem,oft-sid="dsn~discovery-setservicetopic-error-invalid~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-setservicetopic-receiver-retention]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-receiver-retention~1",oft-title="Receiver retains add/update entries until earliest positive batch or entry lifetime",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When handling a `SetServiceTopics()` request, the uDiscovery Service *MUST* return `UCode.InvalidArgument` if the passed in URI is not a valid xref:../../../basics/uri.adoc[uProtocol URI].
+For an accepted add/update `SetServiceTopics()` request (`SetServiceTopicsRequest.ttl` omitted or positive), the receiving uDiscovery Service *MUST* retain each entry measured in seconds from invocation on the receiving instance until the earliest positive lifetime among the batch `SetServiceTopicsRequest.ttl` and that entry's `ServiceTopicInfo.ttl`, flushing the entry upon expiry unless superseded or removed earlier (an entry has no expiry only when the batch `ttl` field is absent and `ServiceTopicInfo.ttl` is `0`).
 --
-  
-[.specitem,oft-sid="dsn~discovery-setservicetopic-error-permission~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+
+[[dsn-discovery-setservicetopic-receiver-remove]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-receiver-remove~1",oft-title="Receiver immediately removes all listed topics when explicit batch TTL is 0",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When handling a `SetServiceTopics()` request, the uDiscovery Service *MUST* return `UCode.PermissionDenied` if the caller is neither a uDiscovery service in the correct recursive order (i.e. local, then domain, then central) nor a deployment-specific uEntity granted access under `+dsn~discovery-setservicetopic-grant-deployment-entities~1+`.
+For an accepted `SetServiceTopics()` request with explicit `SetServiceTopicsRequest.ttl = 0`, the receiving uDiscovery Service *MUST* immediately remove each listed topic regardless of its `ServiceTopicInfo.ttl`.
 --
 
 [[dsn-discovery-setservicetopic-grant-deployment-entities]]
-[.specitem,oft-sid="dsn~discovery-setservicetopic-grant-deployment-entities~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-grant-deployment-entities~1",oft-title="uDiscovery service may grant SetServiceTopics access to deployment-specific uEntities",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 For `SetServiceTopics()`, the uDiscovery Service *MAY* grant access to deployment-specific uEntities such as a software manager that installs or removes uEntities.
 --
 
-[.specitem,oft-sid="dsn~discovery-setservicetopic-error-notfound~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-setservicetopic-error-precedence]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-error-precedence~1",oft-title="SetServiceTopics evaluates authorization and URI validation before removal existence",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When handling a `SetServiceTopics()` request, the uDiscovery Service *MUST* return `UCode.NotFound` if no topic matching the URI was found when the `UServiceTopic` is being removed (i.e. `ttl=0`).
+When handling a `SetServiceTopics()` request with multiple applicable failure conditions, the uDiscovery Service *MUST* evaluate caller authorization (`UCode.PermissionDenied`) and URI validation across all entries in `topics` (`UCode.InvalidArgument`) before checking removal-target existence (`UCode.NotFound`), returning a single `UCode` (either `UCode.PermissionDenied` or `UCode.InvalidArgument` conforms when both apply simultaneously).
 --
 
-.Replication started by a trusted OTA uEntity
+[[dsn-discovery-setservicetopic-error-no-mutation]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-error-no-mutation~1",oft-title="SetServiceTopics performs no mutation when authorization or URI validation fails",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+When handling any `SetServiceTopics()` request whose caller is unauthorized under `+dsn~discovery-setservicetopic-error-permission~3+` or in which any entry in `SetServiceTopicsRequest.topics` carries an invalid `UUri` under `+dsn~discovery-setservicetopic-error-invalid~3+` (whether one or multiple failure conditions apply), the uDiscovery Service *MUST NOT* mutate its store.
+--
+
+[[dsn-discovery-setservicetopic-error-invalid]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-error-invalid~3",oft-title="SetServiceTopics returns InvalidArgument when any entry in topics has an invalid UUri",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+Subject to `+dsn~discovery-setservicetopic-error-precedence~1+`, when handling a `SetServiceTopics()` request, the uDiscovery Service *MUST* return `UCode.InvalidArgument` if any entry in `SetServiceTopicsRequest.topics` carries a `topic` URI that is not a valid xref:../../../basics/uri.adoc[uProtocol URI].
+--
+
+[[dsn-discovery-setservicetopic-error-permission]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-error-permission~3",oft-title="SetServiceTopics returns PermissionDenied for unauthorized callers",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+Subject to `+dsn~discovery-setservicetopic-error-precedence~1+`, when handling a `SetServiceTopics()` request, the uDiscovery Service *MUST* return `UCode.PermissionDenied` if the caller is neither a uDiscovery service in the correct child-to-parent order (local -> domain -> central) nor a deployment-specific uEntity granted access under `+dsn~discovery-setservicetopic-grant-deployment-entities~1+`.
+--
+
+[[dsn-discovery-setservicetopic-error-notfound]]
+[.specitem,oft-sid="dsn~discovery-setservicetopic-error-notfound~3",oft-title="SetServiceTopics returns NotFound when any listed removal topic is absent",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+Subject to `+dsn~discovery-setservicetopic-error-precedence~1+`, when handling an authorized, valid `SetServiceTopics()` removal request (explicit `SetServiceTopicsRequest.ttl = 0`), the uDiscovery Service *MUST* return `UCode.NotFound` if any topic listed in `SetServiceTopicsRequest.topics` is absent from the service's store.
+--
+
+NOTE: *Mixed-batch atomicity is implementation policy.* When an authorized, URI-valid removal batch contains both present and absent topics, `+dsn~discovery-setservicetopic-error-notfound~3+` requires `UCode.NotFound` but imposes no transactional rollback or obligation on unaffected siblings; validating the entire batch before mutating is an illustrative policy, not a protocol mandate. By contrast, `+dsn~discovery-setservicetopic-error-no-mutation~1+` forbids any mutation whenever authorization or URI validation fails, whether alone or in combination.
+
+.`SetServiceTopics()` modes and failure codes (informative navigation)
+[cols="2,3,2",options="header"]
+|===
+| Input or condition | Effect or error status | Governing owners
+
+| Positive `SetServiceTopicsRequest.ttl` (seconds from invocation)
+| Adds or updates entries; receiver retains each entry until the shorter of positive batch `ttl` and that entry's positive `ServiceTopicInfo.ttl` (measured from invocation), then flushes it.
+| <<dsn-discovery-setservicetopic-update,finite batch grouping>>, <<dsn-discovery-setservicetopic-receiver-retention,receiver retention>>
+
+| Absent (omitted) `SetServiceTopicsRequest.ttl`
+| Adds or updates entries with no batch expiry; each entry still honors its own positive `ServiceTopicInfo.ttl`. An entry has no expiry only when the batch `ttl` field is absent and `ServiceTopicInfo.ttl` is `0`.
+| <<dsn-discovery-setservicetopic-update-forever,unlimited batch grouping>>, <<dsn-discovery-setservicetopic-receiver-retention,receiver retention>>
+
+| Explicit `SetServiceTopicsRequest.ttl = 0`
+| On an accepted removal, immediately removes every listed topic regardless of its `ServiceTopicInfo.ttl`. If any listed topic is absent on an authorized, valid removal, returns `UCode.NotFound` (whether present siblings in that mixed batch are removed or retained is implementation policy).
+| <<dsn-discovery-setservicetopic-remove,caller removal ttl=0>>, <<dsn-discovery-setservicetopic-receiver-remove,receiver immediate removal>>, <<dsn-discovery-setservicetopic-error-notfound,absent-topic NotFound>>
+
+| Any invalid `UUri` in `topics` or unauthorized caller
+| Returns `UCode.InvalidArgument` or `UCode.PermissionDenied` (evaluated before removal existence so `NotFound` never leaks existence; either code conforms if both apply simultaneously) and performs no mutation.
+| <<dsn-discovery-setservicetopic-error-precedence,error precedence>>, <<dsn-discovery-setservicetopic-error-no-mutation,no mutation on invalid/unauthorized write>>, <<dsn-discovery-setservicetopic-error-invalid,invalid-URI error>>, <<dsn-discovery-setservicetopic-error-permission,unauthorized-caller error>>
+|===
+
+.Caller batch grouping versus receiver lifetime evaluation (informative example)
 ====
-A trusted OTA (_over-the-air_) uEntity installs or removes applications on a device and starts replication with `SetServiceTopics()` on the local instance. Each instance then forwards the update to its parent.
+* *Caller grouping across lifetimes:* an authorized caller replicating four changes—entries with `60 s` batch validity, entries with `90 s` batch validity, indefinite entries, and a removal—sends *four separate requests*:
+  . `SetServiceTopics(topics: [60 s entries], ttl: 60)`
+  . `SetServiceTopics(topics: [90 s entries], ttl: 90)`
+  . `SetServiceTopics(topics: [indefinite entries with ServiceTopicInfo.ttl = 0])` (`ttl` omitted)
+  . `SetServiceTopics(topics: [removed entries], ttl: 0)`
+* *Receiver expiry evaluation (measured from invocation):*
+  - Batch `ttl = 90`, entry `ServiceTopicInfo.ttl = 60` -> flushed at `60 s`.
+  - Batch `ttl = 90`, entry `ServiceTopicInfo.ttl = 0` -> flushed at `90 s` (positive batch cap still bounds an untimed entry).
+  - Batch `ttl` omitted, entry `ServiceTopicInfo.ttl = 60` -> flushed at `60 s`.
+  - Batch `ttl` omitted, entry `ServiceTopicInfo.ttl = 0` -> no expiry.
+  - Batch `ttl = 0`, entry `ServiceTopicInfo.ttl = 3600` -> removed immediately.
+====
+
+.Overlapping failures and mixed removal batch (informative example)
+====
+The cache holds topic A (`up://ecu1/8123/1/2/8000`) and does not hold topic B (`up://ecu1/8123/1/2/8001`).
+
+* *Unauthorized + invalid + missing removal:* an unauthorized caller invokes `SetServiceTopics(topics: [invalid_uri, B], ttl: 0)`. Under <<dsn-discovery-setservicetopic-error-precedence,error precedence>>, the service returns `UCode.PermissionDenied` or `UCode.InvalidArgument`—never `UCode.NotFound`—and performs no mutation.
+* *Authorized mixed removal `[A, B]`:* an authorized caller invokes `SetServiceTopics(topics: [A, B], ttl: 0)`. Because topic B is absent, the service returns `UCode.NotFound` (<<dsn-discovery-setservicetopic-error-notfound,absent-topic NotFound>>). Under an illustrative atomic-batch policy, the service validates all targets before mutating so topic A remains cached; the protocol status rule itself leaves the fate of A to implementation policy.
+====
+
+.Replication started by a trusted OTA uEntity (informative example)
+====
+A trusted OTA (_over-the-air_) uEntity installs or removes applications on a device and starts replication with `SetServiceTopics()` on `uLDS`. Each instance then forwards the update upward to its parent.
 
 .Replication API Design
 [#udiscovery-replication-design]
@@ -293,109 +396,134 @@ ifdef::env-github[[source,mermaid]]
 ----
 sequenceDiagram
 
-OTAClient ->> Local-uDiscovery: SetServiceTopics()
-Local-uDiscovery -->> OTAClient: SetServiceTopicsResponse
+OTAClient ->> uLDS: SetServiceTopics()
+uLDS -->> OTAClient: SetServiceTopicsResponse
 
-Local-uDiscovery ->> Domain-uDiscovery: SetServiceTopics()
-Domain-uDiscovery -->> Local-uDiscovery: SetServiceTopicsResponse
+uLDS ->> uDDS: SetServiceTopics()
+uDDS -->> uLDS: SetServiceTopicsResponse
 
-Domain-uDiscovery ->> Central-uDiscovery: SetServiceTopics()
-Central-uDiscovery -->> Domain-uDiscovery: SetServiceTopicsResponse
+uDDS ->> uCDS: SetServiceTopics()
+uCDS -->> uDDS: SetServiceTopicsResponse
 ----
 ====
 
-
+[[udiscovery-data-reconciliation]]
 == Data reconciliation
 
-Domain and central uDiscovery caches can drift out of sync with their children.
-Reconciliation flows in one direction, from child node to parent node.
-A domain or central instance fetches its child's current metadata with {client-proto-ref} and propagates changes toward the root with {replicator-proto-ref}. The deployment configures how often reconciliation runs.
+Domain (`uDDS`) and central (`uCDS`) uDiscovery caches can drift out of sync with their children.
+Reconciliation flows in one direction, from child node to parent node: a reconciling parent fetches its child's metadata with {client-proto-ref} and propagates updates toward the root with {replicator-proto-ref}.
+Because `GetServiceTopicsResponse` carries no wire completeness marker, destructive replacement or flushing requires the reconciling instance's authorization context to establish complete read visibility over the queried child scope; an ordinary filtered public response supplies no evidence that an omitted entry was deleted.
 
-.Reconciliation outcomes
-[cols="2,2,3",options="header"]
-|===
-| Fetch result | Logging action | Cache action
-
-| `GetServiceTopics()` succeeds
-| No error logged.
-| Replace the entire cached entry set obtained from the queried child that matches the queried `UUri` with the fetched entries (removing any previously cached matching entries from that child absent from the reply; entries from other children and entries outside the queried pattern stay).
-
-| `GetServiceTopics()` returns `UCode.NotFound`
-| Log the error (`+dsn~discovery-data-reconciliation-failure-logged~1+`).
-| Flush all cached entries obtained from the queried child that match the queried `UUri` (`+dsn~discovery-data-reconciliation-not-found~2+`). Entries from other children, and entries outside the queried pattern, stay.
-
-| Any other reconciliation failure (e.g. `Unavailable`, `DeadlineExceeded`, `PermissionDenied`)
-| Log the error (`+dsn~discovery-data-reconciliation-failure-logged~1+`).
-| Keep using the current unexpired cached data (`+dsn~discovery-data-reconciliation-failure-keeps-cache~1+`).
-|===
-
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-child~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-data-reconciliation-child]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-child~2",oft-title="Child uDiscovery nodes re-sync with parent on change",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 Child uDiscovery service nodes *MUST* re-sync with their parent node when there is a change (reset, add/remove of information, etc.).
 --
 
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-one-direction~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-data-reconciliation-one-direction]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-one-direction~1",oft-title="Data reconciliation runs strictly from child to parent",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 Each uDiscovery service instance *MUST* perform data reconciliation only in one direction, from the child node to the parent node.
 --
 
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-provided~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-data-reconciliation-provided]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-provided~1",oft-title="Domain and central instances provide data reconciliation",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 Domain and central uDiscovery service instances *MUST* provide an implementation of data reconciliation.
 --
 
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-client-api~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-data-reconciliation-client-api]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-client-api~1",oft-title="Data reconciliation uses uDiscovery client APIs to query children",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 Domain and central uDiscovery service instances *MUST* use the APIs of {client-proto-ref} for the data reconciliation implementation that `+dsn~discovery-data-reconciliation-provided~1+` requires.
 --
 
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-replicator-api~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-data-reconciliation-replicator-api]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-replicator-api~1",oft-title="Data reconciliation uses replicator APIs to propagate updates",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 Domain and central uDiscovery service instances *MUST* use the APIs of {replicator-proto-ref} for the data reconciliation implementation that `+dsn~discovery-data-reconciliation-provided~1+` requires.
 --
 
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-frequency~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-data-reconciliation-frequency]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-frequency~2",oft-title="Data reconciliation frequency is customizable by deployment",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 Domain and central instances *MUST* make the frequency of the data reconciliation that `+dsn~discovery-data-reconciliation-provided~1+` requires them to provide customizable, so the deployment can adjust the frequency based on the deployment needs.
 --
 
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-data~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-data-reconciliation-full-scope]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-full-scope~1",oft-title="Destructive reconciliation requires assured full-scope read visibility",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When a reconciliation `GetServiceTopics()` call to a child succeeds, the reconciling uDiscovery Service instance *MUST* replace the entire cached entry set obtained from that queried child that matches the queried `UUri` with the fetched data (removing any previously cached matching entries from that child absent from the response, while leaving entries from other children and entries outside the queried `UUri` untouched).
---
-
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-not-found~2",oft-needs="impl,utest",oft-tags="uDiscovery"]
---
-The uDiscovery Service *MUST* flush the cached entries that it obtained from the queried child and that match the queried `UUri` if that child's `GetServiceTopics()` returns `UCode.NotFound`, which indicates that the information is no longer present at that child.
+Before treating a reconciliation `GetServiceTopics()` response from a child as an authoritative replacement or flush snapshot, the reconciling uDiscovery Service instance *MUST* establish through its reconciliation authorization context that it holds complete read visibility over the queried child's matching scope, treating any attempt without assured full-scope visibility as a reconciliation failure (logging the error under `+dsn~discovery-data-reconciliation-failure-logged~1+` and retaining unexpired cached data under `+dsn~discovery-data-reconciliation-failure-keeps-cache~2+`).
 --
 
-.Partial wildcard refresh versus complete miss across two children
-====
-The domain instance caches four entries:
+[[dsn-discovery-data-reconciliation-data]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-data~3",oft-title="Full-scope reconciliation success replaces only the queried child's matching cached set",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+When a reconciliation `GetServiceTopics()` call to a child completes successfully with assured full-scope visibility under `+dsn~discovery-data-reconciliation-full-scope~1+`, the reconciling uDiscovery Service instance *MUST* replace the entire cached entry set obtained from that queried child that matches the queried `UUri` with the fetched entries (removing previously cached matching entries from that child absent from the response, while leaving entries from other children and entries outside the queried `UUri` untouched; ordinary serving continues to enforce caller visibility under `+dsn~discovery-query-visibility-filtering~1+`).
+--
 
-* from `ecu1`: A (`up://ecu1/1234/1/2/8000`), B (`up://ecu1/1234/1/2/8001`), and unrelated C (`up://ecu1/5678/1/1/8000`);
-* from `ecu2`: D (`up://ecu2/1234/1/2/8000`).
+[[dsn-discovery-data-reconciliation-not-found]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-not-found~3",oft-title="Full-scope reconciliation NotFound flushes only the queried child's matching cached set",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+When a reconciliation `GetServiceTopics()` call to a child completes with `UCode.NotFound` under assured full-scope visibility per `+dsn~discovery-data-reconciliation-full-scope~1+`, the reconciling uDiscovery Service instance *MUST* flush the cached entries obtained from that queried child that match the queried `UUri`, leaving entries from other children and entries outside the queried `UUri` untouched.
+--
 
-Reconciling service `1234` on `ecu1`, the domain instance calls `GetServiceTopics(up://ecu1/1234/1/2/FFFF)`. The replacement set is entries A and B (all entries from `ecu1` matching the queried URI):
-
-* *Successful refresh returning `[A]` only:* entries A and B are replaced with `[A]` — A is updated with its new metadata and TTL, B disappears from the cache, and unrelated C (outside the queried URI) and D (from `ecu2`) survive untouched.
-* *Complete miss (`UCode.NotFound`):* entries A and B are flushed and the `NotFound` error is logged; C and D survive untouched.
-* *Transient failure (e.g. `Unavailable`):* the error is logged and unexpired A and B stay cached until a later reconciliation or normal TTL expiry removes them (TTL expiry still flushes expired entries independently).
-====
-
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-failure-logged~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-data-reconciliation-failure-logged]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-failure-logged~1",oft-title="Reconciliation failures are logged",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
 If a data reconciliation fails (including when `GetServiceTopics()` returns `UCode.NotFound` as well as any other non-`Ok` failure), the uDiscovery service instance that performs that reconciliation *MUST* log the error.
 --
 
-[.specitem,oft-sid="dsn~discovery-data-reconciliation-failure-keeps-cache~1",oft-needs="impl,utest",oft-tags="uDiscovery"]
+[[dsn-discovery-data-reconciliation-failure-keeps-cache]]
+[.specitem,oft-sid="dsn~discovery-data-reconciliation-failure-keeps-cache~2",oft-title="Reconciliation failure retains unexpired cached data except on full-scope NotFound flush",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-If a data reconciliation fails, the uDiscovery service instance that performs that reconciliation *MUST* continue to use its current cached data. This does not apply to the cached data that `+dsn~discovery-data-reconciliation-not-found~2+` requires to be flushed when `GetServiceTopics()` returns `UCode.NotFound`.
+If a data reconciliation fails (including a reconciliation `GetServiceTopics()` call that returns `UCode.NotFound` without assured full-scope visibility under `+dsn~discovery-data-reconciliation-full-scope~1+`), the uDiscovery service instance that performs that reconciliation *MUST* continue to use its current unexpired cached data. This does not apply to the matching cached entries from the queried child that `+dsn~discovery-data-reconciliation-not-found~3+` requires to be flushed when `GetServiceTopics()` returns `UCode.NotFound` under assured full-scope visibility.
 --
 
-.A domain instance reconciling with a local instance
+.Reconciliation outcomes (informative navigation)
+[cols="2,2,3,2",options="header"]
+|===
+| Fetch result and visibility context | Logging action | Cache action | Governing owners
+
+| `GetServiceTopics()` succeeds with assured full-scope visibility
+| No error logged.
+| Replace the cached entry set obtained from the queried child matching the queried `UUri` with the fetched entries; entries from other children and outside the pattern stay. Serving always rechecks caller visibility.
+| <<dsn-discovery-data-reconciliation-full-scope,full-scope visibility requirement>>, <<dsn-discovery-data-reconciliation-data,full-scope cache replacement>>
+
+| `GetServiceTopics()` returns `UCode.NotFound` with assured full-scope visibility
+| Log the error.
+| Flush all cached entries obtained from the queried child matching the queried `UUri`; entries from other children and outside the pattern stay.
+| <<dsn-discovery-data-reconciliation-full-scope,full-scope visibility requirement>>, <<dsn-discovery-data-reconciliation-not-found,full-scope NotFound flush>>, <<dsn-discovery-data-reconciliation-failure-logged,reconciliation failure logging>>
+
+| Full-scope visibility cannot be assured (for example, an ordinary filtered public query)
+| Log the error (treated as reconciliation failure).
+| Retain unexpired cached data without inferring deletion from omitted entries; serving continues to enforce per-caller visibility.
+| <<dsn-discovery-data-reconciliation-full-scope,full-scope visibility requirement>>, <<dsn-discovery-data-reconciliation-failure-logged,reconciliation failure logging>>, <<dsn-discovery-data-reconciliation-failure-keeps-cache,failure retains unexpired cache>>
+
+| Any other reconciliation failure (e.g. `Unavailable`, `DeadlineExceeded`, `PermissionDenied`)
+| Log the error.
+| Retain current unexpired cached data until a later reconciliation or normal TTL expiry.
+| <<dsn-discovery-data-reconciliation-failure-logged,reconciliation failure logging>>, <<dsn-discovery-data-reconciliation-failure-keeps-cache,failure retains unexpired cache>>
+|===
+
+.Genuine removal versus visibility loss across two children (informative example)
 ====
-The domain instance fetches the local instance's topics, compares them with its cache in `ReconcileData()`, and propagates the change to the central instance.
+`uDDS` caches four entries:
+
+* from `ecu1`: A (`up://ecu1/8123/1/2/8000`), B (`up://ecu1/8123/1/2/8001`), and unrelated C (`up://ecu1/8456/1/1/8000`);
+* from `ecu2`: D (`up://ecu2/8123/1/2/8000`).
+
+Reconciling vendor service `0x8123` on `ecu1`, `uDDS` calls `GetServiceTopics(up://ecu1/8123/1/2/FFFF)`. The target scope is `{A, B}`:
+
+* *Genuine removal of B (full-scope visibility assured, `[A]` returned):* `{A, B}` is replaced with `[A]`—A updates with its new descriptor and TTL, B is deleted, and unrelated C (outside the pattern) and D (from `ecu2`) survive untouched.
+* *Visibility loss hiding B (full-scope visibility NOT assured):* even if an ordinary public call returns `[A]`, `uDDS` cannot establish complete read visibility over `{A, B}` and treats the refresh as failed—logging the error and keeping unexpired A and B cached (ordinary client queries still enforce per-caller visibility when serving), while C and D survive untouched.
+* *Complete miss (`UCode.NotFound` under assured full-scope visibility):* `{A, B}` is flushed and the `NotFound` error is logged; C and D survive untouched.
+* *Transient or permission failure (`Unavailable`, `DeadlineExceeded`, `PermissionDenied`):* the error is logged and unexpired A and B stay cached until a later reconciliation or normal TTL expiry; C and D survive untouched.
+====
+
+.A domain instance reconciling with a local instance (informative example)
+====
+`uDDS` fetches `uLDS`'s topics under its full-scope reconciliation context, compares them with its cache in `ReconcileData()`, and propagates changes upward to `uCDS`.
 
 .Reconciliation Example
 [#udiscovery-reconciliation]
@@ -404,17 +532,15 @@ ifdef::env-github[[source,mermaid]]
 ----
 sequenceDiagram
 
-participant Local-uDiscovery
-participant Domain-uDiscovery
-participant Central-uDiscovery
+participant uLDS
+participant uDDS
+participant uCDS
 
-Domain-uDiscovery ->> Local-uDiscovery: GetServiceTopics()
-Local-uDiscovery -->> Domain-uDiscovery: GetServiceTopicsResponse
-Domain-uDiscovery ->> Domain-uDiscovery: ReconcileData()
+uDDS ->> uLDS: GetServiceTopics()
+uLDS -->> uDDS: GetServiceTopicsResponse
+uDDS ->> uDDS: ReconcileData()
 
-Domain-uDiscovery ->> Central-uDiscovery: SetServiceTopics()
-Central-uDiscovery -->> Domain-uDiscovery: SetServiceTopicsResponse
+uDDS ->> uCDS: SetServiceTopics()
+uCDS -->> uDDS: SetServiceTopicsResponse
 ----
 ====
-
-

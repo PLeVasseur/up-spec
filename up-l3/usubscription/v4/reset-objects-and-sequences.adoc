@@ -19,7 +19,7 @@
 // SPDX-FileType: DOCUMENTATION
 // SPDX-License-Identifier: Apache-2.0
 
-This chapter specifies uSubscription v4's service-to-service `Reset()` operation, its fixed 5-minute remote timeout and retry policy, its shared data objects (`SubscriptionStatus`, `Expiration time`, `Sample period`, and `Subscription`), and end-to-end remote subscription sequences.
+This chapter specifies uSubscription v4's service-to-service `Reset()` operation, its fixed 5-minute timeout and retry policy for commands to a distinct peer, its shared data objects (`SubscriptionStatus`, `Expiration time`, `Sample period`, and `Subscription`), and end-to-end remote subscription sequences.
 
 Part of xref:README.adoc[uSubscription].
 
@@ -31,13 +31,27 @@ Part of xref:README.adoc[uSubscription].
 reset()
 ----
 
-`Reset()` (method ID `6`, empty request and response) is a private service-to-service API. Its _authorized caller_ is another uSubscription service, identified by a source `ue_type_id` of `0x0000`.
-Authorization is the first gate: every other caller receives `UCode.PermissionDenied`, and the denied call leaves subscription state, notification registrations and outgoing notifications untouched, because each phase below applies only to an authorized caller.
+`Reset()` (method ID `6`, empty request and response) is a private service-to-service API that one uSubscription service uses to make another forget everything it tracks.
+The service checks the caller first. Only an _authorized caller_ (defined below) gets past that check; every other caller receives `UCode.PermissionDenied`, and its call has no other effect (<<req-usubscription-v4-reset-denied-no-effect,denied Reset>>).
 An authorized `Reset()` executes in three ordered phases:
 
 . *Phase 1 — Subscription state:* Clear all local subscription state, remote subscription state, and associated persistent stores.
 . *Phase 2 — Notification registrations:* After Phase 1 completes, clear all `RegisterForNotifications()` registrations and their persistent stores.
-. *Phase 3 — Reset notifications:* After Phases 1 and 2 complete, iterate over every tracked client-topic subscription cleared in Phase 1 (regardless of whether its pre-reset status was `SUBSCRIBED`, `SUBSCRIBE_PENDING`, or tracked `UNSUBSCRIBED`) and send `Subscription` `Notification` messages with status `UNSUBSCRIBED`: one per cleared subscription to its pre-reset holder, and one per cleared subscription to each client that held a `RegisterForNotifications()` registration before the reset. The holder and observer duties are independent (no deduplication for dual-role clients), and `Reset()` uses these directed notifications rather than ordinary xref:topics-states-and-notifications.adoc#subscription-change-message-topic[change-topic `Publish`] messages.
+. *Phase 3 — Reset notifications:* After Phases 1 and 2 complete, iterate over every tracked client-topic subscription cleared in Phase 1 (regardless of whether its pre-reset status was `SUBSCRIBED`, `SUBSCRIBE_PENDING`, or tracked `UNSUBSCRIBED`) and send `Subscription` `Notification` messages with status `UNSUBSCRIBED`: one per cleared subscription to its pre-reset holder, and one per cleared subscription to each client that held a `RegisterForNotifications()` registration before the reset. The holder and observer duties are independent (no deduplication for dual-role clients).
+
+These directed messages are how `Reset()` reports. A reset is not an ordinary change, so the xref:topics-states-and-notifications.adoc#req-usubscription-v4-change-topic[change-topic rule] does not apply to it: no change-topic `Publish` is required for a cleared subscription, and none can stand in for a directed `Notification` (xref:topics-states-and-notifications.adoc#subscription-change-notifications[recipients by event cause]).
+
+[[def-usubscription-v4-reset-authorized-caller]]
+[.specitem,oft-sid="def~usubscription-v4-reset-authorized-caller~1",oft-title="Authorized Reset caller",oft-tags="uSubscription"]
+--
+An _authorized caller_ of `Reset()` is another uSubscription service, recognized by a source URI whose `ue_type_id` equals `0x0000`, at any authority and with any instance ID. Every other caller is unauthorized.
+--
+
+[[req-usubscription-v4-reset-denied-no-effect]]
+[.specitem,oft-sid="req~usubscription-v4-reset-denied-no-effect~1",oft-title="A denied Reset has no effect",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When uSubscription service receives a `Reset()` call from a caller that is not an <<def-usubscription-v4-reset-authorized-caller,authorized caller>>, uSubscription service *MUST NOT* let that call change its local or remote subscription state, its outstanding remote commands, its notification registrations or any associated persistent store, or cause any subscription change message.
+--
 
 [.specitem,oft-sid="req~usubscription-v4-reset-method_id~1",oft-needs="dsn,impl,utest",oft-tags="uSubscription"]
 --
@@ -109,7 +123,10 @@ Before the reset, client H holds two tracked subscriptions — T1 (in `SUBSCRIBE
 * to H as registered observer (2 sends): `(T1, H, UNSUBSCRIBED)` and `(T2, H, UNSUBSCRIBED)`;
 * to O as registered observer (2 sends): `(T1, H, UNSUBSCRIBED)` and `(T2, H, UNSUBSCRIBED)`.
 
-The holder and observer rules are separate duties and define no deduplication, so the service sends four messages addressed to H (two for T1 and two for T2) and two addressed to O. In a lossless run without hop-retry duplicates, H receives each `(T1, H, UNSUBSCRIBED)` and `(T2, H, UNSUBSCRIBED)` message twice; under xref:../../README.adoc[uP-L3 notification delivery], actual receipts remain subject to transport loss or hop-retry duplication. A denied `Reset()` from another source sends none of these messages.
+The holder and observer rules are separate duties and define no deduplication, so the service sends four messages addressed to H (two for T1 and two for T2) and two addressed to O. In a lossless run without hop-retry duplicates, H receives each `(T1, H, UNSUBSCRIBED)` and `(T2, H, UNSUBSCRIBED)` message twice; under xref:../../README.adoc[uP-L3 notification delivery], actual receipts remain subject to transport loss or hop-retry duplication.
+No change-topic `Publish` is required for either cleared subscription.
+
+If client H itself (`ue_type_id` `0x0080`, not `0x0000`) calls `Reset()` instead, the service returns `PermissionDenied`. Both subscriptions, both registrations and their persistent stores stay exactly as they were, any outstanding remote command keeps running, and no `Notification` or `Publish` results.
 ====
 
 .Reset operation
@@ -146,16 +163,21 @@ sequenceDiagram
 ----
 ====
 
+[#timeout-retry]
 == Timeout & Retry Logic
 
-Remote `Subscribe()` and `Unsubscribe()` operations run as RPCs between uSubscription services on different devices.
-Because cross-device links can drop or stall, v4 specifies a fixed 5-minute timeout for each remote request and indefinite retries on timeout until the underlying subscription logic no longer requires the command.
+[[_timeout_retry_logic]]
+Remote `Subscribe()` and `Unsubscribe()` operations run as RPCs from the local uSubscription service to a distinct peer: the uSubscription service at another authority, or a separate uSubscription instance that serves another transport domain on the same authority (xref:overview-and-subscriber.adoc#def-usubscription-v4-local-and-remote[classification]).
+A shared-instance cross-transport topic has no peer and therefore no remote command, timeout or retry.
+Because the link to a peer can drop or stall, v4 specifies a fixed 5-minute timeout for each remote request and indefinite retries on timeout until the underlying subscription logic no longer requires the command.
 
+[[req-usubscription-v4-remote-max-timeout]]
 [.specitem,oft-sid="req~usubscription-v4-remote-max-timeout~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
 uSubscription service *MUST* use a timeout of 5 minutes for remote `Subscribe()` requests.
 --
 
+[[req-usubscription-v4-remote-unsubscribe-timeout]]
 [.specitem,oft-sid="req~usubscription-v4-remote-unsubscribe-timeout~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
 uSubscription service *MUST* use a timeout of 5 minutes for remote `Unsubscribe()` requests.
@@ -184,14 +206,34 @@ Before the retry, C1 calls `Unsubscribe(T)`. The service no longer requires the 
 | Remote subscription not established; tracked clients remain `SUBSCRIBE_PENDING`.
 
 | Remote `Subscribe(T)`
-| Successful reply carrying `SUBSCRIBED` or `UNSUBSCRIBED` (refusal)
-| Retries stop (reply received).
-| `SUBSCRIBED` establishes the remote subscription; `UNSUBSCRIBED` leaves it not established while clients stay tracked (xref:overview-and-subscriber.adoc#_remote_subscriptions_and_change_notifications[remote outcomes]).
+| Current successful reply carrying `SUBSCRIBED`
+| Retries stop (the RPC is answered).
+| The remote subscription is established; tracked clients become `SUBSCRIBED` (xref:overview-and-subscriber.adoc#remote-replies[remote replies]).
 
 | Remote `Subscribe(T)`
-| Negative / failure status reply
+| Current successful reply carrying `UNSUBSCRIBED` (refusal)
+| Retries stop (the RPC is answered).
+| Not established; tracked clients become `UNSUBSCRIBED` and stay tracked. The next accepted `Subscribe(T)` sends a new request.
+
+| Remote `Subscribe(T)`
+| Current successful reply carrying `SUBSCRIBE_PENDING`
+| Retries stop (the RPC is answered; this is not a timeout).
+| Not established; tracked clients stay `SUBSCRIBE_PENDING`. No timer, poll or peer `Notification` completes this wait; the next accepted `Subscribe(T)` sends a fresh request, and cancellation, expiry or an authorized `Reset()` ends it.
+
+| Remote `Subscribe(T)`
+| Current successful reply carrying an inadmissible status or a different topic (malformed success)
+| Retries stop (the RPC is answered); the failure-status resend permission does not apply.
+| Not established; no status is applied (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-malformed-ignored[malformed reply]). The next accepted `Subscribe(T)` sends a fresh request.
+
+| Remote `Subscribe(T)`
+| Reply to a superseded attempt, or a duplicate reply
+| No effect on any ordinary retry decision of the current attempt (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-stale-reply-no-retry-change[retry unchanged]).
+| No status applied (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-stale-reply-ignored[no status applied]) and no establishment change (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-stale-reply-no-establishment-change[establishment unchanged]). While a client is tracked on an unordered peer, only the first qualifying matching-topic `SUBSCRIBED` reply to a superseded weaker attempt triggers one separate repair `Subscribe(T)` send (which becomes the current attempt and sets tracked pairs `SUBSCRIBE_PENDING`; xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-weaker-start-repair[weaker-start repair]); every other superseded reply, including duplicates, failures, malformed or mismatched echoes and inadmissible statuses, triggers no remote `Subscribe()` send for any topic (xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-nonqualifying-no-repair-send[no repair on a non-qualifying reply]). Separately, once no client is tracked and the latest remote `Unsubscribe(T)` has received positive confirmation, a late successful `SUBSCRIBED` reply (including a duplicate) on an unordered peer calls for a remote `Unsubscribe(T)`, never a repair `Subscribe()` (xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-start-repair[no-client withdrawal]).
+
+| Remote `Subscribe(T)`
+| First failure status reply to the current attempt
 | Not a timeout (timeout-retry rule does not apply); the service is permitted to send a new remote `Subscribe(T)` while a client remains tracked (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-failure-resend[optional resend]).
-| Remote subscription not established; tracked clients never become `SUBSCRIBED` from this reply.
+| Remote subscription not established; tracked clients never become `SUBSCRIBED` from this reply (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-failure-not-subscribed[failure handling]).
 
 | Remote `Subscribe(T)`
 | No client remains tracked for T (cancelled or expired)
@@ -216,7 +258,7 @@ Before the retry, C1 calls `Unsubscribe(T)`. The service no longer requires the 
 | Remote `Unsubscribe(T)`
 | Positive confirmation reply (empty `OK` `UnsubscribeResponse`)
 | Retries stop.
-| `UNSUBSCRIBE_PENDING` clears (confirmation complete).
+| `UNSUBSCRIBE_PENDING` clears (confirmation complete). If a later `Subscribe(T)` was already sent and the peer is not known to apply requests in send order, a fresh `Subscribe(T)` follows while clients remain tracked (xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-stop-repair[stale stop repair]).
 |===
 
 [#common-objects]
@@ -268,48 +310,74 @@ Expiration time defines when a subscription automatically expires. A `Subscribe(
 uSubscription service *MUST* represent expiration time parameters in its API according to the link:https://www.iso8601.com[ISO8601] definition for an instant in time.
 --
 
-[.specitem,oft-sid="dsn~usubscription-v4-subscription-expiration-granularity~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[[dsn-usubscription-v4-subscription-expiration-granularity]]
+[.specitem,oft-sid="dsn~usubscription-v4-subscription-expiration-granularity~2",oft-title="Expiration instants lie on the whole-millisecond grid",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-uSubscription service *MUST* represent expiration time parameters in its API with millisecond granularity.
+uSubscription service *MUST* represent expiration time parameters in its API as instants that lie exactly on the whole-millisecond grid.
 --
 
 The best data type for an expiration timestamp depends on the serialization technology. With protobuf, use the link:https://protobuf.dev/reference/protobuf/google.protobuf/#timestamp[well-known Timestamp type].
+That carrier can express finer instants than the API admits: a `Timestamp` lies on the millisecond grid only when its `nanos` field is divisible by `1000000`.
+
+[[req-usubscription-v4-subscribe-expiration-off-grid-rejected]]
+[.specitem,oft-sid="req~usubscription-v4-subscribe-expiration-off-grid-rejected~1",oft-title="An off-grid expiration returns InvalidArgument",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When a `Subscribe()` request carries an `expiration` that does not lie exactly on the whole-millisecond grid, uSubscription service *MUST* return a failure status message with {ucode_proto_ref} `InvalidArgument` (causing zero local or remote effects under xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-rejected-no-local-mutation[no local state change on rejection] and xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-rejected-no-remote-request[no remote send on rejection]).
+--
+
+The service never rounds an off-grid value, in either direction, and never treats it as omitted. Rounding could move the instant across the processing time and turn a past expiration into a valid one, or extend a lifetime the client did not ask for.
+A valid `expiration` is compared exactly with the instant at which the service processes the request: an earlier value is in the past, and an equal value is not. A subscription expires only once time exceeds its `expiration`.
+
+.Expiration values around the processing instant
+====
+The service processes four `Subscribe(T)` requests from client C, each at `12:00:00.123Z`.
+
+* `expiration: 12:00:00.122Z`: on the grid but in the past, so `InvalidArgument` (xref:overview-and-subscriber.adoc#req-usubscription-v4-past-subscription-expiration-status[past expiration]).
+* `expiration: 12:00:00.123Z`: equal to the processing instant, so not in the past. The request is accepted; the subscription expires as soon as time passes `12:00:00.123Z`.
+* `expiration: 12:00:00.124Z`: accepted.
+* `expiration: 12:00:00.123500Z` (`nanos` = `123500000`): not on the grid, so `InvalidArgument` (<<req-usubscription-v4-subscribe-expiration-off-grid-rejected,off-grid expiration>>). If C already held T, its record, status and attributes stay unchanged.
+====
 
 [#sample-period]
 === Sample period
 
 The `samplePeriod` attribute (an unsigned 32-bit integer in milliseconds) applies only to forwarding of xref:overview-and-subscriber.adoc#local-remote-subscriptions[remote topics] by device dispatchers (`uStreamer` instances), such as mobile or cloud clients subscribing to high-rate in-vehicle topics.
 
-.`samplePeriod` forwarding behavior
-[cols="2,3",options="header"]
+.`samplePeriod` forwarding behavior (informative; the linked rules govern)
+[cols="2,3,2",options="header"]
 |===
-| `samplePeriod` value | Forwarding `uStreamer` behavior
+| `samplePeriod` value | Forwarding `uStreamer` behavior | Strength
 
 | Omitted
 | Forwards at the publisher's rate without additional downsampling.
+| Required (<<req-usubscription-v4-sample-period-omitted-default,omitted period>>)
 
 | Longer than the publisher's period
-| Should forward at most one message per `samplePeriod` milliseconds.
-
-| Equal to the publisher's period
-| Forwards at the publisher's rate; the requested period already matches it.
+| Forwards at most one message per `samplePeriod` milliseconds.
+| Recommended (<<req-usubscription-v4-sample-period-remote-downsampling,downsampling>>)
 
 | Shorter than the publisher's period, including `0`
-| Should ignore the faster requested rate and forward at the publisher's rate.
+| Ignores the faster requested rate and forwards at the publisher's rate.
+| Recommended (<<req-usubscription-v4-sample-period-faster-than-publisher,faster than publisher>>)
+
+| Equal to the publisher's period
+| Forwarding at the publisher's rate already satisfies the request.
+| Illustrative only; no separate rule
 |===
 
 Both values are periods in milliseconds, so the comparison is between the requested period and the publisher's publication period, never between a period and a rate.
 
 .Forwarding against a 10 ms source
 ====
-A publisher sends every 10 ms.
+A publisher sends every 10 ms, and the forwarding uStreamer follows both recommendations.
 
-* `samplePeriod` omitted: every message is forwarded, one per 10 ms.
-* `5`: shorter than the source period, so the request is ignored and one message per 10 ms is forwarded.
-* `10`: equal, so one message per 10 ms is forwarded.
-* `20`: longer than the 10 ms source period, so the uStreamer should forward at most one message per 20 ms — for example, forwarding every second message satisfies this upper bound.
+* `samplePeriod` omitted: every message is forwarded, one per 10 ms. This outcome is required.
+* `5`: shorter than the source period, so the uStreamer ignores the request and forwards one message per 10 ms, as recommended.
+* `10`: equal, so forwarding every message, one per 10 ms, already satisfies the request.
+* `20`: longer than the 10 ms source period, so the uStreamer forwards at most one message per 20 ms, as recommended; forwarding every second message satisfies this upper bound.
 ====
 
+[[req-usubscription-v4-sample-period-faster-than-publisher]]
 [.specitem,oft-sid="req~usubscription-v4-sample-period-faster-than-publisher~1",oft-needs="impl,utest",oft-tags="uStreamer,uSubscription"]
 --
 If the desired sampling period is shorter than the original publisher's publication period (both in milliseconds), the forwarding `uStreamer` entity *SHOULD* forward the associated messages only at the publisher's publication rate, ignoring the shorter requested sampling period.
@@ -344,11 +412,13 @@ The uSubscription service *MUST* represent the sample period in uSubscription re
 The `samplePeriod` attribute in uSubscription messages *MUST* express the desired sampling period in milliseconds.
 --
 
+[[req-usubscription-v4-sample-period-omitted-default]]
 [.specitem,oft-sid="req~usubscription-v4-sample-period-omitted-default~1",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
 When the `samplePeriod` attribute is omitted on a remote topic subscription, the forwarding `uStreamer` *MUST* forward messages at the publisher's publication rate without additional downsampling.
 --
 
+[[req-usubscription-v4-sample-period-remote-downsampling]]
 [.specitem,oft-sid="req~usubscription-v4-sample-period-remote-downsampling~1",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
 When a `samplePeriod` attribute longer than the publisher's publication period (both in milliseconds) is specified on a remote topic subscription, the forwarding `uStreamer` *SHOULD* reduce the forwarding rate of messages sent between devices to at most one message per `samplePeriod` milliseconds.
@@ -412,7 +482,10 @@ All `:ZenohTransport` instances share one Zenoh network and all `:MQTT5Transport
 
 .Message flow for a local publisher and a remote subscriber
 ====
-The publisher is on __Authority A__ (Zenoh, authority `a`) and the subscriber on __Authority B__ (MQTT 5, authority `b`). The uStreamer already listens to the change topic `//a/0/1/4/8000` of Authority A.
+The publisher is on __Authority A__ (Zenoh, authority `a`) and the subscriber on __Authority B__ (MQTT 5, authority `b`).
+The first arrow, the uStreamer listening to Authority A's change topic `//a/0/1/4/8000`, is setup done before the trace starts.
+The change that matters is Authority A's `Publish` of `(//a/80/1/2/9A10, //b/0/1/4/0, SUBSCRIBED)`: Authority B's service now holds a subscription to a topic on A.
+On it, the uStreamer starts listening on leg A (Zenoh), where the publisher sends.
 
 [mermaid]
 ifdef::env-github[[source,mermaid]]
@@ -438,6 +511,7 @@ Note left of ZSSA: All :ZenohTransports are part of one<br/> Zenoh-connected tra
 Note left of MSUB: All :MQTT5Transports are part of one<br/> MQTT5-connected transport network.
 Note left of SUB: Shorthand: RPC and Notification hops are compressed;<br/>registerListener omits sinkFilter and listener.
 
+    Note over ZSTA,STA: Setup (before the trace)
     STA->>ZSTA: registerListener(sourceFilter: "//a/0/1/4/8000")
 
 %% Client initiates uSubscription process 
@@ -493,7 +567,10 @@ end %% rect
 
 .Message flow for a remote publisher and a local subscriber
 ====
-The subscriber is on __Authority A__ (Zenoh, authority `a`) and the publisher on __Authority B__ (MQTT 5, authority `b`). The uStreamer already listens to the change topic `//a/0/1/4/8000` of Authority A.
+The subscriber is on __Authority A__ (Zenoh, authority `a`) and the publisher on __Authority B__ (MQTT 5, authority `b`).
+The first arrow, the uStreamer listening to Authority A's change topic `//a/0/1/4/8000`, is setup done before the trace starts.
+The change that matters is Authority A's `Publish` of `(//b/90/1/2/9A10, //a/80/1/2/0, SUBSCRIBE_PENDING)`: a local client now wants a topic on B.
+On it, the uStreamer starts listening on leg B (MQTT 5), where the publisher sends, without waiting for B's confirmation.
 
 [mermaid]
 ifdef::env-github[[source,mermaid]]
@@ -519,6 +596,7 @@ Note left of ZSSA: All :ZenohTransports are part of one<br/> Zenoh-connected tra
 Note left of MPUB: All :MQTT5Transports are part of one<br/> MQTT5-connected transport network.
 Note right of SUB: Shorthand: RPC and Notification hops are compressed;<br/>registerListener omits sinkFilter and listener.
 
+    Note over ZSTA,STA: Setup (before the trace)
     STA->>ZSTA: registerListener(sourceFilter: "//a/0/1/4/8000")
 
 %% Client initiates uSubscription process 

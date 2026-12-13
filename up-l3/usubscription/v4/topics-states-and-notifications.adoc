@@ -100,7 +100,7 @@ A subscriber requests the door-open event at `//vehicle/A1B/FFFF/1/9A10`. The wi
 .The same URI as a topic and as a topic filter
 ====
 `Subscribe("//vehicle/A1B/1/1/FFFF")` fails with `InvalidArgument`, because the rules above govern the `topic` parameter and reject a wildcard resource.
-`FetchSubscriptions(topicFilter: "//vehicle/A1B/1/1/FFFF")` is valid: these topic rules do not govern `topicFilter`, which xref:overview-and-subscriber.adoc#fetch-subscriptions-operation[may contain wildcards] and returns every tracked subscription whose topic matches the pattern.
+`FetchSubscriptions(topicFilter: "//vehicle/A1B/1/1/FFFF")` is valid: these topic rules do not govern `topicFilter`, which xref:overview-and-subscriber.adoc#fetch-subscriptions-operation[can contain wildcards] and returns every tracked subscription whose topic matches the pattern.
 ====
 
 .Wildcard `ue_version_major` (`0xFF`) in v4 `Subscribe()` versus a concrete `FetchSubscriptions()` filter
@@ -113,13 +113,25 @@ Under directional {uuri_matching_ref}, the `topicFilter` argument is the _patter
 * `FetchSubscriptions(topicFilter: "//vehicle/A1B/1/FF/9A10")` (wildcard pattern major `FF`) *does* match the stored topic `//vehicle/A1B/1/FF/9A10` (as well as any concrete-version topic such as `//vehicle/A1B/1/1/9A10`).
 ====
 
+
 [#usubscription-states]
 == Subscription States
 
+Two different things carry a `SubscriptionStatus`, and the rest of this section keeps them apart:
+
+* A _client-topic relationship_ is one client's subscription to one topic. It is `UNSUBSCRIBED`, `SUBSCRIBE_PENDING` or `SUBSCRIBED`, and it never holds `UNSUBSCRIBE_PENDING`.
+* A _remote unsubscribe confirmation_ belongs to a remote topic, not to any client. It records that a remote `Unsubscribe()` the service sent has not yet been positively confirmed, and it is the only use of `UNSUBSCRIBE_PENDING`.
+
 A client-topic relationship starts in `UNSUBSCRIBED` when no subscription is registered.
-`UNSUBSCRIBED` can also be the status a successful remote reply reports for a client the service still tracks. Receiving that status alone does not remove the tracking.
-The transitions below assume a valid topic and a `Subscribe()` expiration that is absent or not in the past at processing. A past expiration yields `InvalidArgument` without registering a new subscription or changing an existing one (xref:overview-and-subscriber.adoc#subscribe-operation[subscription request rules]).
-A failed remote `Subscribe()` reply cannot establish `SUBSCRIBED`. The service may send a new request while it still tracks a subscriber. Remote `Subscribe()` and `Unsubscribe()` attempts each have a five-minute timeout. Under the xref:reset-objects-and-sequences.adoc#_timeout_retry_logic[timeout retry rule], the service retries timed-out commands for as long as they remain required.
+`UNSUBSCRIBED` can also be the status a current remote reply reports for a client the service still tracks. Receiving that status alone does not remove the tracking.
+The transitions below assume a valid topic and an accepted `Subscribe()` (xref:overview-and-subscriber.adoc#subscribe-operation[subscription request rules]); a rejected request changes no relationship.
+
+Remote commands exist only for topics served by a distinct peer (xref:overview-and-subscriber.adoc#def-usubscription-v4-local-and-remote[classification]).
+A failed remote `Subscribe()` reply cannot establish `SUBSCRIBED`. Only the first failure status reply to the current attempt permits a resend while a subscriber is still tracked (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-failure-resend[optional resend]); a failure reply to a superseded attempt leaves establishment and retries unchanged and triggers no remote `Subscribe()` send (xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-nonqualifying-no-repair-send[no repair on a non-qualifying reply]).
+Each remote `Subscribe()` attempt has a five-minute timeout (xref:reset-objects-and-sequences.adoc#req-usubscription-v4-remote-max-timeout[`+req~usubscription-v4-remote-max-timeout~1+`]), and so does each remote `Unsubscribe()` attempt (xref:reset-objects-and-sequences.adoc#req-usubscription-v4-remote-unsubscribe-timeout[`+req~usubscription-v4-remote-unsubscribe-timeout~1+`]).
+Under the xref:reset-objects-and-sequences.adoc#req-usubscription-v4-remote-retry-indefinitely[retry rule (`+req~usubscription-v4-remote-retry-indefinitely~1+`)], the service retries a timed-out command for as long as it remains required.
+
+The diagram below is an illustration derived from the transition rules that follow it. Where the diagram and a rule appear to differ, the rule governs.
 
 .Subscription State Machine
 [#usubscription-state-machine]
@@ -128,109 +140,148 @@ ifdef::env-github[[source,mermaid]]
 ----
 stateDiagram-v2
     [*] --> UNSUBSCRIBED
-    UNSUBSCRIBED --> SUBSCRIBED: local Subscribe, or remote Subscribe reusing confirmed remote subscription (no unconfirmed remote Unsubscribe)
-    UNSUBSCRIBED --> SUBSCRIBE_PENDING: remote Subscribe sent, or joining in-flight unconfirmed remote Subscribe
-    SUBSCRIBED --> SUBSCRIBE_PENDING: remote Subscribe sent while tracked
-    SUBSCRIBE_PENDING --> SUBSCRIBE_PENDING: remote Subscribe sent again while tracked
-    SUBSCRIBE_PENDING --> SUBSCRIBED: successful reply confirms SUBSCRIBED while tracked
-    SUBSCRIBE_PENDING --> UNSUBSCRIBED: successful reply reports UNSUBSCRIBED while tracked
+    UNSUBSCRIBED --> SUBSCRIBED: local or shared-instance Subscribe, or distinct-peer Subscribe reusing sufficient established coverage
+    UNSUBSCRIBED --> SUBSCRIBE_PENDING: distinct-peer Subscribe that sends, or joins a sufficient current attempt
+    SUBSCRIBED --> SUBSCRIBE_PENDING: remote Subscribe sent while tracked (strengthening, renewal, retry, repair)
+    SUBSCRIBE_PENDING --> SUBSCRIBE_PENDING: another remote Subscribe sent, or current reply carries SUBSCRIBE_PENDING
+    SUBSCRIBE_PENDING --> SUBSCRIBED: current reply carries SUBSCRIBED while tracked
+    SUBSCRIBE_PENDING --> UNSUBSCRIBED: current reply carries UNSUBSCRIBED while tracked
     SUBSCRIBE_PENDING --> UNSUBSCRIBED: Unsubscribe or expiration exceeded
     SUBSCRIBED --> UNSUBSCRIBED: Unsubscribe or expiration exceeded
     note left of SUBSCRIBE_PENDING
         Each remote Subscribe send sets pending for all
-        still-tracked clients of that topic, including
-        a new subscription during unconfirmed remote unsubscribe.
-        Joining an in-flight remote Subscribe enters pending
-        without sending a second remote request.
+        still-tracked clients of that topic.
+        Replies to superseded attempts apply no status directly
+        and trigger no repair Subscribe unless first qualifying;
+        malformed replies and failures change no state.
     end note
 ----
 
-[.specitem,oft-sid="dsn~usubscription-v4-state-subscribe-local~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[[dsn-usubscription-v4-state-subscribe-local]]
+[.specitem,oft-sid="dsn~usubscription-v4-state-subscribe-local~2",oft-title="Accepted local Subscribe transitions relationship to SUBSCRIBED",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a client calls `Subscribe()` for a local topic while the client-topic relationship is uninitialized or in xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] `UNSUBSCRIBED` and the request is accepted (its `topic` passes the <<usubscription-topics,topic UURI rules>> and its `expiration` time is not set in the past when uSubscription service processes the request), uSubscription service *MUST* transition the client-topic subscription relationship to `SUBSCRIBED` per <<usubscription-state-machine>>.
+When a client calls `Subscribe()` for a local topic while the client-topic relationship is uninitialized or in xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] `UNSUBSCRIBED` and the request is xref:overview-and-subscriber.adoc#def-usubscription-v4-subscribe-accepted[accepted], uSubscription service *MUST* transition the client-topic subscription relationship to `SUBSCRIBED` per <<usubscription-state-machine,the state diagram>>.
+--
+
+[[dsn-usubscription-v4-state-subscribe-shared-instance]]
+[.specitem,oft-sid="dsn~usubscription-v4-state-subscribe-shared-instance~1",oft-title="Shared-instance cross-transport subscription enters SUBSCRIBED directly",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When a client's `Subscribe()` request for a shared-instance cross-transport topic (xref:overview-and-subscriber.adoc#def-usubscription-v4-local-and-remote[classification]) is xref:overview-and-subscriber.adoc#def-usubscription-v4-subscribe-accepted[accepted] while that client's relationship to the topic is uninitialized or `UNSUBSCRIBED`, uSubscription service *MUST* transition the relationship directly to `SUBSCRIBED` (illustrated in <<usubscription-state-machine>>).
 --
 
 [[dsn-usubscription-v4-state-machine-remote-subscribe-pending]]
-[.specitem,oft-sid="dsn~usubscription-v4-state-machine-remote-subscribe-pending~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="dsn~usubscription-v4-state-machine-remote-subscribe-pending~2",oft-title="Distinct-peer Subscribe that sends or joins enters SUBSCRIBE_PENDING",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When a client calls `Subscribe()` for a remote topic while the client-topic relationship is uninitialized or in xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] `UNSUBSCRIBED`, the request is accepted (its `topic` passes the <<usubscription-topics,topic UURI rules>> and its `expiration` time is not set in the past when uSubscription service processes the request), and the remote subscription for that topic has not received positive confirmation, uSubscription service *MUST* transition the client-topic subscription relationship to `SUBSCRIBE_PENDING` per <<usubscription-state-machine>>.
+When a client's `Subscribe()` request for a remote topic served by a distinct peer is xref:overview-and-subscriber.adoc#def-usubscription-v4-subscribe-accepted[accepted] while that client's relationship to the topic is uninitialized or `UNSUBSCRIBED`, and the call does not reuse an established remote subscription under <<dsn-usubscription-v4-state-remote-subscribe-reuse,the reuse transition>>, uSubscription service *MUST* transition the relationship to `SUBSCRIBE_PENDING` (illustrated in <<usubscription-state-machine>>).
 --
 
-"First" is counted per topic, not per client. For an accepted `Subscribe()` on a remote topic served by a distinct peer, evaluate the remote state in this exact order. Where one shared uSubscription service serves both transports on the same authority, no remote request exists to send or confirm; the scope of the pending and confirmation transitions for that case is recorded for Council review.
-
-.Remote `Subscribe()` decision order for an accepted request
-[cols="3,2,2,2",options="header"]
-|===
-| Prior remote topic state | Remote send | Initial client status | Effect on other tracked clients of the topic
-
-| An earlier remote `Unsubscribe()` still awaits positive confirmation (`UNSUBSCRIBE_PENDING`)
-| Send a new remote `Subscribe()` (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-unsubscribe-pending[renewed remote request])
-| `SUBSCRIBE_PENDING`
-| Every still-tracked relationship for the topic (including any already `SUBSCRIBED`, as in <<usubscription-v4-both-subjects-trace>>) becomes `SUBSCRIBE_PENDING`.
-
-| No unconfirmed remote `Unsubscribe()`; remote subscription already confirmed (`SUBSCRIBED`)
-| None (reuse established remote subscription per <<dsn-usubscription-v4-state-machine-remote-subscribe-confirmed,remote confirmation>>)
-| `SUBSCRIBED`
-| Unchanged.
-
-| No unconfirmed remote `Unsubscribe()`; remote `Subscribe()` already in flight (unconfirmed)
-| None (join in-flight request per <<dsn-usubscription-v4-state-machine-remote-subscribe-pending,remote pending transition>>)
-| `SUBSCRIBE_PENDING`
-| Unchanged (already `SUBSCRIBE_PENDING`).
-
-| No unconfirmed remote `Unsubscribe()`; no remote subscription held and no remote `Subscribe()` in flight (including after a remote refusal left tracked clients `UNSUBSCRIBED`)
-| Send remote `Subscribe()` (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote[first remote attempt])
-| `SUBSCRIBE_PENDING`
-| Every still-tracked relationship for the topic becomes `SUBSCRIBE_PENDING`.
-|===
+[[dsn-usubscription-v4-state-remote-subscribe-reuse]]
+[.specitem,oft-sid="dsn~usubscription-v4-state-remote-subscribe-reuse~1",oft-title="Distinct-peer Subscribe reusing sufficient established coverage enters SUBSCRIBED",oft-needs="impl,utest",oft-tags="uSubscription"]
+--
+When a client's `Subscribe()` request for a remote topic served by a distinct peer is xref:overview-and-subscriber.adoc#def-usubscription-v4-subscribe-accepted[accepted] while that client's relationship to the topic is uninitialized or `UNSUBSCRIBED`, no remote `Unsubscribe()` that uSubscription service sent for that topic awaits positive confirmation, no remote `Subscribe()` attempt for that topic is current, and the established remote subscription's coverage is xref:overview-and-subscriber.adoc#remote-upstream-coverage[sufficient] for every client tracked for that topic including this one, uSubscription service *MUST* transition the relationship directly to `SUBSCRIBED` (illustrated in <<usubscription-state-machine>>).
+--
 
 [[dsn-usubscription-v4-state-machine-remote-subscribe-confirmed]]
-[.specitem,oft-sid="dsn~usubscription-v4-state-machine-remote-subscribe-confirmed~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="dsn~usubscription-v4-state-machine-remote-subscribe-confirmed~2",oft-title="A current matching-topic SUBSCRIBED reply confirms tracked pending relationships",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-When uSubscription service receives positive confirmation of a remote `Subscribe()` request for a client-topic relationship in xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] `SUBSCRIBE_PENDING` whose client it still tracks as a subscriber to that topic, uSubscription service *MUST* transition the client-topic subscription relationship to `SUBSCRIBED` per <<usubscription-state-machine>>.
+When uSubscription service processes a successful reply to the current remote `Subscribe()` attempt for a topic (xref:overview-and-subscriber.adoc#def-usubscription-v4-current-attempt[current attempt]) that carries a present echoed `topic` matching that topic and an admissible `SUBSCRIBED` status, uSubscription service *MUST* transition each client-topic relationship in `SUBSCRIBE_PENDING` that it still tracks for that topic to `SUBSCRIBED` (illustrated in <<usubscription-state-machine,the state diagram>>).
 --
 
+[[dsn-usubscription-v4-state-machine-local-unsubscribe]]
 [.specitem,oft-sid="dsn~usubscription-v4-state-machine-local-unsubscribe~1",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
 When a client calls `Unsubscribe()` for a local topic while the client-topic relationship is in xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] `SUBSCRIBED`, uSubscription service *MUST* transition the client-topic subscription relationship to `UNSUBSCRIBED` per <<usubscription-state-machine>>.
 --
 
 [[dsn-usubscription-v4-state-machine-remote-unsubscribe]]
-.Remote unsubscribe ends the relationship immediately (`+dsn~usubscription-v4-state-machine-remote-unsubscribe~1+`)
 [.specitem,oft-sid="dsn~usubscription-v4-state-machine-remote-unsubscribe~1",oft-title="Remote unsubscribe ends the relationship immediately",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
 When a client calls `Unsubscribe()` for a remote topic while the client-topic relationship is in xref:reset-objects-and-sequences.adoc#subscription-status[SubscriptionStatus] `SUBSCRIBED`, uSubscription service *MUST* transition the client-topic subscription relationship to `UNSUBSCRIBED` per <<usubscription-state-machine>>, without waiting for a reply to any remote `Unsubscribe()` request.
 --
 
-A xref:reset-objects-and-sequences.adoc#subscription-status[client-topic status] is `UNSUBSCRIBED`, `SUBSCRIBE_PENDING` or `SUBSCRIBED`. Only a remote subscription can be `SUBSCRIBE_PENDING`.
+Three of these rules still say "per" the diagram. They point at it for orientation only; each rule's own text states its transition completely.
 
-When sending a remote unsubscribe, the service considers the remote topic `UNSUBSCRIBED` regardless of the reply (xref:overview-and-subscriber.adoc#unsubscribe-operation[remote unsubscribe rules]).
-The second table uses `UNSUBSCRIBE_PENDING` for the outstanding confirmation of that remote command. A client-topic relationship never holds this confirmation state.
+[#usubscription-v4-remote-decision-order]
+=== Deciding what an accepted `Subscribe()` does remotely
+
+"First" is counted per topic, not per client: the question is always what the service already holds for the topic.
+Evaluate the rows below in order and apply the first that matches.
+The first row settles a topic with no peer; the remaining rows apply only to a remote topic served by a distinct peer.
+Each row names the rules that govern its send decision and its client status.
+
+.Remote `Subscribe()` decision order for an accepted request
+[cols="3,2,2,3",options="header"]
+|===
+| What the service holds for the topic | Remote send | Calling client's status | Governing rules
+
+| Shared-instance cross-transport topic (no peer exists)
+| None
+| `SUBSCRIBED`
+| <<dsn-usubscription-v4-state-subscribe-shared-instance,Shared-instance transition>>
+
+| An earlier remote `Unsubscribe()` still awaits positive confirmation (`UNSUBSCRIBE_PENDING`), even if a later `Subscribe()` succeeded
+| Send a new remote `Subscribe()`
+| `SUBSCRIBE_PENDING`; every other still-tracked relationship for the topic, including any `SUBSCRIBED` one, also becomes `SUBSCRIBE_PENDING`
+| xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-unsubscribe-pending[Renewed request], xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-unsubscribe-pending-status[pending status], xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-pending[pending on send]
+
+| An established remote subscription whose coverage is sufficient, and no current attempt
+| None (reuse)
+| `SUBSCRIBED`; others unchanged
+| xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-no-duplicate-send[No duplicate send], <<dsn-usubscription-v4-state-remote-subscribe-reuse,reuse transition>>
+
+| A current attempt whose requested coverage is sufficient
+| None (join)
+| `SUBSCRIBE_PENDING`; others unchanged (already `SUBSCRIBE_PENDING`)
+| xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-no-duplicate-send[No duplicate send], <<dsn-usubscription-v4-state-machine-remote-subscribe-pending,pending transition>>
+
+| Nothing sufficient: no subscription and no current attempt, a refusal or an answered `SUBSCRIBE_PENDING` with no current attempt, or coverage that the new demand outgrows
+| Send a new remote `Subscribe()`, which becomes the current attempt
+| `SUBSCRIBE_PENDING`; every other still-tracked relationship for the topic also becomes `SUBSCRIBE_PENDING`
+| xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote[Send rule], xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-pending[pending on send], <<dsn-usubscription-v4-state-machine-remote-subscribe-pending,pending transition>>
+|===
+
+[NOTE]
+====
+The order matters because the rows overlap.
+An unconfirmed `Unsubscribe()` comes first because, until the peer confirms it, the service cannot know whether the peer still holds the topic; reusing or joining would trust coverage that can already be gone.
+Reuse and join come before sending because a sufficient subscription or request already does the job, and a second request would only race the first.
+====
+
+[#usubscription-v4-state-details]
+=== State details
+
+A xref:reset-objects-and-sequences.adoc#subscription-status[client-topic status] is `UNSUBSCRIBED`, `SUBSCRIBE_PENDING` or `SUBSCRIBED`. Only a relationship to a remote topic served by a distinct peer can be `SUBSCRIBE_PENDING`.
 
 .Client-Topic Subscription State Details
 [%autowidth,options="header",]
 |===
-| State | Description | Entry | Action | Exit
+| State | Description | Entry | Stays in the state on | Leaves the state on
 
 | `*UNSUBSCRIBED*`
-| Initial value for a client-topic pair with no registered subscription, or the status a successful remote reply reports for a client that is still tracked. Receiving this status alone does not remove tracking.
-| Initial state, unsubscribe, expiry, or a remote reply carrying this status for a still-tracked client
-|
-| An applicable subscription request as described in the <<usubscription-state-machine,state machine>>
+| Initial value for a client-topic pair with no registered subscription, or the status a current remote reply reports for a client that is still tracked. Receiving this status alone does not remove tracking.
+| Initial state, unsubscribe, expiry, or a current remote reply carrying this status for a still-tracked client
+| A duplicate reply or non-qualifying reply to a superseded attempt (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-stale-reply-ignored[no status applied], xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-nonqualifying-no-repair-send[no repair Subscribe()]); a malformed reply
+| An accepted `Subscribe()` (<<usubscription-v4-remote-decision-order,decision order>>), or a separately triggered remote `Subscribe()` repair send (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-pending[pending on send])
 
 | `*SUBSCRIBED*`
-| Subscriber uEntity is subscribed to the topic
-| Valid local subscription, an accepted remote subscription reusing an already-confirmed remote subscription when no earlier remote `Unsubscribe()` awaits confirmation, or a successful remote reply reporting `SUBSCRIBED` while the service still tracks the client
-|
-| Unsubscribe, expiry or a remote subscription send for the still-tracked client
+| The subscription is in effect.
+| Valid local or shared-instance subscription, reuse of sufficient established coverage, or a current remote reply carrying `SUBSCRIBED`
+| An accepted repeat that reuses coverage; a duplicate reply or non-qualifying reply to a superseded attempt (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-stale-reply-ignored[no status applied], xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-nonqualifying-no-repair-send[no repair Subscribe()])
+| Unsubscribe, expiry, or any remote `Subscribe()` send for the topic while the client is tracked (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-pending[pending on send])
 
 | `*SUBSCRIBE_PENDING*`
-| Subscription is pending, awaiting acknowledgement from the remote uSubscription service
-| The local service sends a remote `Subscribe()` while tracking the client for this topic, or the client joins an already in-flight unconfirmed remote `Subscribe()` (no second remote send)
-| Await the corresponding reply while tracking the client.
-| Apply an admissible status in a successful reply while still tracked. Unsubscribe or expiry ends the wait.
+| A remote subscription for the topic is not established, and the relationship waits for a current reply or a later event.
+| A remote `Subscribe()` send for the topic while the client is tracked, or joining a sufficient current attempt (no second send)
+| A current reply carrying `SUBSCRIBE_PENDING` (the RPC is answered, nothing is established, no change is reported); another remote `Subscribe()` send; a failure status; a malformed reply; a reply to a superseded attempt; a timeout and its retry
+| A current reply carrying `SUBSCRIBED` (<<dsn-usubscription-v4-state-machine-remote-subscribe-confirmed,confirmation>>) or `UNSUBSCRIBED` (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-response[status propagation]); Unsubscribe; expiry
 |===
 
+An answered `SUBSCRIBE_PENDING` and a malformed reply both leave the relationship pending with no request in flight. The next accepted `Subscribe()` for the topic sends a fresh request (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote[send rule]); cancellation, expiry and an authorized `Reset()` end the wait.
+
+When the service sends a remote unsubscribe, it considers the remote topic `UNSUBSCRIBED` regardless of the reply (xref:overview-and-subscriber.adoc#req-usubscription-v4-unsubscribe-remote-unsubscribed[remote send rule]).
+The table below tracks the separate question of whether that command has been confirmed.
+
+[#usubscription-v4-remote-tracking-states]
 .Remote Topic Tracking State Details
 [%autowidth,options="header",]
 |===
@@ -238,9 +289,9 @@ The second table uses `UNSUBSCRIBE_PENDING` for the outstanding confirmation of 
 
 | `*UNSUBSCRIBE_PENDING*`
 | A remote `Unsubscribe()` has not yet received positive confirmation. Retrying is a separate question: the service retries only while the command is still required, and the confirmation can stay outstanding after retrying stops.
-| The service sends remote `Unsubscribe()` when the last tracked client for that remote topic calls `Unsubscribe()` — whether its relationship was `SUBSCRIBED` or `SUBSCRIBE_PENDING` (no other client remains tracked for that topic). When another client is still tracked for that topic, no remote `Unsubscribe()` is sent (xref:overview-and-subscriber.adoc#usubscription-v4-two-pending-cancel[two pending clients and one cancellation]).
-| Retry a timed-out command while required. For a valid new subscription without a past expiration, follow the xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-unsubscribe-pending[remote subscribe rule] and the xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-unsubscribe-pending-status[client pending rule].
-| Positive confirmation ends the wait. Stop retrying when the command is no longer required. A new valid subscription can remove that need without confirming the earlier command.
+| The service sends one remote `Unsubscribe()` when the departing client's pair was `SUBSCRIBED` or `SUBSCRIBE_PENDING` and no other client remains tracked for the topic (xref:overview-and-subscriber.adoc#req-usubscription-v4-unsubscribe-last-remote[last subscribed client], xref:overview-and-subscriber.adoc#req-usubscription-v4-unsubscribe-subscribe-pending[last pending client]), when the last tracked client expires while the peer can still hold coverage (xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-last-expiry-release[last expiry]), or as a no-client withdrawal on an unordered peer when a late successful `SUBSCRIBED` reply (including a duplicate) to a superseded `Subscribe()` arrives after positive confirmation of the latest remote `Unsubscribe()` while no client is tracked (xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-start-repair[no-client withdrawal]). With another client still tracked, no remote `Unsubscribe()` is sent (xref:overview-and-subscriber.adoc#req-usubscription-v4-unsubscribe-no-remote-while-tracked[no stop with a survivor]). v3 differs: its pending cancellation sends regardless of survivors (xref:../v3/README.adoc#unsubscribe-operation[v3 cancellation rules]).
+| Retry a timed-out command while required. For an accepted new subscription, follow the xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-unsubscribe-pending[remote subscribe rule] and the xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-unsubscribe-pending-status[client pending rule].
+| Positive confirmation ends the wait; if a later `Subscribe()` was already sent, the confirmation can also call for a repair (xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-stop-repair[stale stop repair]). Stop retrying when the command is no longer required. A new accepted subscription can remove that need without confirming the earlier command.
 |===
 
 .One pending client versus two pending clients cancelling
@@ -252,10 +303,14 @@ The second table uses `UNSUBSCRIBE_PENDING` for the outstanding confirmation of 
 [#usubscription-v4-both-subjects-trace]
 .Both subjects in one trace
 ====
+Assumption: T is served by a distinct peer that applies requests in the order the service sends them.
+
 . C1 is the last local subscriber to valid remote topic T. C1 calls `Unsubscribe(T)`. The C1–T relationship becomes `UNSUBSCRIBED` without waiting for a reply. The service makes the topic, subscriber and new status available for publication before removing tracking data and sends remote `Unsubscribe(T)`.
 . While confirmation is outstanding, C2 calls `Subscribe(T)` without an expiration. The service tracks C2, sends the xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-unsubscribe-pending[remote subscription request] and sets xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-unsubscribe-pending-status[C2's pending status]. The new subscription supersedes the pending unsubscribe in this trace.
-. The matching successful `Subscribe(T)` reply carries `SUBSCRIBED` while C2 is still tracked. The C2–T relationship becomes `SUBSCRIBED`. If C2 stops being tracked before the reply, this transition no longer applies. The service no longer retries the earlier `Unsubscribe(T)`, but that command still has no positive confirmation.
+. The current `Subscribe(T)` attempt's successful reply carries `SUBSCRIBED` while C2 is still tracked. The C2–T relationship becomes `SUBSCRIBED`. If C2 stops being tracked before the reply, this transition no longer applies. The service no longer retries the earlier `Unsubscribe(T)`, but that command still has no positive confirmation.
 . C3 now calls `Subscribe(T)`. Because the earlier remote `Unsubscribe(T)` is still unconfirmed, the service sends another remote `Subscribe(T)`. That send sets every still-tracked relationship for T to `SUBSCRIBE_PENDING`, so C2–T moves back from `SUBSCRIBED` to `SUBSCRIBE_PENDING` alongside C3–T until the next reply.
+
+Had the peer not been known to apply requests in send order, the confirmation of the first `Unsubscribe(T)` arriving after step 2 would also have required a fresh `Subscribe(T)` under the xref:overview-and-subscriber.adoc#req-usubscription-v4-remote-stale-stop-repair[stale stop repair].
 ====
 
 .A remote reply reporting `UNSUBSCRIBED` for a tracked client
@@ -263,7 +318,16 @@ The second table uses `UNSUBSCRIBE_PENDING` for the outstanding confirmation of 
 C3 calls `Subscribe(T)` for valid remote topic T without an expiration. The service tracks C3 and sends remote `Subscribe(T)`; C3–T becomes `SUBSCRIBE_PENDING`. The matching successful reply carries `UNSUBSCRIBED`, so C3–T becomes `UNSUBSCRIBED`. C3 has neither called `Unsubscribe(T)` nor expired, so the service still tracks it, and xref:overview-and-subscriber.adoc#fetch-subscriptions-operation[FetchSubscriptions()] still returns the C3–T record with status `UNSUBSCRIBED`.
 ====
 
-NOTE: The items under <<overview-and-subscriber.adoc#subscribe-operation,subscribe()>> and <<overview-and-subscriber.adoc#unsubscribe-operation,unsubscribe()>> state the requests in the _Action_ column of the tables above.
+.One shared instance versus two instances on one authority
+====
+An MQTT client C on authority `vehicle` subscribes to a topic T published over SOME/IP on `vehicle`.
+
+* *One shared instance:* the service tracks C and C–T becomes `SUBSCRIBED` at once. The holder `Notification`, the change-topic `Publish` and any observer `Notification` follow as for any status change, and the local dispatcher starts bridging. When C later calls `Unsubscribe(T)`, C–T becomes `UNSUBSCRIBED`; the change is published and sent to observers, and no remote request is sent at any point.
+* *Two instances:* instance `1` sends remote `Subscribe(T)` to instance `2`; C–T is `SUBSCRIBE_PENDING` until the current reply arrives, and the five-minute timeout and retry rules apply. When C, the last tracked client, later calls `Unsubscribe(T)`, instance `1` sends one remote `Unsubscribe(T)`.
+====
+
+NOTE: The items under <<overview-and-subscriber.adoc#subscribe-operation,subscribe()>> and <<overview-and-subscriber.adoc#unsubscribe-operation,unsubscribe()>> state the requests that the tables above summarize.
+
 
 [#subscription-change-notifications]
 == Subscription Change Notifications
@@ -271,17 +335,23 @@ NOTE: The items under <<overview-and-subscriber.adoc#subscribe-operation,subscri
 A change to a tracked subscription's `status`, `expiration` or `samplePeriod` triggers a `Publish` to the change topic and directed `Notification` messages according to the event cause and recipient role below.
 Each subscription change message—both directed `Notification` and change-topic `Publish`—uses source resource `0x8000` and carries a xref:reset-objects-and-sequences.adoc#subscription[`Subscription`] payload.
 The sequences below show a registered observer and the publication path. They omit separate holder traffic. The tuples show the topic, subscriber and status.
-Each row applies only when its cause actually changes `status`, `expiration` or `samplePeriod`. A no-op, such as a byte-identical repeated `Subscribe()` with no remote action, a pending-to-pending reply, or cancelling a tracked refusal already `UNSUBSCRIBED`, triggers no change duty. The `Reset()` rows are independent of this condition.
+Each ordinary row applies only when its cause actually changes `status`, `expiration` or `samplePeriod`. A no-op, such as a byte-identical repeated `Subscribe()` with no remote action, a current reply carrying `SUBSCRIBE_PENDING` for a relationship that is already pending, a duplicate reply or non-repair reply to a superseded attempt, or cancelling a tracked refusal already `UNSUBSCRIBED`, triggers no change duty.
+An authorized `Reset()` is not an ordinary change: it clears state wholesale and reports through its own directed messages, so the `Reset()` row is independent of this condition.
 
 .Recipients by event cause and role
 [cols="2,3,2,3",options="header"]
 |===
 | Cause | Holder `Notification` | Change-topic `Publish` | Registered observer `Notification`
 
-| Accepted `Subscribe()` or remote reply (including `UNSUBSCRIBED` refusal) that changes `status`, `expiration` or `samplePeriod`, or updated `expiration` / `samplePeriod`
+| Accepted `Subscribe()` (including on a shared-instance cross-transport topic) or a current matching-topic remote reply (including an `UNSUBSCRIBED` refusal) that changes `status`, `expiration` or `samplePeriod`
 | Sent to the holder of the changed tracked relationship.
 | Sent with the updated `Subscription` record.
 | Sent to every uEntity holding a `RegisterForNotifications()` registration (separate from any holder send).
+
+| Remote `Subscribe()` send (strengthening, renewal, retry, or peer repair) that changes a tracked relationship's `status` (for example, `SUBSCRIBED` -> `SUBSCRIBE_PENDING`)
+| Sent to the holder of each tracked relationship whose `status` actually changed (silent if already `SUBSCRIBE_PENDING`).
+| Sent with the updated `Subscription` record for each tracked relationship whose `status` actually changed (silent if unchanged).
+| Sent to every uEntity holding a `RegisterForNotifications()` registration for each tracked relationship whose `status` actually changed (silent if unchanged).
 
 | Subscription `expiration` exceeded, changing the status to `UNSUBSCRIBED`
 | Sent with `UNSUBSCRIBED`: holder eligibility is sampled from the tracked relationship being expired *before* its tracking data is discarded (xref:overview-and-subscriber.adoc#subscribe-operation[expiry sequence]).
@@ -295,7 +365,7 @@ Each row applies only when its cause actually changes `status`, `expiration` or 
 
 | Authorized `Reset()`
 | Governed separately by xref:reset-objects-and-sequences.adoc#reset-operation[Reset() notification rules]: one `UNSUBSCRIBED` `Notification` per cleared tracked subscription to its pre-reset holder.
-| Not required by the `Reset()` rules (reset uses directed notifications to pre-reset holders and observers).
+| *Not required.* `Reset()` is outside the ordinary change triggers (<<req-usubscription-v4-change-topic,change-topic rule>>). No rule requires or forbids an additional change-topic `Publish` for a cleared subscription, and such a `Publish` never replaces a directed `Notification`.
 | Governed separately by xref:reset-objects-and-sequences.adoc#reset-operation[Reset() notification rules]: one `UNSUBSCRIBED` `Notification` per cleared tracked subscription to each pre-reset observer (independent of the holder send).
 |===
 
@@ -327,13 +397,13 @@ uSubscription service *MUST* send each subscription change message — both dire
 [#subscription-change-message-topic]
 === Subscription change message topic
 
-When the `status`, `expiration` time or `samplePeriod` of a tracked subscription changes, uSubscription service publishes a `Subscription` payload to a topic dedicated to such change information messages.
-When a single operation updates more than one field of the same tracked subscription at once (for example, a repeated `Subscribe()` changing both `expiration` and `samplePeriod`), each change must be represented. In this example a single `Publish` and one `Notification` per eligible recipient carry the fully updated `Subscription` record and cover both changes; the rules do not forbid separate sends of the fully updated record.
+When an ordinary change alters the `status`, `expiration` time or `samplePeriod` of a tracked subscription, uSubscription service publishes a `Subscription` payload to a topic dedicated to such change information messages. An authorized `Reset()` is not an ordinary change (<<subscription-change-notifications,recipients by event cause>>).
+When a single operation updates more than one field of the same tracked subscription at once (for example, a repeated `Subscribe()` changing both `expiration` and `samplePeriod`), each change is represented. In this example a single `Publish` and one `Notification` per eligible recipient carry the fully updated `Subscription` record and cover both changes; the rules do not forbid separate sends of the fully updated record.
 
 [[req-usubscription-v4-change-topic]]
-[.specitem,oft-sid="req~usubscription-v4-change-topic~1",oft-needs="impl,utest",oft-tags="uSubscription"]
+[.specitem,oft-sid="req~usubscription-v4-change-topic~2",oft-title="Publish each ordinary status change on the change topic",oft-needs="impl,utest",oft-tags="uSubscription"]
 --
-uSubscription service *MUST* send a UMessage of type `Publish` carrying a xref:reset-objects-and-sequences.adoc#subscription[`Subscription`] payload to a dedicated topic for each change to a tracked subscription's `status`.
+uSubscription service *MUST* send a UMessage of type `Publish` carrying a xref:reset-objects-and-sequences.adoc#subscription[`Subscription`] payload to a dedicated topic for each actual change to a tracked subscription's `status` caused by an ordinary non-`Reset` event—including an xref:overview-and-subscriber.adoc#def-usubscription-v4-subscribe-accepted[accepted] `Subscribe()`, a remote `Subscribe()` send (for strengthening, renewal, retry, or peer repair), a current matching-topic reply to a remote `Subscribe()`, an exceeded `expiration`, or an explicit `Unsubscribe()`; clearing by an authorized xref:reset-objects-and-sequences.adoc#reset-operation[`Reset()`] is not such a change, and an event that leaves `status` unchanged requires no `Publish`.
 --
 
 [.specitem,oft-sid="req~usubscription-v4-change-topic-expiration~1",oft-needs="impl,utest",oft-tags="uSubscription"]

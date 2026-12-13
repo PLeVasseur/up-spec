@@ -28,12 +28,13 @@ Part of xref:../README.adoc[Communication Layer (uP-L2)].
 
 Setup and activation run once, in this order. The runtime concerns that follow apply to every frame on an active route.
 
+.Setup and activation (informative)
 [cols="2,6,3",options="header"]
 |===
 | Phase | What the Streamer does | Page
 
 | Setup
-| Checks integrity, then validates deployment data before use. Reads the subscription directory once, freezes it and refuses live sources. Builds all transports and roles and places the route table before entering runtime mode. The binary creates workers during initialization. A setup or transition failure stops startup with a named cause. After a successful transition, the Streamer reports what will run before activation.
+| Checks integrity, then validates deployment data before use. Reads the subscription directory once, freezes it and refuses live sources. Builds all transports and roles and places the route table before entering runtime mode. The binary creates workers during initialization. A setup or transition failure refuses startup: the Streamer reports the refusal and emits no normal startup report, and the report names the cause wherever a rule of xref:deployment-validation.adoc#sec-refused-startup-report[refused-startup reporting] asks for it. After a successful transition, the Streamer reports what will run before activation.
 | xref:deployment-validation.adoc[deployment validation], xref:startup-and-reports.adoc[startup and reports], xref:workers-and-route-gates.adoc[workers]
 
 | Activation
@@ -43,47 +44,79 @@ Setup and activation run once, in this order. The runtime concerns that follow a
 
 === One frame on an active route
 
-The successful path below lists what each step depends on; the checks within a step have no mandated order among themselves.
+The successful path below lists what each step depends on.
+Two orders are easy to confuse here.
+The _evaluation order_, in which the checks within a step run, is free.
+The _selection_, which decides the one cause under which a lost frame is counted and answered, is fixed, and is stated once, in the xref:per-frame-checks-and-filters.adoc#sec-multiple-failure-selection[selection table].
 The full path, with its rules, is the xref:forwarding-and-payloads.adoc#streamer-route-pipeline[Streamer forwarding route pipeline].
 
-. *Capacity before take.* The Streamer checks egress capacity before it takes a frame (xref:egress-metadata-and-invariants.adoc[egress metadata and non-blocking ingress]).
-. *Route identification and admission.* The frame must come from an xref:route-config-and-safety.adoc#req-up-streamer-config-exact-addresses[exact source address] that a route reserved, on a route whose gate is enabled (xref:route-config-and-safety.adoc[route configuration], xref:workers-and-route-gates.adoc[route gates]).
+. *Capacity before take.* The Streamer checks egress capacity before it takes a frame (xref:egress-metadata-and-invariants.adoc#req-up-streamer-capacity-before-take[capacity before take]).
+. *Route identification and admission.* The frame comes from an xref:route-config-and-safety.adoc#req-up-streamer-config-exact-addresses[exact source address] that a route reserved, on a route whose gate is enabled (xref:route-config-and-safety.adoc[route configuration], xref:workers-and-route-gates.adoc[route gates]).
 . *Per-frame checks.* Egress payload, token and envelope limits; native representations against the route's wires and serialized payloads against any declared encoding filter; and, for positive TTLs, expiry, with unreadable-clock refusals recorded separately (xref:per-frame-checks-and-filters.adoc[per-frame checks]).
+Expiry is the exception to "any order": whenever the Streamer takes expiry, it is the selected cause.
+A request with `TTL = 100 ms`, judged at `E = 102` ms and also refused by the encoding filter, is counted once under `expired` and answered `DeadlineExceeded`, never `PermissionDenied`.
 . *Metadata.* Eligible metadata is reused or converted; ineligible metadata is converted by a specified conversion where one exists (xref:egress-metadata-and-invariants.adoc[egress metadata]).
 . *Payload and send.* Payload bytes, presence and encoding IDs are preserved, with at most one copy per hop, and the egress sends the frame (xref:forwarding-and-payloads.adoc[forwarding and payloads]).
+The Streamer decides whether the frame is eligible for a submit immediately before each submit starts; a submit that completes with success forwards the frame (xref:workers-and-route-gates.adoc#sec-submit-timing[submit timing]).
 
-Each branch leaves the path at the step that selects it:
+A frame leaves this path on one of the branches below; the selection table states which cause each branch records.
 
+.Branches off the path (informative)
 [cols="2,6,3",options="header"]
 |===
-| Branch, and the step that selects it | What the Streamer does | Page
+| Branch | Where it leads | Page
 
-| No egress capacity, found by the check of step 1 before the frame is taken
-| Queues only in reserved transport slots. Parks a frame only after step 2 has identified its route and admitted it, and only within that route's retained budget; or beyond it applies the egress overflow policy and counts each drop. Never lets a slow, full or failed egress block ingress beyond the ingress route's declared budget. Resends a parked frame only while its gate stays enabled and before expiry, within the per-hop retry bound; counts parked frames as dropped when the gate closes.
-| xref:egress-metadata-and-invariants.adoc[egress metadata], xref:loss-accounting-and-rpc-errors.adoc[loss accounting]
+| An address that no route reserved, at step 2
+| Leaves the path at once: one Streamer-wide count, and no route count.
+| xref:route-config-and-safety.adoc#req-up-streamer-config-unreserved-counted[unreserved address]
 
-| Refusal at step 2, 3 or 4
-| Counts each refused frame once, under the cause that names the failing check: on its route, or Streamer-wide for an address that no route reserved.
-| xref:per-frame-checks-and-filters.adoc[per-frame checks], xref:loss-accounting-and-rpc-errors.adoc[loss accounting]
+| A gate that is not enabled, at step 2 or before a submit starts
+| Leaves the path as a gated loss, unless expiry or an unreadable clock is selected.
+| xref:workers-and-route-gates.adoc#sec-one-way-route-gates[route gates]
 
-| Send failure at step 5
-| Parks the frame for retry only after a transient, retry-eligible failure while the frame is unexpired, the gate is enabled, the retry bound still permits a retry and retained capacity is available; otherwise discards the unparked failed send and counts its cause.
-| xref:loss-accounting-and-rpc-errors.adoc[loss accounting]
+| No egress capacity, found at step 1
+| The check's result is kept while step 2 still identifies and admits the frame. Only then can the frame be parked, within the route's retained budget; the only other queues are the transports' reserved slots, and a parked frame is resent only while its gate stays enabled, within the retry bound and, for a positive TTL, before it expires. Beyond that budget, the admitted non-waiting overflow policy of the egress selects the frame that is dropped. The budget is one of work and storage, not an allowance of time.
+| xref:egress-metadata-and-invariants.adoc#req-up-streamer-park-within-budget[parking], xref:egress-metadata-and-invariants.adoc#req-up-streamer-overflow-policy[overflow policy], xref:egress-metadata-and-invariants.adoc#req-up-streamer-containment[declared budget], xref:workers-and-route-gates.adoc#req-up-streamer-slots-only-queues[slots only]
+
+| A failing check at step 2, 3 or 4
+| One count under the selected cause, on the frame's route.
+| xref:per-frame-checks-and-filters.adoc#sec-multiple-failure-selection[selection table]
+
+| A submit that fails at step 5
+| The frame is parked or lost, as decided at the disposition after the failure; only a parked frame is resent.
+| xref:workers-and-route-gates.adoc#req-up-streamer-failed-submit-disposition[failed submit], xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-retry-parked-only[parked-only retry]
 |===
 
 === Supervision, loss and RPC errors
 
+.Supervision, loss and RPC errors (informative)
 [cols="2,6,3",options="header"]
 |===
-| Concern | What the Streamer does | Page
+| Concern | Where it is stated | Page
 
 | Supervision
-| Gives each route a one-way gate that a disable or a monitor trip closes and nothing in the process reopens; monitors each worker and transport leg; reports running or degraded mode; serves a watchdog hook that shows progress from completed forwarding passes.
+| Each route has a one-way gate that a disable or a monitor trip closes and nothing in the process reopens; monitors watch each worker and transport leg; the mode report shows running or degraded mode; a watchdog hook shows progress.
 | xref:workers-and-route-gates.adoc[route gates], xref:monitors-and-watchdogs.adoc[monitors and watchdogs]
 
-| Loss and RPC errors
-| Counts each loss by listed cause. For an unforwarded RPC request on its routes, generates an error response as every dispatcher does (xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-error-response[best-effort RPC response rule]), then sends it only if three send conditions hold together: free reserved reverse-route capacity, an enabled reverse gate and a reverse route that reports capacity (xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-response-reserved-capacity[reserved-capacity rule]; xref:loss-accounting-and-rpc-errors.adoc#sec-rpc-error-responses[worked example]). Otherwise the response is unsent, even when ordinary reverse-route slots are free. Uses only capacity reserved at setup, never blocks or retries, and counts each response once as sent or unsent.
-| xref:loss-accounting-and-rpc-errors.adoc[loss accounting]
+| Loss accounting
+| Each lost message is counted once under its selected cause.
+| xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-dispatch-obligations[fixed counters]
+
+| RPC error: generation
+| A request that is finally not forwarded on one of the Streamer's routes gets an error response, with the code of its selected cause; the dispatcher chapter states the general rule.
+| xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-error-response[error response], xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-response[dispatcher rule]
+
+| RPC error: send eligibility
+| The response is sent at most once, only where three conditions hold together; even then the send can fail.
+| xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-response-reserved-capacity[reserved capacity], xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-response-reverse-gate-enabled[reverse gate], xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-response-reverse-reports-capacity[reported capacity]
+
+| RPC error: accounting
+| Each response is counted once, as sent or as not sent.
+| xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-response-counted[sent], xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-response-not-sent-counted[not sent]
+
+| RPC error: an address that no route reserved
+| No reverse route exists, so a response is attempted, never sent, and accounted as unsent, apart from the count of the frame.
+| xref:loss-accounting-and-rpc-errors.adoc#sec-rpc-error-responses[RPC error responses], xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-response-unsent-accounted[unsent accounted]
 |===
 
 == Chapter map
@@ -102,7 +135,7 @@ Each branch leaves the path at the step that selects it:
 | egress metadata reuse, conversion and placement, opaque forwarding, ingress and worker budgets, overflow, fault containment and per-leg QoS
 
 | xref:per-frame-checks-and-filters.adoc[Per-frame limits, TTL and encoding filters]
-| per-frame egress limits; positive-TTL checks; single counting of each refusal; unnamed native representations; route encoding filters
+| per-frame egress limits; positive-TTL checks; the selection of one cause for a frame that fails several checks; single counting of each refusal; unnamed native representations; route encoding filters
 
 | xref:startup-and-reports.adoc[Startup build order and startup reports]
 | the startup build order, route-table placement and transition refusal; the startup report with its configuration digest
@@ -111,7 +144,7 @@ Each branch leaves the path at the step that selects it:
 | the refused-startup report; integrity, validation and application of deployment data
 
 | xref:workers-and-route-gates.adoc[Slot queues, workers and route gates]
-| reserved transport slots as the only queues; worker creation and the forwarding loop; one-way route gates and the operator disable interface
+| reserved transport slots as the only queues; worker creation and the forwarding loop; one-way route gates, submit timing and the operator disable interface
 
 | xref:monitors-and-watchdogs.adoc[Monitors, trip latching and watchdog hooks]
 | monitors on workers and transport legs; trip latching; degraded-mode reporting; watchdog hooks
@@ -119,7 +152,7 @@ Each branch leaves the path at the step that selects it:
 | xref:loss-accounting-and-rpc-errors.adoc[Dispatch loss accounting, retry and RPC errors]
 | per-cause counters, listed discard causes, bounded retries, best-effort RPC errors and the xref:loss-accounting-and-rpc-errors.adoc#sec-shared-requirement-sets-up-l2-streamer[per-frame refusal and refused-startup report sets]
 
-| xref:closed-set-memberships.adoc[Closed-set requirement memberships]
+| xref:closed-set-memberships.adoc[Route table startup storage]
 | the 18 startup-storage requirements and checks for the Streamer’s route table
 |===
 

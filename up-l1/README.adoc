@@ -15,14 +15,14 @@
 
 uP-L1 defines three transport APIs.
 Classic UTransport sends and receives complete xref:../basics/umessage.adoc[`UMessage`] values over a communication protocol.
-Owned UTransport and Zero-Copy UTransport carry _frames_ on routes that the application declares before traffic starts: Owned gives each side a private copy, and Zero-Copy lets each receiver read one shared slot in place.
+Owned UTransport and Zero-Copy UTransport carry _frames_ on routes that the application declares before traffic starts: Owned copies each present payload into a private buffer at each binding boundary, and Zero-Copy carries one shared slot across the binding boundary with no binding-boundary copy.
 Each language library declares the Classic interface (xref:utransport.adoc#dsn-utransport-declaration[Classic interface declaration]) and can also offer Owned, Zero-Copy or both; an application can use several transports in one process.
 A transport library or a binding supplies the concrete implementation behind each interface.
 
 [[three-transports]]
 == The three transport APIs
 
-Choose a transport API by what your application sends and where the payload should live.
+Choose a transport API by what your application sends and where the payload lives; this table compares application-level fit and binding-boundary storage, while binding and wire implementation duties live in the linked chapters.
 
 [cols="2,3,3,3",options="header"]
 |===
@@ -38,10 +38,10 @@ Choose a transport API by what your application sends and where the payload shou
 | a frame, on a declared route
 | a frame, on a declared route
 
-| Payload storage
+| Payload storage (binding boundary)
 | owned by the message
-| a private single-owner buffer for each side: when the frame carries a present payload, one copy for each send that transfers it and one for each receiver that takes it; no payload copy for an absent payload, and no receiving copy when no receiver takes the frame
-| one shared memory slot, written once by the sender and read in place by each receiver
+| a private single-owner buffer for each side across the binding boundary: when a frame carries a present payload, at most one binding copy on each transferring send (xref:utransport-owned/overview-and-send.adoc#req-utransport-owned-send-copies[Owned send copy]) and at most one on each receiving transfer (xref:utransport-owned/receive-and-teardown.adoc#req-utransport-owned-receive-copies[Owned receive copy]); no payload copy for an absent payload, and no receiving copy when no receiver takes the frame
+| one shared memory slot across the binding boundary, written once by the sender and handed to each receiver with no binding-boundary copy (xref:utransport-zerocopy/receive-and-teardown.adoc#req-utransport-zerocopy-receive-no-copy[Zero-Copy receive no-copy]); whether a receiver reads that slot directly or takes an admitted post-admission private copy is governed separately by the route's wire reader policy (xref:wires/native/in-place-and-bounds.adoc#req-wire-native-copies-bounded[native copy budget], xref:wires/native/frame-return-and-examples.adoc#req-wire-native-receive-view[checked native receive view])
 
 | Ownership
 | none beyond the message
@@ -66,7 +66,7 @@ Choose a transport API by what your application sends and where the payload shou
 | Typical fit
 | messaging across devices and networks
 | declared routes where each side keeps a private copy of each frame
-| large payloads on one host, written once and read in place
+| large payloads on one host, written once in shared storage (read directly or through an admitted reader copy policy)
 
 | Interface declared by
 | every language library (`LanguageLibrary`)
@@ -117,18 +117,19 @@ The chapter map further down lists every chapter with its tags; this table gives
 === What the Owned and Zero-Copy transports share
 
 [[_what_the_owned_and_zero_copy_transports_share]]
-A route on either transport is a [[term-pluggable-wire-route]]_Pluggable-Wire route_.
+For [[term-pluggable-wire-route]]_Pluggable-Wire routes_ on Owned and Zero-Copy transports, see the xref:../basics/resources/modes-and-lifetimes.adoc#req-sdk-owned-frame-vocabulary[Pluggable-Wire route definition] and xref:../basics/resources/modes-and-lifetimes.adoc#req-sdk-shared-vocabulary[shared transport vocabulary].
 On such a route, each transmit slot and each Owned-route frame buffer has one owner at a time (xref:../basics/ownership.adoc#req-sdk-owned-frame-one-owner[frame storage ownership]), and so does each decoded value (xref:../basics/ownership.adoc#req-sdk-owned-frame-one-owner-decoded-value[decoded-value ownership rule]).
-After Zero-Copy publication, the middleware owns the immutable slot and each receiver owns its own read-only lease (xref:../basics/ownership.adoc#req-sdk-owned-frame-one-owner-receive-lease[receive lease ownership]); the slot is reused only after every lease has ended (xref:../basics/ownership.adoc#req-sdk-owned-frame-held-not-reused[held-storage reuse rule]) and every xref:bindings/zerocopy.adoc#def-p1-deferred-return[deferred return] has completed. The Owned transport keeps one owner per buffer by copying across the middleware boundary.
+After Zero-Copy publication, the middleware owns the immutable slot and each receiver owns its own read-only lease (xref:../basics/ownership.adoc#req-sdk-owned-frame-one-owner-receive-lease[receive lease ownership]); a Zero-Copy backing slot becomes eligible for reuse on its live route only when every receiver lease on that slot has ended, no receiver queue still keeps a frame on it (every queued delivery hold has been delivered, evicted, cancelled, or released), and every associated physical return, including any xref:bindings/zerocopy.adoc#def-p1-deferred-return[deferred return], has completed (xref:../basics/ownership.adoc#req-sdk-owned-frame-held-not-reused[held-storage reuse rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-slot-back[failed-send recovery rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-no-early-regrant[no early regrant]). The Owned transport keeps one owner per buffer by copying across the middleware boundary.
 
 Both transports have two modes (xref:../basics/resources/modes-and-lifetimes.adoc#req-sdk-mode-two-types[initialization and runtime modes]).
 In initialization mode, the application declares each route, and the language library asks the binding to prepare it.
 The binding refuses a route with a setting that it cannot serve (xref:utransport-owned/overview-and-send.adoc#req-utransport-owned-prepare-refuses-unserved[Owned preparation refusal], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-prepare-refuses-unserved[Zero-Copy preparation refusal]).
 At the transition to runtime mode, the language library checks each prepared route, including the heap class derived from its wire, binding and providers against the class that the route declares, and admits the route or refuses it by name (xref:payload-paths/crossing-refusals-and-route-forms.adoc#admission[admission examples]). In runtime mode, traffic flows.
 
-The flow below assumes a prepared, live route and retained or pulled receipt; its zero-receiver examples assume a fault-free send. A full-route refusal publishes or transfers nothing. Any other send error can come after a receiver already saw the payload, unless the binding's contract guarantees refusal before exposure (xref:utransport-zerocopy/overview-slots-and-send.adoc#zerocopy-send[Zero-Copy send outcomes], xref:utransport-owned/overview-and-send.adoc#handoff-send[Owned send outcomes]); on Zero-Copy, the failed slot returns to use only under the xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-slot-back[failed-send recovery rule].
-On a serialized Zero-Copy route, the Language Library fails the send with `UCode.OutOfRange` before requesting a slot if the wire reports an exact size above the route's payload bound (xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-lending-oversize-not-invalid-argument[Zero-Copy serialized oversize rule]).
-If the wire reports no size before encoding, the library can request a xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-loan-requested-size[bounded attempt slot] within both the payload bound and `max_slot_bytes`.
+The flow below assumes a prepared, live route and retained or pulled receipt; its zero-receiver examples assume a fault-free send. A full-route refusal publishes or transfers nothing. Any other send error can come after a receiver already saw the payload, unless the binding's contract guarantees refusal before exposure (xref:utransport-zerocopy/overview-slots-and-send.adoc#zerocopy-send[Zero-Copy send outcomes], xref:utransport-owned/overview-and-send.adoc#handoff-send[Owned send outcomes]); on Zero-Copy, a failed send consumes the slot and ends sender access at once (xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-send-failure-loan-ended[sender access cut off on failed send]), retry needs a fresh grant and write, and the slot returns to reuse only under the xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-slot-back[failed-send recovery rule] and xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-no-early-regrant[no-early-regrant rule].
+On a serialized Zero-Copy route, a known encoded length exceeding both the route's payload bound and `max_slot_bytes` makes no raw `grantSlot` request and fails with `UCode.OutOfRange` (never `UCode.InvalidArgument`), while a known length exceeding the route's payload bound alone fails with `UCode.OutOfRange` and publishes nothing (xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-oversize[oversize OutOfRange status], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-lending-oversize-not-invalid-argument[Zero-Copy serialized oversize rule]).
+Only on a serialized route whose wire reports no size before encoding, and strictly outside compositions that invoke exact-target fixed-size sizing (xref:bindings/zerocopy.adoc#req-binding-lending-producer-exact-loan-length[fixed-size exact-length slot request]), can the library request a xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-loan-requested-size[bounded attempt slot] within both the payload bound and `max_slot_bytes`.
+On every Zero-Copy send, the library limits the encoder's writable span to at most `requested_bytes` (within current writable storage and the route's payload bound), never the larger physical grant (xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-encoder-region-bound[encoder storage-span bound]): for example, with `64` requested, `128` granted, and `96` needed, the encoder receives `64` bytes, refuses with `UCode.OutOfRange` without publishing, and the library releases the unsent slot once before returning.
 For overflow on a multi-receiver Zero-Copy route with a canonical non-waiting policy (`refuse-newest` or `evict-oldest`), one full receiver does not stop publication to another receiver that has capacity; an admitted binding extension with atomic route-wide refusal instead refuses the whole publication with `ResourceExhausted`, and Owned has no general per-receiver overflow obligation.
 
 .One frame on each transport (prepared, live route; retained or pulled receipt)
@@ -139,8 +140,8 @@ ZERO-COPY ROUTE (prepared, live route; unknown or torn-down route fails grantSlo
     raw grantSlot check:
       requested_bytes > max_slot_bytes .... refused: InvalidArgument, whether or not a slot is free
     otherwise, no free slot ............... refused at once: ResourceExhausted (no wait)
-    otherwise ............................. granted: a transmit slot, payload absent
-  route's wire writes the typed value directly into the slot
+    otherwise ............................. granted: a free transmit slot (>= requested_bytes), payload absent
+  route's wire writes the typed value directly into the slot (encoder capped at requested_bytes)
     encoding succeeds ..................... Language Library records the encoding's complete length
       then exactly one of:
         send(slot) ........................ consumes the slot; no write after send
@@ -151,20 +152,25 @@ ZERO-COPY ROUTE (prepared, live route; unknown or torn-down route fails grantSlo
                                             holds no slot (e.g., every receiver queue refuses the frame
                                             under refuse-newest, or atomic route-wide refusal)
           full queues under evict-oldest .. eviction makes room; the frame is published as above
-          other send error (UCode) ........ binding takes the slot back; sender holds no slot;
-                                            a receiver may already hold a lease, which keeps the
-                                            slot in use; to retry, ask for a new slot and write
-                                            again (a retry can duplicate an earlier exposure)
+          other send error (UCode) ........ send consumes the slot and ends sender access at once;
+                                            any queued frame, active lease, or pending return
+                                            (including a deferred return) keeps the slot out of
+                                            reuse until all three clear; retry needs a fresh grant
+                                            and write (and can duplicate an earlier exposure)
         release(slot), never sent ......... slot given back to the binding, at most once
     encoding fails (serialized example) ... nothing is sent; Language Library releases the unsent
       slot through the binding, then returns the wire's refusal cause:
         unrepresentable/invalid value ..... InvalidArgument
         declared allocation point failed .. ResourceExhausted
-        serialized size exceeds bound/slot. OutOfRange
+        serialized size exceeds payload
+          bound or requested_bytes ........ OutOfRange (e.g., 64 requested, 128 granted, 96 needed
+                                            -> refused, unsent slot released once)
 
   actual receipt (retained or pulled frame, for each receiver handed the published frame):
-    receiver reads the shared slot in place through its own lease, then releases that lease
-    slot is reused only after every lease has ended and every deferred return has completed
+    receiver reads the shared slot through its own lease (direct view, or a post-admission
+    private copy on an admitted native copy route), then releases that lease
+    slot is reusable only when no receiver queue keeps a frame on it, every lease has ended,
+    and every physical return (including any deferred return) has completed
 
 OWNED ROUTE (prepared, live route)
   the route’s wire writes into the Language Library’s private frame
@@ -173,11 +179,13 @@ OWNED ROUTE (prepared, live route)
                                             and keeps no access to the original after return
                                             Language Library releases its original frame
                                             (includes a fault-free zero-receiver send)
-    full route (not transferred) .......... ResourceExhausted; binding keeps no access; Language
+    full route, capacity still prevents
+      transfer (not transferred) .......... ResourceExhausted; binding keeps no access; Language
                                             Library returns the unchanged frame to the caller
+    full route under evict-oldest ......... eviction makes room; frame is transferred as above
     other send error (UCode) .............. binding keeps no access; Language Library returns the
                                             unchanged frame to the caller for retry or release;
-                                            a receiver may already have seen the payload, so a
+                                            a receiver can already have seen the payload, so a
                                             retry can duplicate it
 
   actual receipt (retained or pulled frame, for each receiver handed the transferred frame):
@@ -192,11 +200,11 @@ On push delivery with a borrowed frame, the binding keeps the frame valid only d
 | Stage | Zero-Copy | Owned
 
 | Grant
-| xref:utransport-zerocopy/receive-and-teardown.adoc#req-utransport-zerocopy-unknown-route-grant-not-found[unknown-route grant rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-too-large[oversized-request rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-no-free-slot[no-free-slot rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-no-wait[no-wait rule]
+| xref:utransport-zerocopy/receive-and-teardown.adoc#req-utransport-zerocopy-unknown-route-grant-not-found[unknown-route grant rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-too-large[oversized-request rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-no-free-slot[no-free-slot rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-grant-available[free fitting slot granted], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-no-wait[no-wait rule]
 | The Language Library owns the xref:utransport-owned/overview-and-send.adoc#handoff-lifecycle[private sending frame] before it calls the binding.
 
 | Encoding and refusals
-| xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-payload-length-recorded[length-recording duty], xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-encode-failure-loan-released[encode-failure slot release], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-unrepresentable[unrepresentable value refusal], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-allocation-failed-send[allocation-failed send refusal], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-oversize[oversize OutOfRange status], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-lending-oversize-not-invalid-argument[Zero-Copy serialized oversize rule]
+| xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-loan-requested-size[slot-size request rule], xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-encoder-region-bound[encoder storage-span bound], xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-payload-length-recorded[length-recording duty], xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-encode-failure-loan-released[encode-failure slot release], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-unrepresentable[unrepresentable value refusal], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-allocation-failed-send[allocation-failed send refusal], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-oversize[oversize OutOfRange status], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-lending-oversize-not-invalid-argument[Zero-Copy serialized oversize rule]
 | xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-unrepresentable[unrepresentable value refusal], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-allocation-failed-send[allocation-failed send refusal], xref:wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-oversize[oversize OutOfRange status]
 
 | Publication or transfer
@@ -204,7 +212,7 @@ On push delivery with a borrowed frame, the binding keeps the frame valid only d
 | xref:utransport-owned/overview-and-send.adoc#req-utransport-owned-send-handed-over[Owned transfer outcome], xref:utransport-owned/overview-and-send.adoc#req-utransport-owned-send-no-receivers-transferred[Owned zero-receiver rule], xref:utransport-owned/overview-and-send.adoc#req-utransport-owned-send-overflow[Owned non-waiting overflow]
 
 | Failure and give-back
-| xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-full-refused[Zero-Copy full-route refusal], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-slot-back[failed-send recovery rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#zerocopy-give-back[unsent-slot give-back]
+| xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-full-refused[Zero-Copy full-route refusal], xref:utransport-zerocopy/wire-formats-and-library-duties.adoc#req-sdk-lending-send-failure-loan-ended[sender access cut off on failed send], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-slot-back[failed-send recovery rule], xref:utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-no-early-regrant[no early regrant], xref:utransport-zerocopy/overview-slots-and-send.adoc#zerocopy-give-back[unsent-slot give-back]
 | xref:utransport-owned/overview-and-send.adoc#req-utransport-owned-send-full-refused[Owned full-route refusal], xref:utransport-owned/overview-and-send.adoc#req-utransport-owned-send-failure-reported[Owned send error outcome], xref:utransport-owned/overview-and-send.adoc#req-utransport-owned-send-no-access-after[binding access drop], xref:utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-handoff-send-failure-frame-kept[caller frame retention], xref:utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-handoff-send-failure-frame-unchanged[unchanged failed frame]
 
 | Receipt and lifetime
@@ -247,7 +255,7 @@ A native route is Class 1, or Class 2 when its binding declares middleware alloc
 |===
 
 Each route runs on a transport and a binding that the application selects.
-A configuration using static or caller-provided storage needs no memory provider; where the Language Library takes memory from a memory provider, the application selects that provider for the operation or, if none is selected for the operation, for the object that owns the operation.
+A configuration using static or caller-provided storage needs no memory provider; where the Language Library acquires new storage from a memory provider, the application selects that provider for the operation or, if none is selected for the operation, for the object that owns the operation, while resizing or releasing an existing held block targets the supplying provider (or an equivalent handle under its contract).
 
 [cols="2,4,4",options="header"]
 |===
@@ -262,8 +270,8 @@ A configuration using static or caller-provided storage needs no memory provider
 | xref:bindings/README.adoc[bindings catalog], xref:bindings/common.adoc[shared binding rules] and xref:bindings/zerocopy.adoc[Zero-Copy slot rules]
 
 | Memory provider (optional)
-| where the Language Library sends its memory requests. Selecting a provider grants no heap permit and establishes no resource guarantee.
-| xref:../basics/resources/memory-providers.adoc#req-sdk-owned-frame-provider-selection[Pluggable-Wire provider selection], xref:../basics/resources/startup-memory.adoc#req-sdk-memory-minimal-origin[static-only storage] and xref:../basics/resources/memory-provider-usage.adoc#req-sdk-owned-frame-provider-ownership[allocation block ownership]
+| where the Language Library sends requests for *new storage* (operation override over object selection); resizing or releasing an existing held block always targets the supplying provider or an equivalent handle under its contract (for example, if an object on provider `A` holds block `B1` from `A` and one operation overrides to `B`, new storage goes to `B` while releasing or resizing `B1` goes to `A` or an equivalent handle). Selecting a provider grants no heap permit and establishes no resource guarantee.
+| xref:../basics/resources/memory-providers.adoc#req-sdk-owned-frame-provider-selection[Pluggable-Wire provider selection], xref:../basics/resources/memory-providers.adoc#routing-existing-held-block[existing held blocks], xref:../basics/resources/startup-memory.adoc#req-sdk-memory-minimal-origin[static-only storage] and xref:../basics/resources/memory-provider-usage.adoc#req-sdk-owned-frame-provider-ownership[allocation block ownership]
 |===
 
 [[classic-beside]]

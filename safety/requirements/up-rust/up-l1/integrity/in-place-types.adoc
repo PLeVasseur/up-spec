@@ -13,8 +13,9 @@
 // SPDX-FileType: DOCUMENTATION
 // SPDX-License-Identifier: Apache-2.0
 
-A native route lets a reader borrow payload bytes directly through a typed view, so every bit pattern is valid for the viewed type before any frame reaches a reader.
-The element enforces bit-pattern validity and checked integer getters on every viewed in-place type (including derive-generated code), the derive rejects invalid types at build time, and frame admission checks payload size, address alignment and type identity before reader visibility.
+In-place native safety rests on three distinct pillars: build-time type eligibility, access safety against concurrent writes, and per-frame admission checks.
+Two build-time conditions govern every viewed in-place type (including derive-generated code): every initialized bit pattern is valid for the stored representation (<<req-ssr-integrity-any-bits,any-bit-pattern types>>), and restricted-domain fields are stored as integers behind checked getters validating membership in the exact declared logical encoding set (<<req-ssr-integrity-checked-getters,integer fields>>, <<req-ssr-integrity-checked-getters-provided,checked getters>>, <<req-ssr-integrity-derive-refuses-invalid-bits,build-time derive rejection>>, <<req-ssr-integrity-generated-code,generated-code conformance>>).
+Access safety—excluding racing writes while a check or view lasts—is established separately by shared-view preconditions or private copy isolation rather than by bit-pattern validity, and per-frame admission checks size, alignment and applicable identity predicates once for frames reaching native payload admission (<<req-ssr-integrity-size-checked-at-admission,size check>>, <<req-ssr-integrity-alignment-checked-at-admission,alignment check>>, <<req-ssr-integrity-identity-checked,identity check>>).
 Part of xref:README.adoc[uP-L1 integrity levels and copy routes].
 
 [[sec-in-place-types-and-composition]]
@@ -23,32 +24,54 @@ Part of xref:README.adoc[uP-L1 integrity levels and copy routes].
 [[sec-in-place-types-and-admission]]
 === In-place types, checked getters and frame admission
 
-In-place safety separates build-time type constraints from per-frame admission checks.
-At build time, every viewed native type accepts every bit pattern: fields that would otherwise have invalid bit patterns (`+bool+`, `+char+`, enums with invalid discriminants) are stored as integers behind checked getters, and the derive rejects non-conforming types before any route can carry them.
+In-place safety separates build-time type eligibility from runtime access safety and per-frame admission checks.
+At build time, every viewed native type accepts every initialized bit pattern: fields with restricted logical encodings (`+bool+`, `+char+`, enums with invalid discriminants) are stored as integers behind checked getters that accept declared encodings and reject every undeclared bit pattern (both out-of-range values and interior holes), and the derive rejects non-conforming types at compile time.
 Because a typed view cannot remain sound while a lower-integrity writer races its bytes, checking once at admission applies only where view conditions exclude concurrent writes; routes from a lower or unknown writer take the <<shared-sets.adoc#def-ssr-integrity-copy-and-admission-set,copy route>> and validate on the element's own copy.
 Under the native protection composition, every native check runs before the E2E wire so no native refusal mutates E2E state, and the header-only branch never computes an inner value address or forms a view.
 
-.In-place type and admission checks by route kind
+*Local geometry symbols (native protection composition).*
+Following xref:../wires/e2e/inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire[E2E native wrapping geometry]: `H` is the E2E header length, `A` is the inner native type's alignment, `N` is the inner native type's size, `I` is `H` rounded up to a multiple of `A`, `E = I + N` is the Value outer extent, and `P` is the frame's outer payload extent.
+On topic and request routes, `P = E` even when `N = 0`; `E = H` holds when `N = 0` *only* if `A` divides `H` (for example, `H = 48, A = 8, N = 0` gives `I = E = 48 = H`, whereas an over-aligned zero-sized type with `H = 48, A = 64, N = 0` gives `I = E = 64 > H`).
+
+*Entry condition for the admission rows below.*
+Native payload admission checks apply strictly to frames that reach native payload admission *after* the earlier exits of xref:../payload-paths/encoding-comparison.adoc#sec-pp-encoding-check[the ordered encoding-comparison precedence table] (earlier metadata, applicable current-tenure tie, membership and TTL exits; Exit 2 `+unprotected+` on E2E-protected receive routes; and Exit 3 commstatus completion on non-E2E RPC response routes).
+
+.In-place type eligibility, earlier encoding-precedence exits and native payload admission checks (informative)
 [cols="2,3,3,3",options="header"]
 |===
-| Stage / route kind | What is checked | Failure outcome | Governing rules
+| Stage / route kind | What is checked | Outcome / failure handling | Governing rules
 
 | Viewed in-place types (element & derive)
-| Element admits views only for all-bit-pattern types whose restricted-range fields use integers with checked getters (including derive-generated code); derive checks fields at build time
+| Element admits views only for all-bit-pattern types whose restricted-domain fields use integers with checked getters validating membership in the declared encoding set (including derive-generated code); derive checks fields at build time
 | Derive rejects non-conforming types at compile time; element exposes no view of types with invalid bit patterns
 | <<req-ssr-integrity-any-bits,Any-bit-pattern types>>, <<req-ssr-integrity-checked-getters,integer fields>>, <<req-ssr-integrity-checked-getters-provided,checked getters>>, <<req-ssr-integrity-derive-refuses-invalid-bits,derive rejection>>, <<req-ssr-integrity-generated-code,generated-code conformance>>
 
-| Admission: unprotected native route
-| Payload size and address alignment against agreed layout, plus frame identity (each once)
+| Earlier exit (before native admission): protected receive route with non-E2E identifier or absent payload
+| Intercepted at Exit 2 of xref:../payload-paths/encoding-comparison.adoc#sec-pp-encoding-check[encoding precedence]
+| Exits under the single `+unprotected+` refusal set (xref:../wires/e2e/native-protection-and-sets.adoc#def-ssr-e2e-unprotected-frame-refusal-set[unprotected E2E refusal set]); zero mismatch count, zero wire/decode invocation and no RPC server answer
+| xref:../wires/e2e/native-protection-and-sets.adoc#def-ssr-e2e-unprotected-frame-refusal-set[Unprotected E2E refusal set]
+
+| Earlier exit (before native admission): non-E2E RPC response route, TTL-admitted tied non-`Ok` response (including undeclared identifier, absent payload or unrecognized nonzero status)
+| Intercepted at Exit 3 of xref:../payload-paths/encoding-comparison.adoc#sec-pp-encoding-check[encoding precedence]
+| Call completes directly with that raw numeric non-`Ok` commstatus; zero native shape/identity checks, zero mismatch refusal, zero mismatch or missing-payload count and zero wire invocation
+| xref:../../up-l2/api/rpc-server-requests.adoc#req-ssr-rpc-failed-response-completes[Non-E2E non-Ok response completion]
+
+| Admitted frame with ordinary undeclared identifier (non-E2E route, excluding Exit 3)
+| Numeric wire-encoding identifier comparison against route wires (checked once)
+| Refused once under the mismatch cause and counted once (tied `Ok` RPC call stays open; RPC server request answers `+InvalidArgument+`)
+| <<req-ssr-integrity-identity-checked,Identity check>>, <<req-ssr-integrity-identity-checked-once,single identity check>>, <<req-ssr-integrity-failed-frame-refused,refusal>>, <<req-ssr-integrity-failed-frame-counted,refusal count>>
+
+| Native admission: unprotected native route (after earlier exits)
+| Payload size and address alignment against agreed layout, plus wire encoding identifier, writer layout identity and writer ABI (each once)
 | Frame refused before reader visibility and counted
 | <<req-ssr-integrity-size-checked-at-admission,Size check>>, <<req-ssr-integrity-alignment-checked-at-admission,alignment check>>, <<req-ssr-integrity-identity-checked,identity check>>, <<req-ssr-integrity-identity-checked-once,single identity check>>, <<req-ssr-integrity-failed-frame-refused,refusal>>, <<req-ssr-integrity-failed-frame-counted,refusal count>>
 
-| Admission: native protection composition (value branch)
-| Outer extent equals `E` (required on all topic and request routes, including zero-sized requests where `P = E = H`); on copy route, copy storage `A`-aligned at check 1; wire encoding identifier, writer layout identity and writer ABI checked once; after writer agreement, independent outer-address `A`-alignment check (without trusting header fields), then numeric checked-arithmetic inner-value address aligned to `A`
+| Native admission: native protection composition (value branch, after earlier exits)
+| Outer extent equals `E` (required on all topic and request routes, including zero-sized requests where `P = E = I`, equal to `H` only when `A` divides `H`); on copy route, copy storage `A`-aligned at check 1; wire encoding identifier, writer layout identity and writer ABI checked once; after writer agreement, independent outer-address `A`-alignment check (without trusting header fields), then numeric checked-arithmetic inner-value address aligned to `A`
 | Out-of-set outer extent, unestablished agreement, misaligned outer/inner address or mismatched wire encoding is refused once before reader visibility and counted
 | <<req-ssr-integrity-size-checked-at-admission,Size check>>, <<req-ssr-integrity-alignment-checked-at-admission,alignment check>>, <<native-protection-composition.adoc#req-ssr-integrity-composition-outer-address-checked,independent outer alignment>>, <<req-ssr-integrity-identity-checked,identity check>>, <<req-ssr-integrity-identity-checked-once,single identity check>>, <<req-ssr-integrity-failed-frame-refused,refusal>>, <<req-ssr-integrity-failed-frame-counted,refusal count>>
 
-| Admission: native protection composition (header-only branch)
+| Native admission: native protection composition (header-only branch, after earlier exits)
 | Outer extent equals `H` (response routes only); copy storage `A`-aligned at check 1 on copy route; route wire-encoding identifier checked once; skips writer layout identity, writer ABI and inner-address check (no inner address computed)
 | Header-only response with out-of-set outer extent or mismatched route wire encoding is refused once before reader visibility and counted; valid header-only response yields a Control or Failed outcome with no typed view
 | <<req-ssr-integrity-size-checked-at-admission,Size check>>, <<req-ssr-integrity-alignment-checked-at-admission,alignment check>>, <<req-ssr-integrity-identity-checked,identity check>>, <<req-ssr-integrity-identity-checked-once,single identity check>>, <<req-ssr-integrity-failed-frame-refused,refusal>>, <<req-ssr-integrity-failed-frame-counted,refusal count>>
@@ -57,10 +80,10 @@ Under the native protection composition, every native check runs before the E2E 
 *Boundary examples (native protection composition).*
 
 * *Non-zero inner type (`E != H`):* With header size `H = 48`, inner alignment `A = 8` and inner type size `N = 16`, the value outer extent is `E = 64`. A Value frame of extent `64` passes size admission even though `64 != N`; on a response route, a header-only Control or Failed frame of extent `48` also passes without checking an inner address, while extents `47`, `56` or `65` (or `48` on a request route, where `P = E = 64` is required) are refused once and counted.
-* *Zero-sized inner type (`E == H`):* For an RPC zero-sized type with `H = 48`, `A = 8` and `N = 0`, `I = E = H = 48`. A request with `P = 48` equals `E` and passes size admission on the value branch; on a response route, `P = 48` is disambiguated between the value branch and the header-only branch by the check-3 shape selector (<<native-protection-composition.adoc#req-ssr-integrity-composition-shape-selector,shape selector>>).
+* *Zero-sized inner type where `A` divides `H` (`E == H`):* For an RPC zero-sized type with `H = 48`, `A = 8` and `N = 0`, `A` divides `H` so `I = E = H = 48`. A request with `P = 48` equals `E` and passes size admission on the value branch; on a response route, `P = 48` is disambiguated between the value branch and the header-only branch by the check-3 shape selector (<<native-protection-composition.adoc#req-ssr-integrity-composition-shape-selector,shape selector>>).
+* *Over-aligned zero-sized inner type where `A` does not divide `H` (`E > H`):* With `H = 48`, `A = 64` and `N = 0`, `I = 64` and `E = 64 > H = 48`. A request or Value response requires `P = E = 64` (including the initialized `[48, 64)` alignment gap), whereas a header-only Control or Failed response uses `P = H = 48` and skips check 4 without computing an inner address.
 
 [[req-ssr-integrity-any-bits]]
-.In-place types accept every bit pattern (`+req~ssr-integrity-any-bits~1+`)
 [.specitem,oft-sid="req~ssr-integrity-any-bits~1",oft-title="In-place types accept every bit pattern",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *In-place types.*
@@ -83,9 +106,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: test (<<case-ip1,IP1>>)
 
-With no invalid bit patterns, a later bad write can only leave a wrong value.
-A checked getter reports a value outside its field's range.
-A wrong value inside that range is for whatever end-to-end protection the system supplies to detect, on the routes for which the integrator requires it (xref:../../../../elements/up-rust/assumptions-of-use/e2e-selection-and-mechanisms.adoc#aou-seooc-e2e-protection[the integrator decides which routes need end-to-end protection]).
+With no invalid bit patterns, a later bad write leaves a valid integer representation rather than undefined behaviour.
+A checked getter validates membership in the field's exact declared logical encoding set, reporting an error for every undeclared bit pattern (whether out of range or an interior discriminant hole).
+A wrong value that still falls within the declared encoding set is for whatever end-to-end protection the system supplies to detect, on the routes for which the integrator requires it (xref:../../../../elements/up-rust/assumptions-of-use/e2e-selection-and-mechanisms.adoc#aou-seooc-e2e-protection[the integrator decides which routes need end-to-end protection]).
 That protection is the system's, and it need not be the route's wire.
 
 The derive runs when a type is built, so a type that breaks the rule is refused before any route can carry it.
@@ -93,11 +116,10 @@ The derive runs when a type is built, so a type that breaks the rule is refused 
 *Rationale.*
 A check made once cannot hold while a faulty writer can still change the bytes.
 Checking once, before any reader sees the frame, makes a malformed frame one counted refusal instead of an error at each reader.
-With no invalid bit patterns, a bad write can only produce an out-of-range value that a checked getter reports, or an in-range wrong value left to system-level end-to-end protection where the integrator requires it (xref:../../../../elements/up-rust/assumptions-of-use/e2e-selection-and-mechanisms.adoc#aou-seooc-e2e-protection[integrator E2E selection]).
+With no invalid bit patterns, a bad write can only produce an undeclared bit pattern (out of range or an interior hole) that a checked getter reports, or a wrong but declared encoding left to system-level end-to-end protection where the integrator requires it (xref:../../../../elements/up-rust/assumptions-of-use/e2e-selection-and-mechanisms.adoc#aou-seooc-e2e-protection[integrator E2E selection]).
 View synchronization and writer-level rules exclude concurrent writes on shared views (<<integrity-levels-and-views.adoc#sec-zero-copy-views,zero-copy view conditions>>).
 
 [[req-ssr-integrity-checked-getters]]
-.Fields with invalid values are integers (`+req~ssr-integrity-checked-getters~1+`)
 [.specitem,oft-sid="req~ssr-integrity-checked-getters~1",oft-title="Fields with invalid values are integers",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *No invalid bit pattern.*
@@ -110,7 +132,6 @@ Allocated to:: the element
 Verification:: test (<<case-ip1,IP1>>)
 
 [[req-ssr-integrity-checked-getters-provided]]
-.Fields with invalid values have checked getters (`+req~ssr-integrity-checked-getters-provided~1+`)
 [.specitem,oft-sid="req~ssr-integrity-checked-getters-provided~1",oft-title="Fields with invalid values have checked getters",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *No invalid bit pattern.*
@@ -127,7 +148,6 @@ Allocated to:: the element
 Verification:: test (<<case-ip1,IP1>>)
 
 [[req-ssr-integrity-derive-refuses-invalid-bits]]
-.Derive rejects types with invalid bit patterns (`+req~ssr-integrity-derive-refuses-invalid-bits~1+`)
 [.specitem,oft-sid="req~ssr-integrity-derive-refuses-invalid-bits~1",oft-title="The derive refuses a type with an invalid bit pattern when the type is built",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *At build time.*
@@ -140,7 +160,6 @@ Allocated to:: the derive, for its refusal of a type that breaks the rule
 Verification:: compile-fail (<<case-ip2,IP2>>)
 
 [[req-ssr-integrity-generated-code]]
-.Derive-generated code satisfies bit-pattern validity rules (`+req~ssr-integrity-generated-code~1+`)
 [.specitem,oft-sid="req~ssr-integrity-generated-code~1",oft-title="The element meets the bit-pattern rules for the code that the derive generates into its build",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *At build time.*
@@ -153,7 +172,6 @@ Allocated to:: the element
 Verification:: test (<<case-ip1,IP1>>)
 
 [[req-ssr-integrity-size-checked-at-admission]]
-.In-place payload size checked once at admission (`+req~ssr-integrity-size-checked-at-admission~1+`)
 [.specitem,oft-sid="req~ssr-integrity-size-checked-at-admission~1",oft-title="An in-place frame's payload size is checked once, at admission",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* check an in-place frame's payload size once, when the frame is admitted, before any reader can see it: on an unprotected native route, against the payload size that the type's agreed layout fixes; on a route that selects the native protection composition, as the frame's outer extent against the route's admitted extent set (E for a Value; H for a header-only Control or Failed response on a response route) that <<native-protection-composition.adoc#req-ssr-integrity-composition-outer-extent,Outer extent checked against route's admitted set>> states, and not against the inner type's size N.
@@ -178,7 +196,6 @@ Allocated to:: the element
 Verification:: test (<<case-ip3,IP3>>, <<case-ip4,IP4>>)
 
 [[req-ssr-integrity-alignment-checked-at-admission]]
-.In-place payload alignment checked once at admission (`+req~ssr-integrity-alignment-checked-at-admission~1+`)
 [.specitem,oft-sid="req~ssr-integrity-alignment-checked-at-admission~1",oft-title="An in-place frame's payload-address alignment is checked once, at admission",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* perform each applicable in-place payload-address alignment check exactly once at admission before reader visibility: on an unprotected native route, the alignment of the address at which the payload lies against the alignment that the type's agreed layout fixes.
@@ -217,11 +234,10 @@ Checking size, alignment and identity once at admission turns a malformed frame 
 Under the native protection composition, even when `I` exceeds `H`, the header-only branch computes no address beyond the header; pointer allocation bounds and provenance for size-zero views are established at source level.
 
 [[req-ssr-integrity-identity-checked]]
-.In-place frame identity checked before reader visibility (`+req~ssr-integrity-identity-checked~1+`)
-[.specitem,oft-sid="req~ssr-integrity-identity-checked~1",oft-title="An in-place frame's identity is checked at admission, before any reader can see it",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+[.specitem,oft-sid="req~ssr-integrity-identity-checked~2",oft-title="An in-place frame reaching native payload admission has its applicable identity predicates checked before any reader can see it",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
-The element *MUST* check an in-place frame's applicable identity predicates when the frame is admitted, before any reader can see it: the frame's wire encoding identifier against the route's declared wire identifiers (xref:../payload-paths/encoding-comparison.adoc#sec-pp-encoding-check[payload encoding comparison]), and—for every unprotected native frame and every value-branch frame under the native protection composition—the writer's type layout identity (xref:../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-complete-comparison[complete layout-identity comparison]) and writer ABI (xref:../peers/native-abi-fingerprint.adoc#sec-native-abi-agreement[native ABI fingerprint]) against the reader's agreed layout and ABI.
-On a route selecting the native protection composition, a header-only response skips the value-branch writer layout-identity and writer ABI checks (<<native-protection-composition.adoc#req-ssr-integrity-composition-header-only-no-value-checks,header-only branch skips writer layout-identity check>> and <<native-protection-composition.adoc#req-ssr-integrity-composition-header-only-no-abi-check,header-only branch skips writer ABI check>>) while retaining route wire-encoding admission.
+The element *MUST* check an in-place frame's applicable identity predicates when the frame reaches native payload admission after the earlier exits of xref:../payload-paths/encoding-comparison.adoc#sec-pp-encoding-check[the ordered encoding-comparison precedence table] (preserving earlier metadata, applicable current-tenure tie, membership and TTL exits, Exit 2 `+unprotected+` refusal on E2E-protected receive routes for non-E2E identifiers or absent payloads, and Exit 3 numeric commstatus completion on non-E2E RPC response routes for TTL-admitted tied non-`Ok` responses—even with an undeclared identifier, absent payload or unrecognized nonzero status, where no native check, mismatch refusal or count runs), before any reader can see it: the frame's wire encoding identifier against the route's declared wire identifiers (xref:../payload-paths/encoding-comparison.adoc#sec-pp-encoding-check[payload encoding comparison]), and—for every admitted unprotected native frame and every admitted value-branch frame under the native protection composition—the writer's type layout identity (xref:../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-complete-comparison[complete layout-identity comparison]) and writer ABI (xref:../peers/native-abi-fingerprint.adoc#sec-native-abi-agreement[native ABI fingerprint]) against the reader's agreed layout and ABI.
+On a route selecting the native protection composition, an admitted header-only response skips the value-branch writer layout-identity and writer ABI checks (<<native-protection-composition.adoc#req-ssr-integrity-composition-header-only-no-value-checks,header-only branch skips writer layout-identity check>> and <<native-protection-composition.adoc#req-ssr-integrity-composition-header-only-no-abi-check,header-only branch skips writer ABI check>>) while retaining route wire-encoding admission.
 
 An in-place frame is a frame of a native route.
 --
@@ -232,7 +248,6 @@ Allocated to:: the element
 Verification:: test (<<case-ip7,IP7>>)
 
 [[req-ssr-integrity-identity-checked-once]]
-.In-place frame identity checked at most once (`+req~ssr-integrity-identity-checked-once~1+`)
 [.specitem,oft-sid="req~ssr-integrity-identity-checked-once~1",oft-title="An in-place frame's identity is checked at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* check an in-place frame's identity at most once.
@@ -246,7 +261,6 @@ Allocated to:: the element
 Verification:: test (<<case-ipi1,IPI1>>)
 
 [[req-ssr-integrity-failed-frame-refused]]
-.Failed in-place admission frame is refused (`+req~ssr-integrity-failed-frame-refused~1+`)
 [.specitem,oft-sid="req~ssr-integrity-failed-frame-refused~1",oft-title="An in-place frame that fails its admission check is refused",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* refuse a frame that fails the check of its identity or of its shape at admission.
@@ -262,7 +276,6 @@ Verification:: test (<<case-ip7,IP7>>)
 NOTE: Size, alignment and identity checks alone do not make arbitrary bit patterns valid; forming a typed view over initialized bytes is sound because of the build-time all-bit-pattern representation rule (<<req-ssr-integrity-any-bits,in-place types accept every bit pattern>>), and individual fields can still report logical-domain errors through their checked getters (<<case-ip1,IP1>>).
 
 [[req-ssr-integrity-failed-frame-counted]]
-.Failed in-place admission frame is counted (`+req~ssr-integrity-failed-frame-counted~1+`)
 [.specitem,oft-sid="req~ssr-integrity-failed-frame-counted~1",oft-title="Each in-place frame that fails its admission check is counted",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* count each frame that fails the check of its identity or of its shape at admission.
@@ -339,8 +352,11 @@ a|
 | [[case-ip7]]IP7
 | test
 a|
-* *Stimulus:* Record baseline refusal counts, then deliver on an unprotected native route (a) one valid in-place frame, (b) wrong payload size, (c) misaligned payload address, (d) mismatched wire encoding identifier, (e) mismatched writer layout identity, and (f) mismatched writer ABI; separately, on a native protection composition response route from a writer whose layout identity and ABI are unestablished, deliver (g) a header-only Control/Failed response.
-* *Expected:* The valid frame (a) passes admission and reaches the reader; each malformed frame (b–f) is refused at admission before any reader sees it and increments its refusal counter by one; the header-only response (g) retains route wire-encoding admission, skips writer layout-identity and writer ABI checks, and is accepted as a Control/Failed outcome with no typed view.
+* *Stimulus:* Record unsaturated baseline refusal counts and instrument value-branch layout-identity, writer-ABI and wire invocation counters, then deliver:
+** *Unprotected native route:* (a) one valid in-place frame, (b) wrong payload size, (c) misaligned payload address, (d) ordinary undeclared wire encoding identifier (excluding Exit 3), (e) mismatched writer layout identity, and (f) mismatched writer ABI;
+** *Earlier-exit controls (paired alongside (d)):* (h) on a non-E2E native RPC response route, a TTL-admitted tied non-`Ok` response (including an unrecognized nonzero commstatus) carrying an undeclared identifier (and separately an absent payload), and (i) on a protected native receive route, a frame carrying a non-E2E identifier (such as the inner wire identifier);
+** *Protected header-only response:* (g) on an eligible native protection composition response route whose peer passes setup/discovery peer-fingerprint checks (keeping missing or differing peer fingerprints as a separate earlier rejection under xref:../peers/native-abi-fingerprint.adoc#sec-native-abi-agreement[native ABI fingerprint]), inject unavailable value-branch layout-identity and writer-ABI agreement strictly at the per-frame comparison boundary (as in <<native-protection-composition.adoc#case-nc1,NC1>>) and deliver a header-only Control/Failed response.
+* *Expected:* The valid frame (a) passes admission and reaches the reader; each malformed admitted frame (b–f) is refused once at admission before any reader sees it and increments its refusal counter by `1`; the tied non-`Ok` response (h) completes its RPC call with that raw numeric nonzero status with `0` native checks, `0` mismatch refusals, `0` mismatch or missing-payload counts and `0` wire invocations; the non-E2E frame (i) on the protected route exits earlier under the single `+unprotected+` refusal set with `0` mismatch counts and `0` wire invocations; and the header-only response (g) retains route wire-encoding admission, records `0` invocations of value-branch layout-identity and writer-ABI checks, and yields a Control/Failed outcome with no typed view.
 a|
 * <<req-ssr-integrity-identity-checked,In-place frame identity checked before reader visibility>> (scope: identity checked at admission)
 * <<req-ssr-integrity-failed-frame-refused,Failed in-place admission frame is refused>>

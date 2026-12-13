@@ -24,14 +24,20 @@ Part of xref:README.adoc[up-rust SEooC requirements: up-l2/api].
 [[sec-rpc-deadlines-and-completion]]
 == Call deadlines, tenure completion and slot return
 
-Every RPC call follows a single logical deadline and three distinct lifetime transitions:
+This section organizes RPC call lifetimes across three linked topics:
 
-* *Deadline (`D = request creation time + request TTL`):* every RPC request carries a positive wall-clock TTL; a response accepted at or before `D` is timely, one accepted strictly after `D` is refused, and an unanswered call ends with an error by `D`; if it is still pending at `D` without timely acceptance, it expires (<<req-ssr-peer-rpc-ends,RPC calls always end>>, <<req-ssr-peer-rpc-unanswered-call-ends-with-error,unanswered RPC calls fail with error by TTL>>). An accepted failure answer or an exact zero-receiver report resolves the call immediately without waiting out its TTL (<<req-ssr-peer-rpc-reported-failure,answered call failures resolve immediately upon wire acceptance>>, <<req-ssr-peer-rpc-reported-count-failure,receiver-count call failures resolve immediately without awaiting TTL>>).
-* *Boundary example:* a request created at 100 ms with a 10 ms TTL has deadline `D = 110 ms`. A successful `+Ok+` response that passes all its arrival checks and completes the call at 110 ms succeeds even if the caller wakes at 115 ms; arrival at 109 ms followed by completion attempted at 111 ms is too late and ends as expired.
-* *Three separate slot and storage transitions:*
-  1. *Logical completion* ends call tenure immediately against later responses without waiting for deferred release (<<req-ssr-peer-rpc-tenure-ended,accepted responses end call tenure against later responses>>, <<req-ssr-peer-rpc-completion-no-release-wait,RPC call completion never awaits owned-resource release>>).
-  2. *Slot return* gives the slot back to the call table only when **all three** hold: tenure has ended, the call's lease has dropped, and nothing held by the slot awaits release (<<req-ssr-peer-rpc-slot-returned,call slots return once pending release clears>>).
-  3. *Storage accounting* keeps storage awaiting release charged within admitted route capacity—and ineligible for reuse—until release completes, whether the slot or a release service holds it (<<req-ssr-peer-rpc-release-storage-charged,call-owned storage stays charged until release completes>>).
+* *Call deadline and immediate failure resolution:* <<req-ssr-peer-rpc-ends,RPC calls always end>>, <<req-ssr-peer-rpc-unanswered-call-ends-with-error,unanswered RPC calls fail with error by TTL>>, <<req-ssr-peer-rpc-reported-failure,answered call failures resolve immediately upon wire acceptance>>, and <<req-ssr-peer-rpc-reported-count-failure,receiver-count call failures resolve immediately without awaiting TTL>>.
+* *Tenure end and non-waiting completion:* <<req-ssr-peer-rpc-tenure-ended,accepted responses end call tenure against later responses>> (with sibling tenure-end rules for TTL, cancellation, peer failure and no-server failure) and <<req-ssr-peer-rpc-completion-no-release-wait,RPC call completion never awaits owned-resource release>>.
+* *Slot return and pending-release storage accounting:* <<req-ssr-peer-rpc-slot-returned,conditions for returning a call slot to the table>> (all three of: ended tenure, dropped call lease, and zero pending release held by the slot), <<req-ssr-peer-rpc-slot-not-returned-early,call slots stay held while release remains pending>>, and <<req-ssr-peer-rpc-release-storage-charged,call-owned storage stays charged until release completes>> (whether the slot or a release service holds it).
+
+.Worked example: logical deadline boundary (informative — verified by <<case-dc1,DC1>>)
+[NOTE]
+====
+Assume an RPC request is created at `t0 = 100 ms` with a positive wall-clock TTL of `10 ms`, giving logical deadline `D = 110 ms`, and that any arriving `+Ok+` response has already passed all prior envelope, metadata, peer, tenure-tie, membership, response-TTL and applicable admission/wire checks:
+
+* *Timely completion at `D`:* the element commits completion of the call with the wire-accepted response at `110 ms`. The call succeeds even if the caller only wakes and observes the result at `115 ms` (commitment at the element, not caller wake-up, is the acceptance event).
+* *Late attempted completion at `D + 1 ms`:* the response arrives at `109 ms` and passes its wire check by `110 ms`, but completion is attempted only at `111 ms`. Because commitment falls strictly after `D`, the response does not complete the call and the call ends as expired.
+====
 
 A vanished server cannot release its client resources, so the client needs its own expiration path and a reusable call slot. Waiting out the TTL of a call whose failure is already known would only delay the error.
 
@@ -72,7 +78,6 @@ a|
 |===
 
 [[req-ssr-peer-rpc-ends]]
-.RPC calls always end (`+req~ssr-peer-rpc-ends~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-ends~1",oft-title="RPC calls always end",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* give every RPC call a deadline `D` equal to the request's creation time plus the request's positive TTL.
@@ -90,7 +95,6 @@ The TTL is a logical deadline (xref:../../up-l1/runtime/bounded-work-and-waits.a
 A TTL of 0 means that a message never expires (xref:../../../../../basics/uattributes.adoc[UAttributes], `+dsn~up-attributes-ttl~2+`), so a call needs a positive one to end.
 
 [[req-ssr-peer-rpc-unanswered-call-ends-with-error]]
-.Unanswered RPC calls fail with error by TTL (`+req~ssr-peer-rpc-unanswered-call-ends-with-error~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-unanswered-call-ends-with-error~1",oft-title="A call whose server has vanished or never answers completes with an error by its TTL",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* complete with an error, by its TTL, a call whose server has vanished or never answers (<<req-ssr-peer-rpc-ends,RPC calls always end>>).
@@ -102,7 +106,6 @@ Allocated to:: the element
 Verification:: test, fault-injection (<<case-dc2,DC2>>, <<case-dc3,DC3>>)
 
 [[req-ssr-peer-rpc-reported-failure]]
-.Answered call failures resolve immediately upon wire acceptance (`+req~ssr-peer-rpc-reported-failure~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-reported-failure~1",oft-title="A call whose failure is reported by an answer has its outcome set once its wire accepts it, without waiting out its TTL",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *A failure that is reported to the element.*
@@ -115,7 +118,6 @@ Allocated to:: the element
 Verification:: test (<<case-dc4,DC4>>)
 
 [[req-ssr-peer-rpc-reported-count-failure]]
-.Receiver-count call failures resolve immediately without awaiting TTL (`+req~ssr-peer-rpc-reported-count-failure~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-reported-count-failure~1",oft-title="A call whose failure is reported by the binding's receiver count has its outcome set at once, without waiting out its TTL",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *A failure that is reported to the element.*
@@ -128,7 +130,6 @@ Allocated to:: the element
 Verification:: test (<<case-dcr1,DCR1>>)
 
 [[req-ssr-peer-rpc-tenure-ended]]
-.Accepted responses end call tenure against later responses (`+req~ssr-peer-rpc-tenure-ended~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tenure-ended~1",oft-title="A call's tenure ends at completion by an accepted response, so that no later response completes it",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 When a call completes by an accepted response, the element *MUST* end the call's tenure so that no later response completes it.
@@ -140,7 +141,6 @@ Allocated to:: the element
 Verification:: test (<<case-dc6,DC6>>)
 
 [[req-ssr-peer-rpc-tenure-ended-ttl]]
-.TTL expiry ends call tenure against later responses (`+req~ssr-peer-rpc-tenure-ended-ttl~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tenure-ended-ttl~1",oft-title="A call's tenure ends at completion by its TTL, so that no later response completes it",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 When a call completes by its TTL, the element *MUST* end the call's tenure so that no later response completes it.
@@ -152,7 +152,6 @@ Allocated to:: the element
 Verification:: test (<<case-dc7,DC7>>)
 
 [[req-ssr-peer-rpc-tenure-ended-cancellation]]
-.Call cancellation ends call tenure against later responses (`+req~ssr-peer-rpc-tenure-ended-cancellation~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tenure-ended-cancellation~1",oft-title="A call's tenure ends at completion by its cancellation, so that no later response completes it",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 When a call completes by its cancellation, the element *MUST* end the call's tenure so that no later response completes it.
@@ -164,7 +163,6 @@ Allocated to:: the element
 Verification:: test (<<case-dc8,DC8>>)
 
 [[req-ssr-peer-rpc-tenure-ended-peer-failure]]
-.Peer failure ends call tenure against later responses (`+req~ssr-peer-rpc-tenure-ended-peer-failure~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tenure-ended-peer-failure~1",oft-title="A call's tenure ends at completion by a peer's failure, so that no later response completes it",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 When a call completes by a peer's failure, the element *MUST* end the call's tenure so that no later response completes it.
@@ -176,7 +174,6 @@ Allocated to:: the element
 Verification:: test (<<case-dc9,DC9>>)
 
 [[req-ssr-peer-rpc-tenure-ended-no-server]]
-.No-server failure ends call tenure immediately (`+req~ssr-peer-rpc-tenure-ended-no-server~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tenure-ended-no-server~1",oft-title="A call's tenure ends at once for want of a server, so that no later response completes it",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 When a call completes at once for want of a server (<<rpc-server-refusals-and-sets.adoc#req-ssr-peer-rpc-no-server,a call with no server fails at once>>), the element *MUST* end the call's tenure so that no later response completes it.
@@ -188,7 +185,6 @@ Allocated to:: the element
 Verification:: test (<<case-dc10,DC10>>)
 
 [[req-ssr-peer-rpc-completion-no-release-wait]]
-.RPC call completion never awaits owned-resource release (`+req~ssr-peer-rpc-completion-no-release-wait~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-completion-no-release-wait~1",oft-title="A call's completion does not wait for the release of what the call owned",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST NOT* make a call's completion, by an accepted response, by its TTL, by its cancellation, by a peer's failure or at once for want of a server (<<req-ssr-peer-rpc-tenure-ended,accepted responses end call tenure against later responses>>, <<req-ssr-peer-rpc-tenure-ended-ttl,TTL expiry ends call tenure against later responses>>, <<req-ssr-peer-rpc-tenure-ended-cancellation,call cancellation ends call tenure against later responses>>, <<req-ssr-peer-rpc-tenure-ended-peer-failure,peer failure ends call tenure against later responses>> and <<req-ssr-peer-rpc-tenure-ended-no-server,no-server failure ends call tenure immediately>>), wait for the release of what the call owned.
@@ -203,8 +199,7 @@ Verification:: test (<<case-dc11,DC11>>)
 Holding a call's outcome until what the call owned is released would only delay the outcome by the time that the release takes.
 
 [[req-ssr-peer-rpc-slot-returned]]
-.Call slots return once pending release clears (`+req~ssr-peer-rpc-slot-returned~1+`)
-[.specitem,oft-sid="req~ssr-peer-rpc-slot-returned~1",oft-title="A call's slot returns to the table once the call's tenure has ended and the slot holds nothing whose release is pending",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+[.specitem,oft-sid="req~ssr-peer-rpc-slot-returned~1",oft-title="A call's slot returns to the table once its tenure has ended, its lease has dropped and the slot holds nothing whose release is pending",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 In this item, "the call" is an RPC call, as <<req-ssr-peer-rpc-ends,RPC calls always end>> introduces it, and "the call's slot" is the slot that the call holds in the call table.
 The element *MUST* return the call's slot to the table once all three conditions hold: the call's tenure has ended, the call's lease has dropped (xref:../../up-l1/runtime/lease-drops.adoc#req-ssr-rpc-completion-no-slot-return[completing an RPC call keeps its slot]), and the slot holds nothing whose release is pending or in progress.
@@ -225,7 +220,6 @@ Verification:: test (<<case-dc12,DC12>>)
 Giving the slot back when the call ends, while the call still holds a decoded owned response or a retained owner whose return is pending, would reuse storage that is still owned.
 
 [[req-ssr-peer-rpc-slot-not-returned-early]]
-.Call slots stay held while release remains pending (`+req~ssr-peer-rpc-slot-not-returned-early~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-slot-not-returned-early~1",oft-title="A call's slot is not returned to the table while it holds anything whose release is pending or in progress",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 While a call's slot holds anything whose release is pending or in progress (<<req-ssr-peer-rpc-slot-returned,call slots return once pending release clears>>), the element *MUST NOT* return the call's slot to the table.
@@ -237,7 +231,6 @@ Allocated to:: the element
 Verification:: test (<<case-dc13,DC13>>)
 
 [[req-ssr-peer-rpc-release-storage-charged]]
-.Call-owned storage stays charged until release completes (`+req~ssr-peer-rpc-release-storage-charged~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-release-storage-charged~1",oft-title="Storage that holds what a call owned stays charged until its release completes, with the slot or with a release service",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 Until the release of what a call held completes (<<req-ssr-peer-rpc-slot-returned,call slots return once pending release clears>>), the element *MUST* keep the storage that holds it charged, whether it stays with the call's slot or has passed to a release service.
@@ -249,7 +242,6 @@ Allocated to:: the element
 Verification:: test (<<case-dc14,DC14>>)
 
 [[req-ssr-peer-rpc-release-storage-not-reused]]
-.Call-owned storage awaits release completion before reuse (`+req~ssr-peer-rpc-release-storage-not-reused~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-release-storage-not-reused~1",oft-title="Storage that holds what a call owned is not reused until its release completes",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 Until the release of what a call held completes (<<req-ssr-peer-rpc-slot-returned,call slots return once pending release clears>>), the element *MUST NOT* reuse the storage that holds it, whether it stays with the call's slot or has passed to a release service.
@@ -261,7 +253,6 @@ Allocated to:: the element
 Verification:: test (<<case-dc12,DC12>>)
 
 [[req-ssr-peer-rpc-release-storage-in-capacity]]
-.Admitted route capacity includes storage pending release (`+req~ssr-peer-rpc-release-storage-in-capacity~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-release-storage-in-capacity~1",oft-title="The route's admitted capacity covers storage pending release, with the slot or with a release service",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* include storage awaiting release in the route's admitted capacity until its release completes (<<req-ssr-peer-rpc-slot-returned,call slots return once pending release clears>>), whether the call's slot or a release service holds it.
@@ -397,7 +388,7 @@ a|
 [[sec-rpc-correlation-and-tenure-tie]]
 == Response correlation, late responses and slot-tenure tie
 
-Each response completes only its own call despite slot reuse, wrap or delay (<<req-ssr-peer-rpc-correlation,a response reaches only its own call>>, <<req-ssr-peer-rpc-no-other-call-completed,reuse, wrap, or delay never completes another call>>), and late responses arriving after call completion are refused and counted (<<req-ssr-peer-rpc-late-refused,late responses arriving after call completion are refused>>, <<req-ssr-peer-rpc-late-counted,late responses arriving after call completion are counted>>). Request identity, peer identity and peer incarnation are tied atomically to the slot's current tenure before any wire check runs (<<req-ssr-peer-rpc-tenure-tie,response request ID ties atomically to slot tenure>>, <<req-ssr-peer-rpc-tenure-tie-peer-identity,call peer identity ties atomically to slot tenure>>, <<req-ssr-peer-rpc-tenure-tie-peer-incarnation,call peer incarnation ties atomically to slot tenure>>, <<req-ssr-peer-rpc-tie-before-wire,response tenure tie precedes every wire check>>), and any mismatch has no effect on the call or table (<<req-ssr-peer-rpc-mismatch-no-effect,tenure-mismatched responses complete nothing>>, <<req-ssr-peer-rpc-mismatch-records-nothing,tenure-mismatched responses record nothing in the call>>, <<req-ssr-peer-rpc-mismatch-slot-given-back,claimed slots for mismatched responses are returned>>).
+Each response completes only its own call despite slot reuse, wrap or delay (<<req-ssr-peer-rpc-correlation,a response reaches only its own call>>, <<req-ssr-peer-rpc-no-other-call-completed,reuse, wrap, or delay never completes another call>>), and late responses arriving after call completion are refused and counted (<<req-ssr-peer-rpc-late-refused,late responses arriving after call completion are refused>>, <<req-ssr-peer-rpc-late-counted,late responses arriving after call completion are counted>>). Every response ties its full request identity atomically to the slot's current tenure before any wire check runs (<<req-ssr-peer-rpc-tenure-tie,response request ID ties atomically to slot tenure>>, <<req-ssr-peer-rpc-tie-before-wire,response tenure tie precedes every wire check>>); for a call tied to a peer, peer identity and peer incarnation are tied atomically as well (<<req-ssr-peer-rpc-tenure-tie-peer-identity,call peer identity ties atomically to slot tenure>>, <<req-ssr-peer-rpc-tenure-tie-peer-incarnation,call peer incarnation ties atomically to slot tenure>>), whereas a non-peer-tied call requires only the full request-ID tie. Any mismatch completes and records nothing and immediately releases the response claim on the slot without returning a live tenure's slot to the free table (<<req-ssr-peer-rpc-mismatch-no-effect,tenure-mismatched responses complete nothing>>, <<req-ssr-peer-rpc-mismatch-records-nothing,tenure-mismatched responses record nothing in the call>>, <<req-ssr-peer-rpc-mismatch-slot-given-back,response claims for mismatched responses are released>>).
 
 A reused slot can carry a later call.
 Tying the response's full request identity to the slot's current tenure as the slot is claimed prevents a delayed response from completing that later call.
@@ -425,14 +416,13 @@ a|
 a|
 * <<req-ssr-peer-rpc-mismatch-no-effect,Tenure-mismatched responses complete nothing>>
 * <<req-ssr-peer-rpc-mismatch-records-nothing,Tenure-mismatched responses record nothing in the call>>
-* <<req-ssr-peer-rpc-mismatch-slot-given-back,Claimed slots for mismatched responses are returned>>
+* <<req-ssr-peer-rpc-mismatch-slot-given-back,Response claims for mismatched responses are released>>
 
 | Ordering before wire checks
 | <<req-ssr-peer-rpc-tie-before-wire,Response tenure tie precedes every wire check>>
 |===
 
 [[req-ssr-peer-rpc-correlation]]
-.A response reaches only its own call (`+req~ssr-peer-rpc-correlation~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-correlation~1",oft-title="A response reaches only its own call",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* deliver a response only to the call that sent its request.
@@ -451,7 +441,6 @@ Verification:: test (<<case-ct1,CT1>>)
 ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 
 [[req-ssr-peer-rpc-no-other-call-completed]]
-.Reuse, wrap, or delay never completes another call (`+req~ssr-peer-rpc-no-other-call-completed~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-no-other-call-completed~1",oft-title="No reuse, wrap or delay lets a response complete another call",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *No other call.*
@@ -465,7 +454,6 @@ Verification:: test (<<case-ct2,CT2>>, <<case-ct3,CT3>>, <<case-ct4,CT4>>)
 ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 
 [[req-ssr-peer-rpc-late-refused]]
-.Late responses arriving after call completion are refused (`+req~ssr-peer-rpc-late-refused~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-late-refused~1",oft-title="A response that arrives after its call has ended is refused",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* refuse a response that arrives after its call has ended, including one that arrives at a slot a later call now uses.
@@ -481,7 +469,6 @@ ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 A reused slot can carry a later call.
 
 [[req-ssr-peer-rpc-late-counted]]
-.Late responses arriving after call completion are counted (`+req~ssr-peer-rpc-late-counted~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-late-counted~1",oft-title="A response that arrives after its call has ended is counted",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 The element *MUST* count a response that arrives after its call has ended, including one that arrives at a slot a later call now uses.
@@ -497,7 +484,6 @@ ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 A reused slot can carry a later call.
 
 [[req-ssr-peer-rpc-tenure-tie]]
-.Response request ID ties atomically to slot tenure (`+req~ssr-peer-rpc-tenure-tie~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tenure-tie~1",oft-title="A response's request ID and its call's peer are tied to the slot's current tenure, atomically with claiming the slot",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Tied to the slot's tenure.*
@@ -514,7 +500,6 @@ ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 The width at which a representation keeps the request ID and the peer tied to the call is stated in xref:../../basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-call-request-id[supported profiles keep call request ID full width] and xref:../../basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-call-peer[supported profiles keep call slot peer full width].
 
 [[req-ssr-peer-rpc-tenure-tie-peer-identity]]
-.Call peer identity ties atomically to slot tenure (`+req~ssr-peer-rpc-tenure-tie-peer-identity~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tenure-tie-peer-identity~1",oft-title="A call's peer identity is tied to the slot's current tenure, atomically with claiming the slot",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Tied to the slot's tenure.*
@@ -528,7 +513,6 @@ Verification:: test (<<case-ct8,CT8>>)
 ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 
 [[req-ssr-peer-rpc-tenure-tie-peer-incarnation]]
-.Call peer incarnation ties atomically to slot tenure (`+req~ssr-peer-rpc-tenure-tie-peer-incarnation~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tenure-tie-peer-incarnation~1",oft-title="A call's peer incarnation is tied to the slot's current tenure, atomically with claiming the slot",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Tied to the slot's tenure.*
@@ -542,7 +526,6 @@ Verification:: test (<<case-ct9,CT9>>)
 ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 
 [[req-ssr-peer-rpc-tenure-tie-mechanism]]
-.Tenure ties run atomically or recheck after claim (`+req~ssr-peer-rpc-tenure-tie-mechanism~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tenure-tie-mechanism~1",oft-title="Each tie to a slot's tenure is made in the claim's exclusive step or rechecked after the claim",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Tied to the slot's tenure.*
@@ -559,8 +542,7 @@ Verification:: review (<<case-ct10,CT10>>)
 ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 
 [[req-ssr-peer-rpc-mismatch-no-effect]]
-.Tenure-mismatched responses complete nothing (`+req~ssr-peer-rpc-mismatch-no-effect~1+`)
-[.specitem,oft-sid="req~ssr-peer-rpc-mismatch-no-effect~1",oft-title="A response that does not match the slot's current tenure completes and records nothing, and a slot claimed for it is given back",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+[.specitem,oft-sid="req~ssr-peer-rpc-mismatch-no-effect~1",oft-title="A response that does not match the slot's current tenure completes nothing",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *A mismatch.*
 In either way of <<req-ssr-peer-rpc-tenure-tie-mechanism,tenure ties run atomically or recheck after claim>>, the element *MUST* complete nothing for a response that does not match.
@@ -573,7 +555,6 @@ Verification:: test (<<case-ct11,CT11>>)
 ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 
 [[req-ssr-peer-rpc-mismatch-records-nothing]]
-.Tenure-mismatched responses record nothing in the call (`+req~ssr-peer-rpc-mismatch-records-nothing~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-mismatch-records-nothing~1",oft-title="A response that does not match the slot's current tenure records nothing in the call",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *A mismatch.*
@@ -587,11 +568,10 @@ Verification:: test (<<case-ct12,CT12>>)
 ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 
 [[req-ssr-peer-rpc-mismatch-slot-given-back]]
-.Claimed slots for mismatched responses are returned (`+req~ssr-peer-rpc-mismatch-slot-given-back~1+`)
-[.specitem,oft-sid="req~ssr-peer-rpc-mismatch-slot-given-back~1",oft-title="A slot claimed for a response that does not match is given back",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+[.specitem,oft-sid="req~ssr-peer-rpc-mismatch-slot-given-back~1",oft-title="A response claim taken on a slot for a mismatched response is released immediately",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *A mismatch.*
-In either way of <<req-ssr-peer-rpc-tenure-tie-mechanism,tenure ties run atomically or recheck after claim>>, the element *MUST* give back a slot that it claimed for a response that does not match.
+In either way of <<req-ssr-peer-rpc-tenure-tie-mechanism,tenure ties run atomically or recheck after claim>>, the element *MUST* release the response claim that it took on a slot for a response that does not match, without returning a live call's slot to the free call table (returning a slot to the free table occurs only under <<req-ssr-peer-rpc-slot-returned,conditions for returning a call slot to the table>>).
 --
 
 [horizontal]
@@ -601,7 +581,6 @@ Verification:: test (<<case-ct13,CT13>>)
 ISO 26262:: 6-Annex D.2.4 (part-clause numbers only)
 
 [[req-ssr-peer-rpc-tie-before-wire]]
-.Response tenure tie precedes every wire check (`+req~ssr-peer-rpc-tie-before-wire~1+`)
 [.specitem,oft-sid="req~ssr-peer-rpc-tie-before-wire~1",oft-title="The tie of a response to its call's tenure comes before any wire check",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Order.*
@@ -698,8 +677,8 @@ a|
 | [[case-ct10]]CT10
 | review
 a|
-* Artifact: the call-table claim and tenure-tie implementation (atomic exclusive step or claim-then-recheck-and-give-back) and its concurrency soundness argument.
-* Accept when: every supported configuration ties request ID, peer identity and peer incarnation to the slot's current tenure either in the same exclusive step that claims the slot or by rechecking after the claim and returning any mismatched claim.
+* Artifact: the call-table claim and tenure-tie implementation (atomic exclusive step or claim-then-recheck-and-release-claim) and its concurrency soundness argument.
+* Accept when: every supported configuration ties the full request ID to the slot's current tenure either in the same exclusive step that claims the slot or by rechecking after the claim and releasing any mismatched response claim — covering both variants: (a) non-peer-tied calls (full request ID only) and (b) peer-tied calls (full request ID together with peer identity and peer incarnation).
 a|
 * <<req-ssr-peer-rpc-tenure-tie-mechanism,Tenure ties run atomically or recheck after claim>>
 
@@ -722,10 +701,10 @@ a|
 | [[case-ct13]]CT13
 | test
 a|
-* Setup: Under the configuration's tenure-tie mechanism (specifically exercising claim-then-recheck where supported), deliver a response failing the slot-tenure tie after a slot claim and trace slot ownership.
-* Expect: any slot claimed for the mismatched response is given back immediately and remains available to the current tenure.
+* Setup: Under the configuration's tenure-tie mechanism (specifically exercising claim-then-recheck where supported), deliver a response failing the slot-tenure tie after a response claim on the slot and trace slot ownership.
+* Expect: the response claim taken for the mismatched response is released immediately without returning the live tenure's slot to the free table, and the slot remains occupied by and available to the current tenure.
 a|
-* <<req-ssr-peer-rpc-mismatch-slot-given-back,Claimed slots for mismatched responses are returned>>
+* <<req-ssr-peer-rpc-mismatch-slot-given-back,Response claims for mismatched responses are released>>
 
 | [[case-ct14]]CT14
 | test
