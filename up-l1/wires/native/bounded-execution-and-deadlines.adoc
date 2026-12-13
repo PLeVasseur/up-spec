@@ -17,7 +17,7 @@ This page states how much work a native route does, how long it waits, and what 
 Three ideas carry it:
 
 * *Work is bounded by setup, not by traffic.* Every runtime call does a fixed amount of work that setup data decides, and reachable runtime code never terminates abnormally.
-* *Every wait ends exactly once.* A non-idle wait or bounded operation has a finite logical deadline and ends in exactly one outcome (success, cancelled, or deadline expired), fixed at the first terminating event that the Language Library records for it. Nothing that happens afterwards changes that outcome.
+* *Every wait ends exactly once.* A non-idle wait or bounded operation has a finite logical deadline and ends in exactly one outcome (success, failed, cancelled, or deadline expired), fixed at the first terminating event that the Language Library records for it. Nothing that happens afterwards changes that outcome.
 * *A peer's failure stays the peer's.* Survivors see silence, a missed deadline, a call error or a reported peer loss or restart, and their own operations, accounting and health reporting keep their setup bounds.
 
 Part of xref:README.adoc[The Native Wire].
@@ -59,11 +59,11 @@ The second guide keeps those questions apart, so that the wall clock of an RPC t
 | <<req-wire-native-finite-deadlines,finite deadlines>>
 
 | Which clock: waits and setup bounds
-| `D` for a non-idle wait or a setup bound is measured on the monotonic clock
+| `D` for a non-idle wait (other than a caller wait governed by an RPC call's wall-time TTL) or a setup bound is measured on the monotonic clock
 | <<req-wire-native-wait-monotonic-clock,monotonic wait clock>>
 
 | Which clock: RPC time-to-live
-| An RPC TTL deadline is measured on wall time
+| An RPC TTL deadline—including any caller wait on that pending positive-TTL RPC call—is measured on wall time
 | <<req-wire-native-rpc-ttl-wall-clock,wall-time RPC TTL>>
 
 | Which clock: the clock cannot be read
@@ -71,7 +71,7 @@ The second guide keeps those questions apart, so that the wall clock of an RPC t
 | <<req-wire-native-clock-failure-fail-closed,clock read failure expires>>
 
 | What decides the outcome
-| The first terminating event recorded for the operation: a defined acceptance event at `+t <= D+` (success), an explicit cancellation while still pending and unexpired (cancelled), or still pending at `t > D` (deadline expired); later events change nothing
+| The first terminating event recorded for the operation: a defined acceptance event at `+t <= D+` (success), a terminal send or peer failure while still pending and unexpired (failed, carrying that failure), an explicit cancellation while still pending and unexpired (cancelled), or still pending at `t > D` or on a failed required deadline-clock read (deadline expired); later events change nothing
 | <<req-wire-native-deadline-acceptance-events,committed outcome>>
 
 | Idle waits
@@ -140,9 +140,9 @@ Allocated to:: the Language Library
 Verification:: test, review (<<case-dp5,DP5>>, <<case-dp6,DP6>>)
 
 [[req-wire-native-wait-monotonic-clock]]
-[.specitem,oft-sid="req~wire-native-wait-monotonic-clock~1",oft-title="Logical deadlines for waits and setup bounds on a native route use the monotonic clock",oft-needs="impl,utest",oft-tags="WireNative"]
+[.specitem,oft-sid="req~wire-native-wait-monotonic-clock~2",oft-title="Logical deadlines for waits and setup bounds on a native route use the monotonic clock",oft-needs="impl,utest",oft-tags="WireNative"]
 --
-On a native route, the Language Library *MUST* measure logical deadlines for non-idle waits and setup bounds against the monotonic clock.
+On a native route, the Language Library *MUST* measure logical deadlines for non-idle waits and setup bounds—other than a caller wait governed by a pending positive-TTL RPC call's wall-time TTL under <<req-wire-native-rpc-ttl-wall-clock,wall-time RPC TTL>>—against the monotonic clock.
 --
 
 [horizontal]
@@ -150,9 +150,9 @@ Allocated to:: the Language Library
 Verification:: test, review (<<case-dp7,DP7>>, <<case-dp8,DP8>>)
 
 [[req-wire-native-rpc-ttl-wall-clock]]
-[.specitem,oft-sid="req~wire-native-rpc-ttl-wall-clock~1",oft-title="RPC TTL deadlines on a native route use wall time",oft-needs="impl,utest",oft-tags="WireNative"]
+[.specitem,oft-sid="req~wire-native-rpc-ttl-wall-clock~2",oft-title="RPC TTL deadlines on a native route use wall time",oft-needs="impl,utest",oft-tags="WireNative"]
 --
-On a native route, the Language Library *MUST* measure RPC TTL deadlines against wall time.
+On a native route, the Language Library *MUST* measure each RPC TTL deadline—including any caller wait that the Language Library runs on behalf of that pending positive-TTL RPC call—against wall time.
 --
 
 [horizontal]
@@ -160,18 +160,20 @@ Allocated to:: the Language Library
 Verification:: test, review (<<case-dp9,DP9>>, <<case-dp10,DP10>>)
 
 [[req-wire-native-deadline-acceptance-events]]
-[.specitem,oft-sid="req~wire-native-deadline-acceptance-events~2",oft-title="Native operations end in one outcome fixed at their commitment point",oft-needs="impl,utest",oft-tags="WireNative"]
+[.specitem,oft-sid="req~wire-native-deadline-acceptance-events~3",oft-title="Native operations end in one outcome fixed at their commitment point",oft-needs="impl,utest",oft-tags="WireNative"]
 --
-On a native route, the Language Library *MUST* end every non-idle wait and bounded operation in exactly one of success, cancelled or deadline expired, fixed at the operation's commitment point: the first terminating event that the Language Library records for the operation in its serialized decision order.
+On a native route, the Language Library *MUST* end every non-idle wait and bounded operation in exactly one of success, failed, cancelled or deadline expired, fixed at the operation's commitment point: the first terminating event that the Language Library records for the operation in its serialized decision order.
 
 The terminating events, with `D` the operation's logical deadline and `t` the time at which the Language Library records the event, are these:
 
 * a defined acceptance event recorded at `+t <= D+` commits success (for a capacity wait, the acceptance event is the actual grant of capacity to this waiter; for an RPC call, it is the caller's acceptance of a terminal response, never the arrival or provisional claim of one alone);
+* a terminal send failure or peer failure that ends the operation (such as the death of the peer that a wait waits for, or a send or peer failure ending an RPC call's tenure), recorded while the operation is still pending and `+t <= D+`, commits failed and carries that failure as the operation's result, without counting as an acceptance event, a cancellation or an expiry (silence from a peer is not such an event);
 * an explicit cancellation recorded first, while the operation is still pending and `+t <= D+`, commits cancelled;
 * the operation still pending at `t > D`, or still pending when a required read of its deadline clock fails, commits deadline expired.
 
 A notification, an unrelated wakeup, capacity granted to another waiter and the start of the operation are not terminating events.
-Where a timely acceptance event and a cancellation are not ordered with respect to each other, the Language Library records one of them first, exactly once, and the one recorded first stands.
+Where any two of a timely acceptance event, a terminal send or peer failure and a cancellation are not ordered with respect to each other, the Language Library records one of them first, exactly once, and the one recorded first stands.
+A wait that the Language Library runs on behalf of a pending operation (such as a caller wait on a pending RPC call) shares that operation's deadline and commitment point: the wait ends when the operation's outcome commits and does not commit a separate expiry at `D`.
 No later event changes a committed outcome: a later cancellation, a delayed resumption or observation by the waiter, a timer delivery and cleanup all leave it as recorded.
 --
 
@@ -338,15 +340,21 @@ Verification:: fault-injection, test (<<case-dp29,DP29>>)
 === Rationale
 
 _One outcome, fixed when it is recorded._
-A wait has three ways to end, and in a concurrent program two of them can happen at nearly the same moment: space is granted to a waiter at the deadline, and a cancellation arrives before the waiter's thread runs again.
+A wait has four ways to end (success, failed, cancelled and deadline expired), and in a concurrent program two of them can happen at nearly the same moment: space is granted to a waiter at the deadline, and a cancellation arrives before the waiter's thread runs again.
 If the outcome were decided when the waiter wakes up and looks, the same events could produce success on one run and cancellation on the next, and a caller could observe the grant and the cancellation both taking effect.
 Fixing the outcome at the first terminating event that the Language Library records, and never revising it, gives every operation one answer that does not depend on scheduling (<<req-wire-native-deadline-acceptance-events,committed outcome>>).
-The equality case `t == D` counts as timely, so an acceptance exactly at the deadline is a success, and only an operation that is still pending after `D` expires.
+The equality case `t == D` counts as timely, so an acceptance exactly at the deadline is a success, and only an operation that is still pending after `D`, or still pending when a required read of its deadline clock fails, expires.
+A terminal send or peer failure, such as the death of the awaited peer, is a terminating event of its own: it commits failed when it is recorded, so the wait returns then with that failure as its result instead of waiting until `D`, and a later response, cancellation or timer changes nothing (<<req-wire-native-isolated-peer-failure,isolated peer failure>>).
+
+_One boundary at `D` for every overlapping rule._
+An observation at exactly `t == D` that finds the operation still pending commits nothing: it is not a terminating event, so a defined acceptance event or an explicit cancellation recorded at the same `t == D` later in the serialized decision order still commits, and deadline expired is committed only by a decision recorded at `t > D` or by a failed required read of the deadline clock.
+A wait that the Language Library runs on behalf of a pending operation, such as a caller's wait on a pending positive-TTL RPC call, shares that operation's clock, deadline, and commitment point (<<req-wire-native-rpc-ttl-wall-clock,wall-time RPC TTL>>; <<req-wire-native-deadline-acceptance-events,committed outcome>>): the wait ends when the operation's outcome commits and never commits a separate expiry of its own at `D`.
+For an RPC call, expiry is signalled by the caller's RPC layer on the first decision strictly after `D` (or on a failed required read of the wall-time clock). An admitted non-terminal advisory refusal answer (`Result = 3`) recorded earlier leaves the call pending, so a terminal response accepted at `+t <= D+` after it still commits the native wait as timely acceptance (`success`, with the RPC result itself determined by that terminal response's status), and the earlier advisory only affects what an expiry ending reports (xref:../e2e-profile-v1/refusals-and-responses.adoc#sec-e2e-response-refusal-trace[worked call-timeout trace]). By contrast, an admitted final wire refusal (`Result = 2`) is itself a terminal response and commits the call when accepted, so no later response before `D` can replace it.
 
 [NOTE]
 ====
 The commitment rule decides how a native wait or bounded operation ends.
-Higher-layer choices that also involve time, such as which result an RPC caller reports or how a dispatcher decides whether to forward, remain with their own rules; for an RPC call, this page only fixes that the acceptance event is the caller's acceptance of a terminal response.
+Higher-layer choices that also involve time, such as which result an RPC caller reports or how a dispatcher decides whether to forward, remain with their own rules; for an RPC call, this page only fixes that the acceptance event is the caller's acceptance of a terminal response and that a send or peer failure ending the call's tenure commits failed with that failure as the call error.
 ====
 
 _A deadline only where there is a wait._
@@ -400,22 +408,22 @@ Use a harness watchdog solely as a test safeguard, never as a substitute for a g
 
 | [[case-dp7]]DP7
 | test
-| While a supported non-idle wait or setup-bounded operation runs on a native route, step the system wall clock forward and backward (using a controlled clock or test double). Check that expiry occurs solely when monotonic elapsed time passes the logical deadline. If no non-idle wait is reachable, record why and verify under DP8.
+| While a supported non-idle wait (other than a caller wait governed by an RPC call's wall-time TTL) or setup-bounded operation runs on a native route, step the system wall clock forward and backward (using a controlled clock or test double). Check that expiry occurs solely when monotonic elapsed time passes the logical deadline. If no monotonic non-idle wait is reachable, record why and verify under DP8.
 | <<req-wire-native-wait-monotonic-clock,Native logical deadlines use the monotonic clock>>
 
 | [[case-dp8]]DP8
 | review
-| Artifact: wait and setup-bound deadline checks on native routes. Accept when all measure elapsed time against the monotonic clock.
+| Artifact: wait and setup-bound deadline checks on native routes (other than RPC TTL waits). Accept when all measure elapsed time against the monotonic clock.
 | <<req-wire-native-wait-monotonic-clock,Native logical deadlines use the monotonic clock>>
 
 | [[case-dp9]]DP9
 | test
-| Where native RPC routes with TTLs are supported, advance wall time across a request's TTL without advancing the monotonic clock past that span (using a controlled clock) and verify the TTL expires against wall time. Record if native RPC routes are unsupported and verify under DP10.
+| Where native RPC routes with positive TTLs are supported, exercise a caller wait on a pending positive-TTL RPC call under controlled clocks: (1) advance wall time past `D` (`t > D`) while holding the monotonic clock fixed and verify the TTL and wait expire against wall time; (2) advance the monotonic clock past the TTL span while holding wall time at `+t <= D+` (including exact equality `t == D`) and verify no premature expiry occurs and a timely terminal response at `t == D` still commits even if the waiter resumes after `D`; (3) inject a failed required wall-clock read while pending and verify fail-closed expiry. Record if native RPC routes are unsupported and verify under DP10.
 | <<req-wire-native-rpc-ttl-wall-clock,Native RPC TTL deadlines use wall time>>
 
 | [[case-dp10]]DP10
 | review
-| Artifact: RPC TTL expiry checks on native routes. Accept when TTL deadlines read wall time.
+| Artifact: RPC TTL expiry checks and caller waits on pending positive-TTL RPC calls on native routes. Accept when both measure TTL deadlines against wall time and share the call's commitment point.
 | <<req-wire-native-rpc-ttl-wall-clock,Native RPC TTL deadlines use wall time>>
 
 | [[case-dp11]]DP11
@@ -430,15 +438,18 @@ For each supported non-idle wait and bounded operation on a native route (using 
 . trigger explicit cancellation before the deadline: expect cancelled;
 . record an acceptance event at `t == D`, hold the waiter before it resumes, issue a cancellation, then let the waiter resume after `D`: expect success;
 . mirror trial 6 with the cancellation recorded before the acceptance event: expect cancelled, with the later grant not accepted for this operation;
-. where a timely acceptance event and a cancellation can arrive unordered, run them concurrently over repeated trials: expect exactly one outcome per operation, success or cancelled, never both and never a later change.
+. where a timely acceptance event and a cancellation can arrive unordered, run them concurrently over repeated trials: expect exactly one outcome per operation, success or cancelled, never both and never a later change;
+. where the operation can end by a send failure, inject a terminal send failure before the deadline (`t < D`), then deliver a late response, a late cancellation and the timer at `t > D`: expect failed at the failure, carrying the one unchanged send failure;
+. where the operation waits for a peer, terminate that peer before the deadline (`t < D`), then deliver a late response, a late cancellation and the timer at `t > D`: expect failed at the peer failure, returned then and not at `D`, carrying the one unchanged peer failure;
+. as a control, keep the awaited peer alive but silent until `t > D`: expect deadline expired, not failed.
 
 Record any trial that is unreachable for an operation and verify it under DP12.
-| <<req-wire-native-deadline-acceptance-events,Native operations complete on acceptance, cancellation, or expiry>>
+| <<req-wire-native-deadline-acceptance-events,Native operations end in one committed outcome>>
 
 | [[case-dp12]]DP12
 | review
-| Artifact: non-idle wait and bounded-operation state machines on native routes. Accept when every wait class defines its acceptance events (`+t <= D+`), its cancellation handling and its expiry path (`t > D`); records exactly one terminating event per operation in a serialized decision order; treats notifications, unrelated wakeups and capacity granted to another waiter as non-terminating; and never revises a recorded outcome on later cancellation, resumption, observation, timer delivery or cleanup.
-| <<req-wire-native-deadline-acceptance-events,Native operations complete on acceptance, cancellation, or expiry>>
+| Artifact: non-idle wait and bounded-operation state machines on native routes. Accept when every wait class defines its acceptance events (`+t <= D+`), its terminal send and peer failure handling, its cancellation handling and its expiry path (`t > D` or a failed required deadline-clock read); records exactly one terminating event per operation in a serialized decision order; treats notifications, unrelated wakeups and capacity granted to another waiter as non-terminating; and never revises a recorded outcome on later cancellation, resumption, observation, timer delivery or cleanup.
+| <<req-wire-native-deadline-acceptance-events,Native operations end in one committed outcome>>
 
 | [[case-dp13]]DP13
 | test
