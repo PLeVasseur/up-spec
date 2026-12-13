@@ -41,22 +41,23 @@ Each branch says what has already happened by the time it is taken (for example,
   Per message, sending side
           v
     3. Value encoded into frame storage --> [send refused] nothing sent
-          | sent                                (storage owner kept)
+          | sent                                (caller value unchanged)
           v
     4. Frame carried (forwarding optional)
           |
   Per message, receiving side
           v
     5. Arrival checks ------------------> [pre-decode refusal] no decode
-          |                     \-------> [completed without decode]
+          |                     \-------> [no decode: call completed
+          |                               or permitted absence reported]
           |  admitted
           v
     5a. E2E wrapper verification -------> [E2E refusal] no inner decoder call
-          |  (protected routes only;
-          |   accepted: state advanced)
+          |  (protected routes only; accepted:
+          |   non-response replay state updated)
           v
     6. Decoded into the owned slot -----> [decode refused] slot valid;
-          |                                 E2E state stays advanced
+          |                                 accepted E2E update stands
           v
     6a. Post-decode checks -------------> [post-decode refusal] value
           |                                 destroyed once, never used
@@ -86,13 +87,13 @@ These inputs run on a Protobuf route for `Sample` (<<failures-and-examples.adoc#
 | Leaves at stage 3 on the _send refused_ branch with zero bytes sent.
 
 | A tied non-E2E `Ok` RPC response whose operation permits an absent payload, arriving with none
-| Leaves at stage 5 on the _completed without decode_ branch: never refused and never decoded.
+| Leaves at stage 5 on the _no decode_ branch: never refused and never decoded; it completes its call provided the completion commits at or before the call deadline `D` (`+t <= D+`), and otherwise the call expires.
 
 | A malformed `08 01 10 80` payload on an unprotected route
 | Passes stage 5 and leaves at stage 6 on the _decode refused_ branch, with a fixed-size error, nothing delivered and a valid remaining slot.
 
-| The same malformed payload inside a valid E2E frame on a protected route
-| Passes stage 5 and is accepted at stage 5a, which advances the receiving state; it then leaves at stage 6 on the _decode refused_ branch, and the receiving state stays advanced.
+| The same malformed payload inside a valid E2E frame on a protected topic, notification or request route
+| Passes stage 5 and is accepted at stage 5a, which updates the replay window (raising the highest counter, or, for a late in-window counter, setting its bit without raising the highest); it then leaves at stage 6 on the _decode refused_ branch, and that update stands. A protected RPC response has no replay window: it is correlated with its call instead.
 |===
 
 [[stages-setup]]
@@ -124,7 +125,7 @@ These inputs run on a Protobuf route for `Sample` (<<failures-and-examples.adoc#
 | Serialized wire and element
 | A plain serialized wire (or a wrapped serialized inner wire) writes the exact value once, in order, directly into frame storage through the element's payload writer, without building it elsewhere and copying it, and leaves the caller's value unchanged. On an E2E-protected serialized route, the E2E wrapper is permitted to write its header after the inner payload, while the inner payload is still written once, in order, directly into final storage, with no second encoding and no copy. Where memory safety depends on a byte count, a length or a claim, the element verifies the checked writer and the written byte count. +
 _Sent:_ on the successful send path, sending consumes the storage owner, and the frame carries the encoding identifier of the wire that wrote it, including on a present zero-length payload. +
-_Send refused:_ an oversize, unrepresentable, writer/count or returned allocation refusal leaves before transmission with nothing sent. The caller still holds the storage owner: dropping it unsent gives the storage back exactly once, and forgetting it keeps the storage charged and never reused.
+_Send refused:_ an oversize, unrepresentable, writer/count or returned allocation refusal leaves before transmission with nothing sent, and the caller's input value is unchanged. What happens to frame storage depends on the path: a refusal before any slot is requested (such as a known oversize) acquires no storage; on a bounded send in which the element acquired a slot, the element releases the unsent slot once before the send returns; only where the caller directly holds an explicit storage owner does it keep it, and then dropping it unsent gives the storage back exactly once, and forgetting it keeps the storage charged and never reused.
 | <<format-and-encoding.adoc#req-ssr-wire-encode-into-frame-storage,In-place encoding>>; <<format-and-encoding.adoc#req-ssr-wire-encode-at-most-once,each byte written at most once>>; <<format-and-encoding.adoc#req-ssr-wire-encode-in-order,writes in order>>; <<format-and-encoding.adoc#req-ssr-wire-encode-through-writer,through the element's payload writer>>; <<format-and-encoding.adoc#req-ssr-wire-encode-no-own-storage,no staging in the wire's own storage>>; xref:../e2e/serialized-inner-wire.adoc#req-ssr-e2e-header-after-payload-permitted[E2E header written after inner payload permitted]; <<format-and-encoding.adoc#req-ssr-wire-refuse-oversize,oversize value refused>>; <<format-and-encoding.adoc#req-ssr-wire-unrepresentable-error,unrepresentable value returns error>>; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-written-once[direct payload writes and ownership]; xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-writer-checked[checked writer boundary]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-identifier-on-send[encoding identifier on send]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-send-consumes-owner[send consumes owner]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-unsent-given-back[unsent owner gives storage back]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-forgotten-charged[forgotten owner stays charged]
 
 | 4. Frame carried, and forwarded where the route crosses a forwarder
@@ -142,14 +143,14 @@ _Send refused:_ an oversize, unrepresentable, writer/count or returned allocatio
 
 | 5. Frame gated before typed decode
 | Element
-| This row shows the ordinary typed path of an unprotected route on a frame that passed metadata admission and the TTL check; a frame refused by those earlier checks keeps that refusal and reaches neither check below. The element first checks presence: an absent payload is never passed as empty input, and on a value-requiring operation it is refused with `missing_payload`. For a present payload, it compares the numeric payload encoding identifier (including `0`) against the identifiers declared by the route's wires (any of them on a composed route) before invoking decoding—never guessing from bytes or trial-decoding candidate wires—and refuses an identifier that no wire declares, counted once. On an E2E-protected route the unprotected-frame rules replace these outcomes, and a tied non-E2E non-`Ok` or permitted-absence `Ok` RPC response completes its call instead; see the <<failures-and-examples.adoc#failures,failure map>> for those branches.
+| This row shows the ordinary typed path of an unprotected route on a frame that passed metadata admission and the TTL check; a frame refused by those earlier checks keeps that refusal and reaches neither check below. The element first checks presence: an absent payload is never passed as empty input, and on a value-requiring operation it is refused with `missing_payload`. For a present payload, it compares the numeric payload encoding identifier (including `0`) against the identifiers declared by the route's wires (any of them on a composed route) before invoking decoding—never guessing from bytes or trial-decoding candidate wires—and refuses an identifier that no wire declares, counted once. On an E2E-protected route the unprotected-frame rules replace these outcomes, and a tied non-E2E non-`Ok` or permitted-absence `Ok` RPC response completes its call instead, provided the completion commits at or before the call deadline `D` (otherwise the call expires). On an unprotected route, an absent payload on an operation whose contract permits absence (not an RPC response) bypasses stage 6: no payload decoder runs, and the absence is reported as that operation's contract states (xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absence-reported[permitted absence reported per contract]). See the <<failures-and-examples.adoc#failures,failure map>> for those branches.
 | xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-pre-refused-no-compare[No comparison after an earlier refusal]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absent-not-decoded[absent payload never decoded as empty]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload[missing payload refused]; xref:../../payload-paths/encoding-comparison.adoc#req-ssr-wire-encoding-checked[encoding comparison before decode]; xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-refused[mismatch refusal]
 
 | 5a. E2E wrapper verification (protected routes only)
 | E2E wire and element
 | On an E2E-protected serialized route, the E2E wire's protection checks and the receiving state decide whether the frame is accepted, before any inner decoder runs. +
 _E2E refusal:_ a frame that fails a protection or state check is refused with a fixed-size wire error and counted once; no inner decoder is called. +
-_Accepted:_ the receiving state advances, and the frame goes on to stage 6. If the inner decoder then refuses the payload, the accepted state update stands: the receiver does not roll it back.
+_Accepted:_ on a stateful non-response route (topic, notification or RPC request), the replay window is updated: the highest counter advances, or a late in-window counter sets its bit without raising the highest. A protected RPC response has no receiving slot and no replay window; it follows separate client response correlation with its call. The frame goes on to stage 6. If the inner decoder then refuses the payload, the accepted update stands: the receiver does not roll it back.
 | xref:../e2e/serialized-inner-wire.adoc#req-ssr-e2e-serialized-duties[E2E wire meets serialized-wire duties with two replacements]; xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-detects[header, CRC and data ID precede counter judgment]; xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-decode-failure-advances[inner decode failure retains the accepted E2E state]; xref:../e2e/refusals-and-unprotected.adoc#sec-e2e-refusals-and-unprotected[E2E refusal reporting and counting]
 
 | 6. Payload decoded into owned slot
