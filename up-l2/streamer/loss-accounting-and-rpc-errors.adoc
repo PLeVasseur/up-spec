@@ -16,8 +16,8 @@
 This page answers three questions about a frame that the Streamer does not forward: under which cause it is counted, whether it is tried again, and what an RPC client is told.
 
 * *Counting.* Every message that the Streamer does not forward is counted once, through fixed per-cause counters, under the one cause selected for it (xref:per-frame-checks-and-filters.adoc#sec-multiple-failure-selection[when a frame fails more than one check]). The Streamer discards a message only for a cause on a closed list.
-* *Retry.* The Streamer never waits for an egress. Its only retry is the resend of a parked frame, within the route's retained budget and the per-hop retry bound, while the gate stays enabled and, for a positive TTL, before the frame expires.
-* *RPC errors.* For an RPC request that it finally does not forward, the Streamer generates an error response carrying the code of the selected cause, sends it only from capacity reserved at setup on an enabled reverse route that reports capacity, and counts it once as sent or not sent.
+* *Retry.* The Streamer never waits for an egress. It distinguishes draining a frame parked before its first submit (a deferred first submit, which does not consume a retry attempt) from retrying after a failed submit: its only retry is the resend of a parked frame after a failed submit, within the route's retained budget and the per-hop retry bound, while the gate stays enabled and, for a positive TTL, before the frame expires.
+* *RPC errors.* For an identifiable RPC request that it finally does not forward on one of its routes, the Streamer generates an error response carrying the code of the selected cause, sends it only from capacity reserved at setup on an enabled reverse route that reports capacity, and counts it once as sent or not sent. By exception, an identifiable RPC request from an address that no route reserved belongs to no route (so no reverse route exists): response generation is attempted under the dispatcher rules with zero transport send calls, and the unsent response (or generation failure) is counted or reported separately from the Streamer-wide unreserved-address count; a malformed frame carries no message and gets no error response.
 
 Part of xref:README.adoc[uP-L2: uStreamer].
 
@@ -53,7 +53,7 @@ A malformed frame is not a message; it is refused as a route fault (<<sec-malfor
 | <<req-up-streamer-malformed-frame-refused,malformed frame refused>>
 
 | Full egress & bounded parked-frame retry
-| Never wait on egress; retry solely by resending parked frames within the route's retained budget and, for a positive TTL, before expiry; a TTL-0 frame is bounded by its gate, the budget and the retry bound
+| Never wait on egress; drain a frame parked before its first submit as its deferred first submit (without consuming a retry attempt), and retry after a failed submit solely by resending parked frames within the route's retained budget, the per-hop retry bound, and, for a positive TTL, before expiry; a TTL-0 frame is bounded by its gate, the budget and the retry bound
 | <<req-up-streamer-no-egress-wait,no egress wait>>, <<req-up-streamer-retry-parked-only,parked-only retry>>, <<req-up-streamer-retry-within-retained-budget,within retained budget>>, <<req-up-streamer-retry-until-expiry,until TTL expiry>>
 
 | Route gate leaves enabled
@@ -61,7 +61,7 @@ A malformed frame is not a message; it is refused as a route fault (<<sec-malfor
 | <<req-up-streamer-gated-parked-dropped,parked frames dropped>>, <<req-up-streamer-gated-no-resend-parked,no parked resend>>, <<req-up-streamer-gated-no-forward-other,no further forwarding>>
 |===
 
-.Worked example: bounded parked retry, unreadable clock, and route gating
+.Bounded parked retry, unreadable clock, and route gating
 ====
 A route has a retained budget of `2` parked frames, an egress whose overflow policy is `refuse-newest`, and an active forwarding path for messages with a `500 ms` positive TTL.
 
@@ -69,6 +69,9 @@ A route has a retained budget of `2` parked frames, an egress whose overflow pol
 . *Unreadable wall clock (separate run):* In a separate run whose egress has free capacity, so that no full-egress cause applies, a fourth frame (`F4`, `TTL = 500 ms`) arrives while the wall clock cannot be read. The Streamer refuses `F4` and increments the unreadable-clock counter once—leaving the expired counter unchanged—while a `TTL = 0` frame is not refused by the TTL check (<<req-up-streamer-discard-ttl-clock-not-expired,unreadable clock not expired>>).
 . *Gate leaves enabled:* Before `F1` or `F2` expires, an operator disables the route gate. The Streamer counts both parked frames as dropped, resends neither, and refuses any subsequent arriving unexpired frame whose TTL is `0` or judgeable on a readable clock under the disabled-gate admission-refusal counter; an expired arrival increments only the expired counter, and an arrival with a positive TTL on an unreadable clock only the unreadable-clock counter (<<req-up-streamer-gated-parked-dropped,parked frames dropped>>, <<req-up-streamer-gated-no-resend-parked,no parked resend>>, <<req-up-streamer-gated-no-forward-other,no further forwarding>>).
 ====
+
+[.rule-id]
+~<<req-up-streamer-dispatch-obligations,[req&#126;up-streamer-dispatch-obligations&#126;2]>>~
 
 [[req-up-streamer-dispatch-obligations]]
 [.specitem,oft-sid="req~up-streamer-dispatch-obligations~2",oft-title="Each message that the Streamer finally does not forward is reported once, through fixed counters, under its selected cause",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -92,11 +95,16 @@ Per-topic push dispatching start and stop controls (xref:../dispatchers/README.a
 Allocated to:: the Streamer
 Verification:: test (<<case-dl1,DL1>>)
 
+[.rule-id]
+~<<req-up-streamer-discard-only-listed,[req&#126;up-streamer-discard-only-listed&#126;2]>>~
+
 [[req-up-streamer-discard-only-listed]]
 [.specitem,oft-sid="req~up-streamer-discard-only-listed~2",oft-title="The Streamer discards a message only for a listed cause",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
 *When a message is discarded.*
-The Streamer *MUST* discard a message only in these cases:
+The Streamer *MUST* discard a message only for expiry or an unreadable clock with positive TTL, an egress overflow drop, a failed submit without parking for resend, a frame refusal or an admission refusal, under the conditions below.
+
+The exhaustive cases are:
 
 * its positive TTL is expired under the Streamer's expiry window (<<per-frame-checks-and-filters.adoc#sec-streamer-expiry-window,expiry window>>), or cannot be judged because the wall clock cannot be read;
 * it is the frame that the egress overflow policy drops when the egress is full and the route's retained budget has no room (<<egress-metadata-and-invariants.adoc#req-up-streamer-overflow-policy,egress overflow policy applies beyond retained budget>>, <<egress-metadata-and-invariants.adoc#req-up-streamer-overflow-drop-counted,drops beyond route retained budget are counted>>);
@@ -126,7 +134,7 @@ A positive TTL that cannot be judged is refused because forwarding it could pass
 It carries no message, so refusing it discards no message: the Streamer refuses it (<<req-up-streamer-malformed-frame-refused,the Streamer refuses a malformed frame>>) and counts it once as a fault on its route (<<egress-metadata-and-invariants.adoc#req-up-streamer-fault-counted-on-route,route faults are counted on their route>>), and it gets no RPC error response.
 ====
 
-.Worked example: a failed send that crosses expiry
+.A failed send that crosses expiry
 ====
 An RPC request with `TTL = 100 ms` is admitted on an enabled route, and its submit starts at `E = 95`.
 The submit completes with a transient failure, and the Streamer decides the frame's disposition at the instant `E` that follows the failed return:
@@ -137,6 +145,9 @@ The submit completes with a transient failure, and the Streamer decides the fram
 
 Had the submit completed successfully, even at `E = 102`, the request would have been forwarded, with no loss and no error response.
 ====
+
+[.rule-id]
+~<<req-up-streamer-discard-cause-counted,[req&#126;up-streamer-discard-cause-counted&#126;1]>>~
 
 [[req-up-streamer-discard-cause-counted]]
 [.specitem,oft-sid="req~up-streamer-discard-cause-counted~1",oft-title="Each of the four admission refusals is counted",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -154,6 +165,9 @@ Verification:: test (<<case-dl3,DL3>>)
 *Rationale.*
 Each admission refusal follows from the route's definition or from its gate, so a message that meets one is counted under that cause, specializing `+dsn~dispatcher-loss-cause-reported~2+` in xref:../dispatchers/README.adoc[Dispatching].
 
+[.rule-id]
+~<<req-up-streamer-discard-ttl-clock-not-expired,[req&#126;up-streamer-discard-ttl-clock-not-expired&#126;1]>>~
+
 [[req-up-streamer-discard-ttl-clock-not-expired]]
 [.specitem,oft-sid="req~up-streamer-discard-ttl-clock-not-expired~1",oft-title="When the wall clock cannot be read, the Streamer does not count a TTL-check refusal as expired",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -165,6 +179,9 @@ When the wall clock cannot be read, the Streamer *MUST NOT* count a refusal of t
 Allocated to:: the Streamer
 Verification:: test (<<case-dl4,DL4>>)
 
+[.rule-id]
+~<<req-up-streamer-discard-admission-cause-distinct,[req&#126;up-streamer-discard-admission-cause-distinct&#126;1]>>~
+
 [[req-up-streamer-discard-admission-cause-distinct]]
 [.specitem,oft-sid="req~up-streamer-discard-admission-cause-distinct~1",oft-title="Each admission refusal is counted under its own cause, apart from expiry and full egress",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -175,6 +192,9 @@ The Streamer *MUST* count each of the four admission refusals under its own caus
 [horizontal]
 Allocated to:: the Streamer
 Verification:: test (<<case-dl5,DL5>>)
+
+[.rule-id]
+~<<req-up-streamer-malformed-frame-refused,[req&#126;up-streamer-malformed-frame-refused&#126;1]>>~
 
 [[req-up-streamer-malformed-frame-refused]]
 [.specitem,oft-sid="req~up-streamer-malformed-frame-refused~1",oft-title="The Streamer refuses a malformed frame",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -189,6 +209,9 @@ Its count as a fault on its route is stated by <<egress-metadata-and-invariants.
 Allocated to:: the Streamer
 Verification:: test (<<case-dl6,DL6>>)
 
+[.rule-id]
+~<<req-up-streamer-no-egress-wait,[req&#126;up-streamer-no-egress-wait&#126;1]>>~
+
 [[req-up-streamer-no-egress-wait]]
 [.specitem,oft-sid="req~up-streamer-no-egress-wait~1",oft-title="The Streamer does not wait for an egress",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -199,6 +222,9 @@ The Streamer *MUST NOT* wait for an egress: a forwarding egress has no QoS wait 
 [horizontal]
 Allocated to:: the Streamer
 Verification:: test (<<case-dl7,DL7>>)
+
+[.rule-id]
+~<<req-up-streamer-retry-parked-only,[req&#126;up-streamer-retry-parked-only&#126;1]>>~
 
 [[req-up-streamer-retry-parked-only]]
 [.specitem,oft-sid="req~up-streamer-retry-parked-only~1",oft-title="The Streamer's only retry is the resending of a parked frame",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -211,6 +237,17 @@ The Streamer's only retry *MUST* be the resending of a parked frame.
 Allocated to:: the Streamer
 Verification:: test (<<case-dl8,DL8>>)
 
+[NOTE]
+====
+*First submit versus retry.*
+Consistent with xref:../dispatchers/README.adoc#dsn-dispatcher-bounded-per-hop-forwarding[dispatcher per-hop forwarding] and xref:../dispatchers/README.adoc#dsn-dispatcher-retry[bounded retry], the Streamer tracks whether a submit of a parked frame has already started.
+Draining a frame that was parked on a full egress *before* any submit of it started executes its **first submit** and does not advance the per-hop retry counter (so a route with per-hop retry bound `0` still executes that first submit once capacity opens).
+Only a repeat submit after a failed submit counts as a retry and advances the per-hop retry counter.
+====
+
+[.rule-id]
+~<<req-up-streamer-retry-within-retained-budget,[req&#126;up-streamer-retry-within-retained-budget&#126;1]>>~
+
 [[req-up-streamer-retry-within-retained-budget]]
 [.specitem,oft-sid="req~up-streamer-retry-within-retained-budget~1",oft-title="The Streamer resends a parked frame only within the route's retained budget",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -221,6 +258,9 @@ The Streamer *MUST* resend a parked frame only within the route's retained budge
 [horizontal]
 Allocated to:: the Streamer
 Verification:: test (<<case-dl9,DL9>>)
+
+[.rule-id]
+~<<req-up-streamer-retry-until-expiry,[req&#126;up-streamer-retry-until-expiry&#126;2]>>~
 
 [[req-up-streamer-retry-until-expiry]]
 [.specitem,oft-sid="req~up-streamer-retry-until-expiry~2",oft-title="The Streamer resends a parked frame with a positive TTL only until it expires under the Streamer's expiry window",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -235,6 +275,9 @@ A parked frame with TTL 0 never expires: its resends stay bounded by its gate, t
 Allocated to:: the Streamer
 Verification:: test (<<case-dl10,DL10>>)
 
+[.rule-id]
+~<<req-up-streamer-gated-parked-dropped,[req&#126;up-streamer-gated-parked-dropped&#126;2]>>~
+
 [[req-up-streamer-gated-parked-dropped]]
 [.specitem,oft-sid="req~up-streamer-gated-parked-dropped~2",oft-title="On a route whose gate is not enabled, each parked frame is counted as dropped once, under its selected cause",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -246,6 +289,9 @@ On a route whose gate is not enabled, the Streamer *MUST* count each frame that 
 Allocated to:: the Streamer
 Verification:: test (<<case-dl11,DL11>>)
 
+[.rule-id]
+~<<req-up-streamer-gated-no-resend-parked,[req&#126;up-streamer-gated-no-resend-parked&#126;1]>>~
+
 [[req-up-streamer-gated-no-resend-parked]]
 [.specitem,oft-sid="req~up-streamer-gated-no-resend-parked~1",oft-title="On a route whose gate is not enabled, no parked frame is resent",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -256,6 +302,9 @@ The Streamer *MUST NOT* resend a parked frame on a route whose gate is not enabl
 [horizontal]
 Allocated to:: the Streamer
 Verification:: test (<<case-dl12,DL12>>)
+
+[.rule-id]
+~<<req-up-streamer-gated-no-forward-other,[req&#126;up-streamer-gated-no-forward-other&#126;2]>>~
 
 [[req-up-streamer-gated-no-forward-other]]
 [.specitem,oft-sid="req~up-streamer-gated-no-forward-other~2",oft-title="On a route whose gate is not enabled, the Streamer starts no new submit",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -280,9 +329,15 @@ Verification:: test (<<case-dl13,DL13>>)
 | [[case-dl1]]DL1
 | test
 a|
-* *Setup:* Use a fresh initialized route R and a fresh counter baseline for each cause, because a disabled gate is never re-enabled in process. Leave R's forward gate enabled except for the disabled-gate case. Use non-RPC traffic for the single-counter assertions below, so that no error response is generated. Instrument two counter scopes separately: every fixed per-cause counter of route R, and the Streamer-wide unreserved-address count. Capture egress sends.
-* *Stimulus:* On route R, trigger each message cause in turn: the disabled-gate, egress-leg-limit and encoding-filter admission refusals, a passed positive TTL, an unjudgeable positive TTL (unreadable wall clock), a full egress (retained capacity exhausted and overflow policy `refuse-newest`, so that the offered frame is neither parked nor admitted by evicting an older frame), an unnamed native representation, metadata that can be neither reused nor converted, and a non-transient egress send failure for a frame with an unexpired TTL on an enabled route with free capacity. Separately, send one frame from an address that no route reserved, and inject one malformed frame on R's ingress.
-* *Expect:* Each message refused on R is absent from egress and increments R's counter for its cause by one, with no change to any other R counter. The frame from the unreserved address belongs to no route: it increments only the Streamer-wide unreserved-address count by one (<<route-config-and-safety.adoc#case-ea4,EA4>>) and no counter of R. The malformed frame carries no message: it increments R's route-fault count by one (<<egress-metadata-and-invariants.adoc#req-up-streamer-fault-counted-on-route,route faults counted on their route>>) and no message-cause counter. A control frame that the egress transport accepts increments no loss counter. Across all stimuli, no message is lost without a counted cause.
+* *Setup:* Use a fresh initialized route R and a fresh counter baseline for each cause, because a disabled gate is never re-enabled in process. Leave R's forward gate enabled except for the disabled-gate case. Use non-RPC traffic for the single-counter assertions below, so that no error response is generated. Instrument two counter scopes separately: every fixed per-cause counter of route R, and the Streamer-wide unreserved-address count. Capture egress sends, submit completion statuses, and final dispositions.
+* *Stimulus:*
+** *No-submit refusals on R:* trigger each cause in turn—disabled-gate, egress-leg-limit and encoding-filter admission refusals, a passed positive TTL, an unjudgeable positive TTL (unreadable wall clock), a full egress (retained capacity exhausted and overflow policy `refuse-newest`, so that the offered frame is neither parked nor admitted by evicting an older frame), an unnamed native representation, and metadata that can be neither reused nor converted.
+** *Failed submissions on R (unexpired TTL, enabled route, free capacity, non-transient failure so not parked):* run two separate subcases—(a) a *pre-exposure* failed submit where the egress transport fails before exposing the frame, and (b) a *post-exposure* failed submit where the egress transport exposes the frame (for example, lost acknowledgment or post-exposure Zero-Copy error per xref:../../up-l1/utransport-zerocopy/overview-slots-and-send.adoc#zerocopy-send[Zero-Copy send]) and still returns a failure completion.
+** *Pre-route / non-message controls:* separately send one frame from an address that no route reserved, and inject one malformed frame on R's ingress.
+* *Expect:*
+** Each *no-submit refusal* on R and the *pre-exposure failed submit* (a) is absent from egress and increments R's counter for its cause by one, with no change to any other R counter.
+** For both failed-submit subcases (a) and (b), observe that the submit's completion reports failure (not success), the final disposition discards the frame without parking, and R's egress send-failure counter increments by one with no change to any other R counter (in (b), egress exposure does not suppress loss counting because completion reported failure).
+** The frame from the unreserved address belongs to no route: it is absent from egress and increments only the Streamer-wide unreserved-address count by one (<<route-config-and-safety.adoc#case-ea4,EA4>>) and no counter of R. The malformed frame carries no message: it is absent from egress and increments R's route-fault count by one (<<egress-metadata-and-invariants.adoc#req-up-streamer-fault-counted-on-route,route faults counted on their route>>) and no message-cause counter. A control frame whose submit completion reports success increments no loss counter. Across all stimuli, no message is lost without a counted cause.
 a|
 * <<req-up-streamer-dispatch-obligations,Undeliverable messages are reported through fixed counters>>
 
@@ -344,9 +399,15 @@ a|
 | [[case-dl8]]DL8
 | test
 a|
-* *Setup:* Instrument egress submit attempts across all forwarding refusal and failure paths.
-* *Stimulus:* Trigger an unparked failed send, a TTL-expired frame, an admission-refused frame, a gated route drop, an unsent RPC error response, and a frame that the egress overflow policy drops. Separately, park one frame before its first send because the egress is full, and in another run park one frame after a transient, retry-eligible send failure.
-* *Expect:* Zero retries on every unparked refusal or failure path, and zero for the dropped overflow victim. Each parked frame is resent, and every resend observed is of a frame that was parked at the time.
+* *Setup:* Instrument egress submit attempts, whether a submit has started for each frame, and the per-hop retry counter across all forwarding refusal and failure paths.
+* *Stimulus:*
+** *Zero-retry paths:* trigger an unparked failed send, a TTL-expired frame, an admission-refused frame, a gated route drop, an unsent RPC error response, and a frame that the egress overflow policy drops.
+** *First submit vs retry (`retry_bound = 0`):* configure a route with zero retries permitted (`retry_bound = 0`), park one frame before its first submit because the egress is full, and then restore egress capacity; separately on the same `retry_bound = 0` route, let one frame's first submit fail transiently.
+** *Parked retry (`retry_bound >= 1`):* park one frame after a transient, retry-eligible failed first submit and then restore the egress.
+* *Expect:*
+** Zero retries on every unparked refusal or failure path, and zero for the dropped overflow victim.
+** With `retry_bound = 0`, the frame parked before its first submit executes its deferred *first submit* once capacity opens without advancing the retry counter (retry count remains `0`); the frame whose first submit already started and failed transiently is not retried and is discarded under egress send failure.
+** With `retry_bound >= 1`, the parked failed frame is retried (advancing the retry counter only on repeat attempts after a failed submit), and every retry observed is of a frame that was parked at the time.
 a|
 * <<req-up-streamer-retry-parked-only,Streamer retries only by resending parked frames>>
 
@@ -404,7 +465,7 @@ When the Streamer finally does not forward an RPC request on one of its routes, 
 A request that is parked, or whose submit is in progress, is not finally unforwarded, and gets no response yet.
 The terms follow the xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-response[dispatcher chapter]: _generating_ the response constructs it with its code; _evaluating the send conditions_ checks reserved capacity, the reverse gate and reported capacity; _invoking the transport_ is the one transport send call made when all three hold; and _recording_ counts the response once as sent or once as not sent.
 Only a frame that carries an identifiable RPC request is covered here. A malformed frame carries no message, so it has no client or request ID to answer.
-The code is a function of the selected cause (xref:per-frame-checks-and-filters.adoc#sec-multiple-failure-selection[selection table]), where an egress send-failure cause carries the reason the send failed and its gate state at disposition (see the send-failure row below), which is why a request that fails several checks still gets exactly one code, and the same cause as its count.
+The code is a function of the selected cause (xref:per-frame-checks-and-filters.adoc#sec-multiple-failure-selection[selection table]), where an egress send-failure cause carries the reason the send failed, any bound or retention capacity that ended retry, and its gate state at disposition (see the send-failure rows below), which is why a request that fails several checks still gets exactly one code, and the same cause as its count.
 The table below gives that function.
 The gate and the encoding filter take Streamer-specific codes; every other cause takes the code that the dispatcher chapter's own item gives it.
 In particular, an unreadable wall clock, which is never counted as expiry (<<req-up-streamer-discard-ttl-clock-not-expired,unreadable clock not expired>>), takes `Internal` whenever it is the selected cause, and never `DeadlineExceeded`.
@@ -454,10 +515,15 @@ In particular, an unreadable wall clock, which is never counted as expiry (<<req
 | The request is identifiable, but its representation cannot be processed in its received form
 | <<req-up-streamer-rpc-error-other-cause-code,dispatcher item code>>
 
-| Egress send failure not parked, with the gate enabled at its disposition
-| The dispatcher's code for the reason the send failed: `Unavailable` when the next hop is not available (for example, transient failures until the retry bound ran out), `InvalidArgument` when the next hop rejected the request's format, or another dispatcher code for another reason
-| Both reasons count once under the same send-failure counter; only the code differs by reason. Mapping by reason keeps a client from retrying a request that can never succeed; `Unavailable` invites a retry. Earlier failed attempts of a parked request are diagnostic only
+| Egress send failure not parked, with the gate enabled at its disposition (retry ended by failure kind, non-retryability, or retry-bound exhaustion)
+| The dispatcher's code for the reason the send failed: `Unavailable` when the next hop is not available (for example, transient failures until the per-hop retry bound ran out), `InvalidArgument` when the next hop rejected the request's format, or another dispatcher code for another reason
+| Both reasons count once under the egress send-failure counter; only the code differs by reason. Mapping by reason keeps a client from retrying a request that can never succeed; `Unavailable` invites a retry. Earlier failed attempts of a parked request are diagnostic only
 | <<req-up-streamer-rpc-error-other-cause-code,dispatcher item code>>
+
+| Egress send failure not parked because the retained budget is full, with the gate enabled and retry otherwise permitted
+| `ResourceExhausted`
+| Counted once under the egress send-failure counter (distinct from the full-egress overflow-victim counter above); the send failure was transient and retry-eligible with retries remaining, so exhausted retention capacity alone ended retry (distinct from retry-bound exhaustion, which maps to `Unavailable`)
+| <<req-up-streamer-rpc-error-other-cause-code,dispatcher item code>>, xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-commstatus-resource-exhausted[exhausted retention capacity gives ResourceExhausted]
 
 | Malformed frame (outside this mapping)
 | No error response; zero transport send calls; not counted as an unsent error response
@@ -470,22 +536,27 @@ In particular, an unreadable wall clock, which is never counted as expiry (<<req
 | <<req-up-streamer-rpc-response-reserved-capacity,reserved capacity>>, <<req-up-streamer-rpc-response-reverse-gate-enabled,reverse gate enabled>>, <<req-up-streamer-rpc-response-reverse-reports-capacity,reverse reports capacity>>, <<req-up-streamer-rpc-response-no-heap,no heap>>, <<req-up-streamer-rpc-response-no-block-no-retry,no blocking>>, <<req-up-streamer-rpc-response-no-retry,no retry>>, <<req-up-streamer-rpc-response-counted,sent counted>>, <<req-up-streamer-rpc-response-not-sent-counted,unsent counted>>
 |===
 
-.Worked example: unreadable-clock RPC refusal and reserved reverse-route capacity
+.Unreadable-clock RPC refusal and reserved reverse-route capacity
 ====
 An RPC route reserves `1` error-response slot on its reverse route at setup; the reverse route gate is `enabled` and reports capacity.
+In this fixture, the injected clock fault disables *only* the wall-clock source used to evaluate incoming request TTL expiry, while the response-ID generator remains functional and supplies a valid fresh UUIDv7 `id` (with `ttl` copied from the request, xref:../dispatchers/README.adoc#rpc-error-flow[RPC response attributes]):
 
-. An otherwise valid RPC request (`TTL = 200 ms`) arrives while the wall clock cannot be read and no other refusal cause applies.
-. The Streamer refuses the request, increments the unreadable-clock counter once (leaving the expired counter unchanged), takes the `1` reserved reverse-route slot, and sends an error response carrying `commstatus = Internal` (never `DeadlineExceeded`) with zero heap use, zero blocking, and zero retries, incrementing the sent error-response counter (<<req-up-streamer-rpc-error-other-cause-code,dispatcher table code>>, <<req-up-streamer-rpc-response-reserved-capacity,reserved capacity>>, <<req-up-streamer-rpc-response-counted,sent counted>>).
+. An otherwise valid RPC request (`TTL = 200 ms`) arrives while the TTL-evaluation wall clock cannot be read and no other refusal cause applies.
+. The Streamer refuses the request, increments the unreadable-clock counter once (leaving the expired counter unchanged), constructs the error response using a fresh UUIDv7 `id` from the available ID source, takes the `1` reserved reverse-route slot, and sends the error response carrying `commstatus = Internal` (never `DeadlineExceeded`) with zero heap use, zero blocking, and zero retries, incrementing the sent error-response counter (<<req-up-streamer-rpc-error-other-cause-code,dispatcher table code>>, <<req-up-streamer-rpc-response-reserved-capacity,reserved capacity>>, <<req-up-streamer-rpc-response-counted,sent counted>>).
 . A second RPC request arrives while that `1` reserved slot is still occupied. Even if normal reverse-route traffic slots are free, the Streamer takes no non-reserved capacity, does not block or retry, sends no error response, and increments the not-sent counter once (<<req-up-streamer-rpc-response-reserved-capacity,reserved capacity>>, <<req-up-streamer-rpc-response-no-block-no-retry,no blocking>>, <<req-up-streamer-rpc-response-not-sent-counted,unsent counted>>).
+. *Generation-failure contrast (ID source also unavailable):* If the fault also makes the response-ID source unavailable so a valid response `id` cannot be constructed, response generation fails before any send condition is taken: the Streamer makes zero transport send calls, consumes no reserved reverse-route slot, and accounts for the unsent response once under the not-sent error-response counter (separate from the reverse-capacity failure in step 3).
 ====
 
+[.rule-id]
+~<<req-up-streamer-rpc-error-response,[req&#126;up-streamer-rpc-error-response&#126;3]>>~
+
 [[req-up-streamer-rpc-error-response]]
-[.specitem,oft-sid="req~up-streamer-rpc-error-response~2",oft-title="An RPC request that the Streamer finally does not forward is answered, best effort",oft-needs="impl,utest",oft-tags="uStreamer"]
+[.specitem,oft-sid="req~up-streamer-rpc-error-response~3",oft-title="An RPC request that the Streamer finally does not forward is answered, best effort",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
 When the Streamer finally does not forward an RPC request on one of its routes, the Streamer *MUST* answer the client with an error response, best effort as <<req-up-streamer-rpc-response-reserved-capacity,RPC error response uses reserved reverse-route capacity>>, <<req-up-streamer-rpc-response-reverse-gate-enabled,RPC error response requires enabled reverse-route gate>>, <<req-up-streamer-rpc-response-reverse-reports-capacity,RPC error response requires available reverse-route capacity>>, <<req-up-streamer-rpc-response-no-heap,Streamer uses no heap for RPC error responses>>, <<req-up-streamer-rpc-response-no-block-no-retry,Streamer never blocks for RPC error responses>>, <<req-up-streamer-rpc-response-no-retry,Streamer never retries RPC error responses>>, <<req-up-streamer-rpc-response-counted,sent RPC error responses are counted>> and <<req-up-streamer-rpc-response-not-sent-counted,unsent RPC error responses are counted>> state.
 
 *The response's commstatus code.*
-A request is finally not forwarded when it has no submit in progress, no parked place and no further permitted attempt.
+A request is <<per-frame-checks-and-filters.adoc#term-streamer-finally-not-forwarded,finally not forwarded>> when no submit of it has completed with success (<<req-up-streamer-dispatch-obligations,successful submit forwards the frame>>) and a decision point leaves it with no submit in progress, no parked place and no further permitted attempt.
 The commstatus code that the response carries follows the request's selected cause (<<per-frame-checks-and-filters.adoc#req-up-streamer-refusal-cause-selected,one selected cause>>) and is stated by its own items: `+Unavailable+` where the gate is the selected cause, by <<workers-and-route-gates.adoc#req-up-streamer-gated-rpc-unavailable,RPC request on gated route answered Unavailable>>; `+PermissionDenied+` where the route's encoding filter is, by <<req-up-streamer-rpc-error-permission-denied,Encoding-filtered RPC request answered PermissionDenied>>; and, for every other cause, the code of the dispatcher chapter's item for it, by <<req-up-streamer-rpc-error-other-cause-code,Unforwarded RPC answered with dispatcher error code>>.
 
 *The call.*
@@ -511,6 +582,9 @@ Verification:: test (<<case-re1,RE1>>)
 The Streamer can report a known forwarding failure promptly without forwarding through a route whose gate is not enabled.
 The request's TTL is the finite logical deadline of a call that is still pending then: it decides the call's terminal outcome (preserving any result committed before the deadline and exposing a passed deadline's terminal outcome when the pending operation next runs), while when a descheduled client sees it depends on the client running.
 
+[.rule-id]
+~<<req-up-streamer-rpc-error-permission-denied,[req&#126;up-streamer-rpc-error-permission-denied&#126;2]>>~
+
 [[req-up-streamer-rpc-error-permission-denied]]
 [.specitem,oft-sid="req~up-streamer-rpc-error-permission-denied~2",oft-title="An RPC request whose selected cause is the route's encoding filter is answered `PermissionDenied`, best effort",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -525,10 +599,13 @@ The meaning that this item gives `+PermissionDenied+` for a request that an enco
 Allocated to:: the Streamer
 Verification:: test (<<case-re2,RE2>>)
 
+[.rule-id]
+~<<req-up-streamer-rpc-error-other-cause-code,[req&#126;up-streamer-rpc-error-other-cause-code&#126;3]>>~
+
 [[req-up-streamer-rpc-error-other-cause-code]]
-[.specitem,oft-sid="req~up-streamer-rpc-error-other-cause-code~2",oft-title="An RPC request with any other selected cause is answered with the code of the dispatcher item for that cause, best effort",oft-needs="impl,utest",oft-tags="uStreamer"]
+[.specitem,oft-sid="req~up-streamer-rpc-error-other-cause-code~3",oft-title="An RPC request with any other selected cause is answered with the code of the dispatcher item for that cause, best effort",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
-For an RPC request whose selected cause is neither the route's gate nor a refusal by the route's encoding filter, the Streamer *MUST* give the error response of <<req-up-streamer-rpc-error-response,Undispatchable RPC request answered best effort>> the commstatus code of the dispatcher chapter's item for that cause.
+For an RPC request whose selected cause is neither the route's gate (including a failed submit whose route gate is not enabled at its disposition, where the closed-gate override gives `+Unavailable+` under <<workers-and-route-gates.adoc#req-up-streamer-gated-rpc-unavailable,disabled-gate Unavailable>> and <<workers-and-route-gates.adoc#case-rg9,RG9>> even if the next hop rejected the request's format) nor a refusal by the route's encoding filter, the Streamer *MUST* give the error response of <<req-up-streamer-rpc-error-response,Undispatchable RPC request answered best effort>> the commstatus code of the dispatcher chapter's item for that cause.
 
 Those items are: xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-commstatus-deadline-exceeded[expiry gives DeadlineExceeded], xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-commstatus-permission-denied[denied invocation or route gives PermissionDenied], xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-commstatus-unauthenticated[unverifiable credentials give Unauthenticated], xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-commstatus-resource-exhausted[exhausted resources give ResourceExhausted], xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-commstatus-invalid-argument[an unprocessable request gives InvalidArgument], xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-commstatus-unknown[an unknown non-critical error gives Unknown], xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-commstatus-internal[an otherwise unmapped cause gives Internal], and xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-commstatus[an unavailable service gives Unavailable].
 An unreadable wall clock, when it is the selected cause, is a serious internal dispatch error and takes `+Internal+`.
@@ -537,6 +614,9 @@ An unreadable wall clock, when it is the selected cause, is a serious internal d
 [horizontal]
 Allocated to:: the Streamer
 Verification:: test (<<case-re3,RE3>>)
+
+[.rule-id]
+~<<req-up-streamer-rpc-response-reserved-capacity,[req&#126;up-streamer-rpc-response-reserved-capacity&#126;1]>>~
 
 [[req-up-streamer-rpc-response-reserved-capacity]]
 [.specitem,oft-sid="req~up-streamer-rpc-response-reserved-capacity~1",oft-title="The error response is sent only from capacity reserved at setup on the reverse route",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -549,6 +629,9 @@ The Streamer *MUST* send the error response of <<req-up-streamer-rpc-error-respo
 Allocated to:: the Streamer
 Verification:: test (<<case-re4,RE4>>)
 
+[.rule-id]
+~<<req-up-streamer-rpc-response-reverse-gate-enabled,[req&#126;up-streamer-rpc-response-reverse-gate-enabled&#126;1]>>~
+
 [[req-up-streamer-rpc-response-reverse-gate-enabled]]
 [.specitem,oft-sid="req~up-streamer-rpc-response-reverse-gate-enabled~1",oft-title="The error response is sent only when the reverse route's gate is enabled",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -559,6 +642,9 @@ The Streamer *MUST* send the error response of <<req-up-streamer-rpc-error-respo
 [horizontal]
 Allocated to:: the Streamer
 Verification:: test (<<case-re5,RE5>>)
+
+[.rule-id]
+~<<req-up-streamer-rpc-response-reverse-reports-capacity,[req&#126;up-streamer-rpc-response-reverse-reports-capacity&#126;1]>>~
 
 [[req-up-streamer-rpc-response-reverse-reports-capacity]]
 [.specitem,oft-sid="req~up-streamer-rpc-response-reverse-reports-capacity~1",oft-title="The error response is sent only when the reverse route reports capacity",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -571,6 +657,9 @@ The Streamer *MUST* send the error response of <<req-up-streamer-rpc-error-respo
 Allocated to:: the Streamer
 Verification:: test (<<case-re6,RE6>>)
 
+[.rule-id]
+~<<req-up-streamer-rpc-response-no-heap,[req&#126;up-streamer-rpc-response-no-heap&#126;1]>>~
+
 [[req-up-streamer-rpc-response-no-heap]]
 [.specitem,oft-sid="req~up-streamer-rpc-response-no-heap~1",oft-title="The Streamer uses no heap for the error response",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -581,6 +670,9 @@ The Streamer *MUST* use no heap for the error response of <<req-up-streamer-rpc-
 [horizontal]
 Allocated to:: the Streamer
 Verification:: heap-window (<<case-re7,RE7>>)
+
+[.rule-id]
+~<<req-up-streamer-rpc-response-no-block-no-retry,[req&#126;up-streamer-rpc-response-no-block-no-retry&#126;1]>>~
 
 [[req-up-streamer-rpc-response-no-block-no-retry]]
 [.specitem,oft-sid="req~up-streamer-rpc-response-no-block-no-retry~1",oft-title="The Streamer does not block for an RPC error response",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -597,6 +689,9 @@ Verification:: test (<<case-re8,RE8>>)
 The response is a courtesy to the client and never the guarantee: a send that blocked, retried or allocated to answer a failure would put the failing route's cost on the reverse route.
 This item specializes `+dsn~dispatcher-rpc-error-response-non-blocking~1+` and `+dsn~dispatcher-rpc-error-response-bounded~1+` of xref:../dispatchers/README.adoc[Dispatching].
 
+[.rule-id]
+~<<req-up-streamer-rpc-response-no-retry,[req&#126;up-streamer-rpc-response-no-retry&#126;1]>>~
+
 [[req-up-streamer-rpc-response-no-retry]]
 [.specitem,oft-sid="req~up-streamer-rpc-response-no-retry~1",oft-title="The Streamer does not retry an RPC error response",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -608,6 +703,9 @@ The Streamer *MUST NOT* retry the error response of <<req-up-streamer-rpc-error-
 Allocated to:: the Streamer
 Verification:: test (<<case-re9,RE9>>)
 
+[.rule-id]
+~<<req-up-streamer-rpc-response-counted,[req&#126;up-streamer-rpc-response-counted&#126;1]>>~
+
 [[req-up-streamer-rpc-response-counted]]
 [.specitem,oft-sid="req~up-streamer-rpc-response-counted~1",oft-title="Each sent RPC error response is counted as sent",oft-needs="impl,utest",oft-tags="uStreamer"]
 --
@@ -618,6 +716,9 @@ When the Streamer sends the error response of <<req-up-streamer-rpc-error-respon
 [horizontal]
 Allocated to:: the Streamer
 Verification:: test (<<case-re10,RE10>>)
+
+[.rule-id]
+~<<req-up-streamer-rpc-response-not-sent-counted,[req&#126;up-streamer-rpc-response-not-sent-counted&#126;1]>>~
 
 [[req-up-streamer-rpc-response-not-sent-counted]]
 [.specitem,oft-sid="req~up-streamer-rpc-response-not-sent-counted~1",oft-title="Each unsent RPC error response is counted as not sent",oft-needs="impl,utest",oft-tags="uStreamer"]
@@ -661,11 +762,13 @@ a|
 a|
 * *Setup:* Configure an RPC route with an enabled reverse route and available reserved capacity, plus wall-clock fault injection and expiry/unreadable-clock counters.
 * *Stimulus:*
-** Trigger each other unforwarded cause on an identifiable request: an egress leg limit, a passed TTL, a full egress, an unnamed native representation, metadata that can be neither reused nor converted, an unparked send failure because the next hop is unavailable, and an unparked send failure because the next hop rejected the request's format. For the full egress, exhaust retained capacity and select overflow policy `refuse-newest`. Separately, send a request from an address that no route reserved and for which no reverse path exists.
+** Trigger each other unforwarded cause on an identifiable request: an egress leg limit, a passed TTL, a full egress, an unnamed native representation, metadata that can be neither reused nor converted, an unparked send failure because the next hop is unavailable until the per-hop retry bound is exhausted, and an unparked send failure because the next hop rejected the request's format. For the full egress, exhaust retained capacity and select overflow policy `refuse-newest`. Separately, send a request from an address that no route reserved and for which no reverse path exists.
+** *Retention-capacity control ending otherwise permitted retry:* On an enabled route whose per-hop retry bound still permits retries (`retry_bound >= 1`) and whose retained budget is already full, submit an unexpired, retry-eligible RPC request whose egress send fails transiently (`Unavailable`), so that full retained capacity alone prevents parking for retry.
 ** Separately submit an otherwise valid RPC request whose positive TTL cannot be judged because the wall clock cannot be read; repeat it with the request also excluded by the route's encoding filter.
 ** Separately, for a request with `TTL = 100 ms` whose submit starts at `E = 95`: let the submit fail and decide its disposition at `E = 102`; as a control, let it complete successfully at `E = 102`.
 * *Expect:*
-** Each listed cause produces an error response carrying the code that the commstatus mapping table above gives it (where best-effort conditions allow sending): `InvalidArgument` for the leg limit, the unnamed representation, the metadata and the format rejection; `DeadlineExceeded` for the passed TTL; `ResourceExhausted` for the full egress; and `Unavailable` for the unavailable next hop. For the unreserved address an error response is attempted but no transport send is possible; the unsent response is counted or reported, separately from the count of the unreserved frame.
+** Each listed cause produces an error response carrying the code that the commstatus mapping table above gives it (where best-effort conditions allow sending): `InvalidArgument` for the leg limit, the unnamed representation, the metadata and the format rejection; `DeadlineExceeded` for the passed TTL; `ResourceExhausted` for the full egress; and `Unavailable` for the unavailable next hop whose per-hop retry bound ran out. For the unreserved address an error response is attempted but no transport send is possible; the unsent response is counted or reported, separately from the count of the unreserved frame.
+** For the retention-capacity control ending an otherwise permitted retry: the request is counted once under the route's egress send-failure counter (not the full-egress overflow-victim counter) and answered `ResourceExhausted` (distinct from the retry-bound-exhausted run, which counts under the same egress send-failure counter but answers `Unavailable`).
 ** For the unreadable-clock positive-TTL request (where best-effort conditions allow sending), with or without the filter refusal, the error response carries commstatus `+Internal+` and never `+DeadlineExceeded+` or `+PermissionDenied+`, and the refusal is counted once, separately from expiry.
 ** The failed submit decided at `E = 102` is counted once under `expired`, not under the egress send failure, and answered `DeadlineExceeded`. The successful control is forwarded, with no loss count and no error response.
 a|
@@ -743,51 +846,3 @@ a|
 a|
 * <<req-up-streamer-rpc-response-not-sent-counted,Unsent RPC error responses are counted>>
 |===
-
-[[sec-shared-requirement-sets-up-l2-streamer]]
-== Shared requirement sets
-
-This section defines the closed requirement sets referenced by Streamer per-frame refusal and refused-startup items.
-
-[[def-up-streamer-per-frame-refusal-set]]
-[.specitem,oft-sid="def~up-streamer-per-frame-refusal-set~1",oft-title="Streamer per-frame check and encoding-filter refusal counting requirements",oft-tags="uStreamer"]
---
-This closed set consists of the following requirement items:
-
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked,Frames checked against egress payload-size limit>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-token-length,Frames checked against egress token-length limit>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-envelope,Frames checked against egress envelope representability>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-native-repr,Native frames checked against route-wire native representations>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-encoding-filter,Serialized frames checked against route encoding filter>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl,Positive-TTL frames checked against expired-frame rule>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-expired-counted,Expired positive-TTL frames are counted before forwarding>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-expired-cause,Expired positive-TTL frames recorded under expired cause>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-wall-ms,Positive-TTL expiry judged in whole wall-time milliseconds>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-not-before,Positive-TTL frames not refused before TTL elapses>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-always-after,Positive-TTL frames refused after rounded TTL plus 1ms>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-clock-refused,Positive-TTL paths enforce unreadable-clock refusal rule>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-clock-counted,Positive-TTL frames refused for unreadable clock are counted>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-clock-counted-once,Unreadable-clock TTL refusals counted at most once>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-clock-cause,Unreadable-clock TTL refusals recorded under unreadable-clock cause>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-native-unnamed-refused,Unnamed native frame refused without serialized fallback>>
-* <<per-frame-checks-and-filters.adoc#req-up-streamer-encoding-filter-applied,Encoding filter forwards only named serialized identifiers>>
---
-
-[[def-up-streamer-refused-startup-report-set]]
-[.specitem,oft-sid="def~up-streamer-refused-startup-report-set~1",oft-title="Streamer refused-startup diagnostic report and transition-naming requirements",oft-tags="uStreamer"]
---
-This closed set consists of the following requirement items:
-
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-report,Refused Streamer startup emits refusal report>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-no-startup-report,Refused startup emits no normal startup report>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-integrity,Refused-startup report names missing or mismatched integrity code>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-field,Refused-startup report names rejected deployment-data field>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-route,Refused-startup report names setup-refused route>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-leg,Refused-startup report names offending route leg>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-limit,Refused-startup report names exceeded leg limit>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-setup-rule,Refused-startup report names violated setup rule>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-live-subscription,Refused-startup report names rejected live subscription source>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-worker,Refused-startup report names uncreatable binary worker>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-build,A refused-startup report names a build that failed>>
-* <<deployment-validation.adoc#req-up-streamer-refused-startup-names-transition,A refused-startup report names a transition that failed>>
---

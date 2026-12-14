@@ -16,8 +16,8 @@ This page states what grantee `R[d]` does once it has invoked its single complet
 
 The model rests on two facts that `R[d]` establishes independently after the call:
 
-* *C, the commit fact:* whether the queue's `Release` store committed the completion. It is _yes_ (confirmed), _no_ (proven not committed) or _unknown_ (the call failed without settling it).
-* *Q, the quiescence fact:* whether `R[d]` has proven that no access to the queue remains outstanding. It is _proven_ or _not proven_; an outstanding or unknown queue access counts as not proven.
+* *C, the commit fact:* whether the queue's `Release` store committed the completion. It is _yes_ (confirmed), _no_ (proven not committed) or _unknown_ (the call failed without settling it, including a physical commit whose confirmation was lost).
+* *Queue access ended? (quiescence fact):* whether `R[d]` has proven that no access to the queue remains outstanding. It is _proven_ or _unproven_; an outstanding or unknown queue access counts as _unproven_. (The symbol `Q` is reserved across this profile for per-connection submission-queue capacity in xref:README.adoc[the profile notation table] and is not reused here.)
 
 One boundary holds before either fact is known: the returning owner's payload access through the cell's `+Sample+` ends before the earliest point at which the publication can commit (<<req-ssr-binding-iceoryx2-payload-access-ends-before-commit,payload access ends before the earliest possible commit>>).
 A commit can take effect even when its confirmation is lost, so no later step, on any branch, reads or writes those bytes again.
@@ -26,7 +26,7 @@ A commit can take effect even when its confirmation is lost, so no later step, o
 .The four outcomes of the publication call
 [cols="1,1,5",options="header"]
 |===
-| C | Q | What `R[d]` does
+| C | Queue access ended? | What `R[d]` does
 
 | yes
 | (not consulted)
@@ -34,10 +34,10 @@ A commit can take effect even when its confirmation is lost, so no later step, o
 
 | no
 | proven
-| The cell stays in `+FAULT_PENDING+` with the armed `+Sample+`, the `+ReturnLease+` and both charges (`n` and `H`), and the fault is recorded once. Releasing `P[s] = FREE` is permitted, not required: the two "only after" rules below are gates, and neither creates a duty to release or a deadline. Release does not complete the cell.
+| The cell stays in `+FAULT_PENDING+` with the armed `+Sample+`, the `+ReturnLease+` and both charges (`n` and `H`), and the fault is recorded once. Releasing `P[s] = FREE` is permitted, not required: the "only after" release rules below are gates, and none creates a duty to release or a deadline. Release does not complete the cell.
 
 | no
-| not proven
+| unproven
 | As in the previous row, except that `P[s]` stays held: the gate on queue quiescence is not met.
 
 | unknown
@@ -45,16 +45,16 @@ A commit can take effect even when its confirmation is lost, so no later step, o
 | The cell stays in `+FAULT_PENDING+` as above, and `R[d]` also keeps its producer capability `P[s]` and its continuation, without transferring or replaying either, even when queue access has provably ended. Any delay this causes is confined to returns needing exact queue `s`.
 |===
 
-Every row except the first keeps the cell in `+FAULT_PENDING+`, records each distinct fault exactly once in reserved state, and never fabricates `+DONE+`.
+Every row except the first is a *commit-unconfirmed failure* (the union of the proven-uncommitted branch `C = no` and the commit-unknown branch `C = unknown`); every such row keeps the cell in `+FAULT_PENDING+`, records each distinct fault exactly once in reserved state, and never fabricates `+DONE+`.
 
 The four distinct milestones of <<req-ssr-binding-iceoryx2-four-distinct-milestones,Publication, FREE, SEALED zero, and DONE stay distinct>> are queue publication, `P[s] = FREE`, `+SEALED+` with `n = 0`, and `+DONE+`; sealing lies on the timeline of `T`, not `R[d]`, happens only after slot `s` is retired (<<cell-reuse-and-teardown.adoc#sec-iox2-cell-reuse-and-slot-teardown,cell reuse and slot teardown>>), and can occur before or after `+DONE+`.
 
 Part of xref:README.adoc[iceoryx2 binding requirements].
 
 [[sec-iox2-producer-release-and-faults]]
-== Producer release, terminal accounting and prepublication failures
+== Producer release, terminal accounting and commit-unconfirmed failures
 
-.Post-publication release sequence, terminal accounting and prepublication failure rules
+.Post-publication release sequence, terminal accounting and commit-unconfirmed failure rules
 [cols="2,2,4,3",options="header"]
 |===
 | Phase or outcome | Actor & ordering | Required sequence and boundaries | Rules
@@ -79,13 +79,13 @@ Part of xref:README.adoc[iceoryx2 binding requirements].
 | After destroying inert fields, `Release`-publish `+DONE+` carrying the terminal-accounting record as final cell access; keep publication, `FREE`, `+SEALED+` zero, and `+DONE+` distinct; preserve counter width/window/overflow semantics without unsynchronized atomicity assumptions, never erase unaccounted completions on reuse, and never use counters as incarnation credentials.
 | <<req-ssr-binding-iceoryx2-publishes-done-final-access,publishes DONE>>; <<req-ssr-binding-iceoryx2-done-release-ordering,Release DONE>>; <<req-ssr-binding-iceoryx2-done-carries-terminal-record,terminal record>>; <<req-ssr-binding-iceoryx2-done-is-final-cell-access,final cell access>>; <<req-ssr-binding-iceoryx2-four-distinct-milestones,four milestones>>; <<req-ssr-binding-iceoryx2-terminal-accounting-semantics,width semantics>>; <<req-ssr-binding-iceoryx2-terminal-accounting-window,window semantics>>; <<req-ssr-binding-iceoryx2-terminal-accounting-overflow,overflow semantics>>; <<req-ssr-binding-iceoryx2-terminal-accounting-no-unsync-writes,no unsync atomic>>; <<req-ssr-binding-iceoryx2-reuse-no-erase-completion,reuse preserves>>; <<req-ssr-binding-iceoryx2-counters-not-credentials,not credentials>>
 
-| Failure branch (instead of steps 1–3): every failure without a confirmed commit (`+FAULT_PENDING+`)
-| `R[d]`, branching on the commit fact C and the quiescence fact Q (<<tbl-iox2-pr-commit-cases,the four outcomes>>)
-| The item titles below call every such failure a "prepublication failure" because no confirmed commit exists. On all of them: retain the armed `+Sample+` as an ownership record only, the `+ReturnLease+`, and both charges (`n` and `H`) in `+FAULT_PENDING+`; record each distinct fault exactly once in reserved state; never fabricate completion, auto-count a receive failure, spin on the publisher, or silently drop. C = no with Q proven permits, but does not require, `P[s] = FREE`. C = no with Q not proven keeps `P[s]` held. C = unknown keeps the producer capability and the continuation, without replay and regardless of Q, confining any delay to exact queue `s`.
+| Failure branch (instead of steps 1–3): commit-unconfirmed failures (`+FAULT_PENDING+`: proven-uncommitted and commit-unknown)
+| `R[d]`, branching on the commit fact `C` and whether queue access has ended (<<tbl-iox2-pr-commit-cases,the four outcomes>>)
+| A *commit-unconfirmed failure* is the union of both branches without a confirmed commit: *proven-uncommitted* (`C = no`, publication provably did not commit) and *commit-unknown* (`C = unknown`, commit status unsettled, including a physical commit whose confirmation was lost). On both branches: retain the armed `+Sample+` as an ownership record only, the `+ReturnLease+`, and both charges (`n` and `H`) in `+FAULT_PENDING+`; record each distinct fault exactly once in reserved state; never fabricate completion, auto-count a receive failure, spin on the publisher, or silently drop. On the proven-uncommitted branch (`C = no`), queue access provably ended permits, but does not require, `P[s] = FREE`; unproven queue access keeps `P[s]` held. On the commit-unknown branch (`C = unknown`), `R[d]` keeps the producer capability and the continuation without replay regardless of whether queue access ended, confining any delay to exact queue `s`.
 | <<req-ssr-binding-iceoryx2-prepub-fault-retains-pending,retains Sample>>; <<req-ssr-binding-iceoryx2-prepub-fault-retains-lease,retains lease>>; <<req-ssr-binding-iceoryx2-prepub-fault-retains-charges,retains charges>>; <<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,records fault>>; <<req-ssr-binding-iceoryx2-prepub-fault-in-reserved-state,reserved state>>; <<req-ssr-binding-iceoryx2-prepub-fault-at-most-once,at most once>>; <<req-ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion,no fake completion>>; <<req-ssr-binding-iceoryx2-prepub-fault-no-auto-receive-fail,no auto fail>>; <<req-ssr-binding-iceoryx2-prepub-fault-no-spin-publisher,no spin>>; <<req-ssr-binding-iceoryx2-prepub-fault-no-silent-drop,no silent drop>>; <<req-ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted,FREE if uncommitted>>; <<req-ssr-binding-iceoryx2-prepub-fault-free-no-queue-access,FREE if quiescent>>; <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,retains cap>>; <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,retains cont>>; <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cap,no cap replay>>; <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cont,no cont replay>>; <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-callers,no caller delay>>; <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-drops,no drop delay>>; <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-health,no health delay>>; <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-unrelated,no unrelated delay>>; <<req-ssr-binding-iceoryx2-prepub-ambiguous-delay-same-queue-only,same queue only>>
 |===
 
-.Worked example: why `P[s] = FREE`, `n` decrement, and `DONE` are separated
+.Why `P[s] = FREE`, `n` decrement, and `DONE` are separated
 ====
 `R[a]` finishes pushing the completion for cell `a` to slot `s` and immediately stores `P[s] = FREE` with `SeqCst` ordering. That ordering meets both the `Release`-or-stronger minimum of <<req-ssr-binding-iceoryx2-release-free-ordering,R_d publishes FREE with Release or stronger ordering>> and the rule that every `P[s]` transition uses `SeqCst` (<<producer-arbitration.adoc#req-ssr-binding-iceoryx2-ps-transitions-seqcst-atomics,producer word P_s transitions use SeqCst ordering>>); the queue commit, the final `n` decrement and `+DONE+` are separate `Release` publications.
 Suppose the scheduler preempts `R[a]` right after `P[s] = FREE`, before `R[a]` decrements `n[s]` or stores `+DONE+`.
@@ -97,6 +97,9 @@ Suppose the scheduler preempts `R[a]` right after `P[s] = FREE`, before `R[a]` d
 [[sec-iox2-pr-payload-cutoff]]
 === Payload access cutoff before the possible commit
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-payload-access-ends-before-commit,[req&#126;ssr-binding-iceoryx2-payload-access-ends-before-commit&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-payload-access-ends-before-commit]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-payload-access-ends-before-commit~1",oft-title="On iceoryx2's selected return realization, the returning owner's payload access through the cell's `Sample` ends before the earliest point at which the completion-queue publication can commit",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -107,6 +110,7 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2-slots.adoc#req-binding-iceoryx2-return-access-cutoff[Sample access cutoff before reuse]
 
 [NOTE]
 ====
@@ -122,7 +126,7 @@ Fault diagnostics use reserved, non-payload state (<<req-ssr-binding-iceoryx2-pr
 Destruction of only inert fields belongs to the confirmed branch (<<req-ssr-binding-iceoryx2-destroys-only-inert-fields,inert fields only>>); on a fault no destructor dereferences, returns again or silently discards the armed `+Sample+`.
 ====
 
-.Worked example: a commit whose confirmation is lost
+.A commit whose confirmation is lost
 ====
 `R[d]` has finished reading the payload of cell `d` and invokes the publication call for slot `s`.
 The queue's `Release` store takes effect, but the call then reports a failure that does not say whether the store committed, so C is _unknown_.
@@ -138,6 +142,9 @@ Had the publication been confirmed, the same cutoff would already hold, and `R[d
 [[sec-iox2-pr-release-free]]
 === Post-commit producer release (`P[s] = FREE`)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-producer-release,[req&#126;ssr-binding-iceoryx2-producer-release&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-producer-release]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-producer-release~1",oft-title="On iceoryx2's selected return realization, once publication commits at the queue's `Release` store, grantee `R_d` does not retry publication",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -149,6 +156,9 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, fault-injection, review (<<case-pr1,PR1>>, <<case-pr2,PR2>>, <<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-finishes-queue-method,[req&#126;ssr-binding-iceoryx2-release-finishes-queue-method&#126;2]>>~
 
 [[req-ssr-binding-iceoryx2-release-finishes-queue-method]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-finishes-queue-method~2",oft-title="On iceoryx2's selected return realization, after the publication call confirms its commit, grantee `R_d` finishes the queue method before releasing `P_s`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -162,6 +172,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-publishes-free,[req&#126;ssr-binding-iceoryx2-release-publishes-free&#126;2]>>~
+
 [[req-ssr-binding-iceoryx2-release-publishes-free]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-publishes-free~2",oft-title="On iceoryx2's selected return realization, on a confirmed commit, after finishing the queue method, grantee `R_d` publishes `FREE` to producer word `P_s`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -173,6 +186,9 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-free-ordering,[req&#126;ssr-binding-iceoryx2-release-free-ordering&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-release-free-ordering]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-free-ordering~1",oft-title="On iceoryx2's selected return realization, grantee `R_d`'s publication of `FREE` to producer word `P_s` uses `Release` or stronger ordering",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -187,6 +203,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-free-is-last-queue-access,[req&#126;ssr-binding-iceoryx2-free-is-last-queue-access&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-free-is-last-queue-access]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-free-is-last-queue-access~1",oft-title="On iceoryx2's selected return realization, grantee `R_d` does not access slot `s`'s completion queue after publishing `FREE` to `P_s`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -198,6 +217,9 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-free-is-last-cap-access,[req&#126;ssr-binding-iceoryx2-free-is-last-cap-access&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-free-is-last-cap-access]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-free-is-last-cap-access~1",oft-title="On iceoryx2's selected return realization, grantee `R_d` does not access slot `s`'s producer capability after publishing `FREE` to `P_s`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -211,6 +233,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-free-renders-guard-inert,[req&#126;ssr-binding-iceoryx2-free-renders-guard-inert&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-free-renders-guard-inert]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-free-renders-guard-inert~1",oft-title="On iceoryx2's selected return realization, publishing `FREE` to `P_s` renders grantee `R_d`'s producer guard inert",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -222,6 +247,9 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-free-allows-same-endpoint-arbitration,[req&#126;ssr-binding-iceoryx2-free-allows-same-endpoint-arbitration&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-free-allows-same-endpoint-arbitration]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-free-allows-same-endpoint-arbitration~1",oft-title="On iceoryx2's selected return realization, after `FREE` is published to `P_s`, another cell on endpoint `s` can immediately arbitrate independently even if `R_d` pauses indefinitely",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -235,6 +263,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-free-allows-same-endpoint-grant,[req&#126;ssr-binding-iceoryx2-free-allows-same-endpoint-grant&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-free-allows-same-endpoint-grant]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-free-allows-same-endpoint-grant~1",oft-title="On iceoryx2's selected return realization, after `FREE` is published to `P_s`, another cell on endpoint `s` can receive a grant independently even if `R_d` pauses indefinitely",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -246,6 +277,9 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-free-allows-same-endpoint-completion,[req&#126;ssr-binding-iceoryx2-free-allows-same-endpoint-completion&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-free-allows-same-endpoint-completion]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-free-allows-same-endpoint-completion~1",oft-title="On iceoryx2's selected return realization, after `FREE` is published to `P_s`, another cell on endpoint `s` can complete independently even if `R_d` pauses indefinitely",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -264,6 +298,9 @@ Verification:: fault-injection, review (<<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
 The inerting rules below follow only the confirmed-commit `FREE`. A `P[s] = FREE` released on a proven-uncommitted, queue-quiescent failure (C = _no_) triggers none of them: the cell stays in `+FAULT_PENDING+` with the armed `+Sample+`, the `+ReturnLease+` and both charges (<<tbl-iox2-pr-commit-cases,the four outcomes of the publication call>>).
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-disables-sample-access,[req&#126;ssr-binding-iceoryx2-release-disables-sample-access&#126;2]>>~
+
 [[req-ssr-binding-iceoryx2-release-disables-sample-access]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-disables-sample-access~2",oft-title="On iceoryx2's selected return realization, after publishing the confirmed-commit `FREE` to producer word `P_s`, grantee `R_d` disables `Sample` payload access",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -275,6 +312,9 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-disables-sample-return,[req&#126;ssr-binding-iceoryx2-release-disables-sample-return&#126;2]>>~
 
 [[req-ssr-binding-iceoryx2-release-disables-sample-return]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-disables-sample-return~2",oft-title="On iceoryx2's selected return realization, after publishing the confirmed-commit `FREE` to producer word `P_s`, grantee `R_d` disables `Sample` return access",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -288,6 +328,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-inerts-lease,[req&#126;ssr-binding-iceoryx2-release-inerts-lease&#126;2]>>~
+
 [[req-ssr-binding-iceoryx2-release-inerts-lease]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-inerts-lease~2",oft-title="On iceoryx2's selected return realization, after publishing the confirmed-commit `FREE` to producer word `P_s`, grantee `R_d` inerts its `ReturnLease`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -300,6 +343,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-decrements-n,[req&#126;ssr-binding-iceoryx2-release-decrements-n&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-release-decrements-n]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-decrements-n~1",oft-title="On iceoryx2's selected return realization, after disabling `Sample` access and inerting its `ReturnLease`, grantee `R_d` performs the final `Release` decrement of `n`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -310,6 +356,9 @@ Where the iceoryx2 binding selects the concrete realization of <<queued-drainage
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-decrement-after-return-disabled,[req&#126;ssr-binding-iceoryx2-release-decrement-after-return-disabled&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-release-decrement-after-return-disabled]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-decrement-after-return-disabled~1",oft-title="On iceoryx2's selected return realization, grantee `R_d` performs the final decrement of `n` only after disabling `Sample` return access",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -322,6 +371,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-decrement-after-lease-inert,[req&#126;ssr-binding-iceoryx2-release-decrement-after-lease-inert&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-release-decrement-after-lease-inert]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-decrement-after-lease-inert~1",oft-title="On iceoryx2's selected return realization, grantee `R_d` performs the final decrement of `n` only after inerting its `ReturnLease`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -332,6 +384,9 @@ Where the iceoryx2 binding selects the concrete realization of <<queued-drainage
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-release-decrement-n-order,[req&#126;ssr-binding-iceoryx2-release-decrement-n-order&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-release-decrement-n-order]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-release-decrement-n-order~1",oft-title="On iceoryx2's selected return realization, `R_d`'s final decrement of `n` uses atomic `Release` memory ordering",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -344,6 +399,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-decrement-is-last-core-access,[req&#126;ssr-binding-iceoryx2-decrement-is-last-core-access&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-decrement-is-last-core-access]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-decrement-is-last-core-access~1",oft-title="On iceoryx2's selected return realization, the final `Release` decrement of `n` is grantee `R_d`'s last access to slot `s`'s inner core, producer word and incarnation metadata",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -354,6 +412,9 @@ Where the iceoryx2 binding selects the concrete realization of <<queued-drainage
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-decrement-is-last-producer-access,[req&#126;ssr-binding-iceoryx2-decrement-is-last-producer-access&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-decrement-is-last-producer-access]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-decrement-is-last-producer-access~1",oft-title="`R_d` makes no access to slot s's producer word after the final Release decrement of n",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -366,6 +427,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-decrement-is-last-incarnation-access,[req&#126;ssr-binding-iceoryx2-decrement-is-last-incarnation-access&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-decrement-is-last-incarnation-access]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-decrement-is-last-incarnation-access~1",oft-title="`R_d` makes no access to slot s's incarnation metadata after the final Release decrement of n",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -376,6 +440,9 @@ Where the iceoryx2 binding selects the concrete realization of <<queued-drainage
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: fault-injection, review (<<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-destroys-only-inert-fields,[req&#126;ssr-binding-iceoryx2-destroys-only-inert-fields&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-destroys-only-inert-fields]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-destroys-only-inert-fields~1",oft-title="On iceoryx2's selected return realization, after the final `Release` decrement of `n`, grantee `R_d` destroys only inert non-infrastructure fields",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -392,6 +459,9 @@ Verification:: review (<<case-pr5,PR5>>)
 [[sec-iox2-pr-done-accounting]]
 === `DONE` publication and terminal accounting
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-publishes-done-final-access,[req&#126;ssr-binding-iceoryx2-publishes-done-final-access&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-publishes-done-final-access]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-publishes-done-final-access~1",oft-title="On iceoryx2's selected return realization, after destroying inert non-infrastructure fields, grantee `R_d` publishes `DONE`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -403,6 +473,9 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, fault-injection, review (<<case-pr1,PR1>>, <<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-done-release-ordering,[req&#126;ssr-binding-iceoryx2-done-release-ordering&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-done-release-ordering]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-done-release-ordering~1",oft-title="On iceoryx2's selected return realization, grantee `R_d`'s publication of `DONE` uses `Release` ordering",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -416,6 +489,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, fault-injection, review (<<case-pr1,PR1>>, <<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-done-carries-terminal-record,[req&#126;ssr-binding-iceoryx2-done-carries-terminal-record&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-done-carries-terminal-record]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-done-carries-terminal-record~1",oft-title="On iceoryx2's selected return realization, grantee `R_d`'s publication of `DONE` carries its terminal-accounting record",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -427,6 +503,9 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, fault-injection, review (<<case-pr1,PR1>>, <<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-done-is-final-cell-access,[req&#126;ssr-binding-iceoryx2-done-is-final-cell-access&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-done-is-final-cell-access]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-done-is-final-cell-access~1",oft-title="On iceoryx2's selected return realization, grantee `R_d` does not access the cell tenure after publishing `DONE`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -440,6 +519,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, fault-injection, review (<<case-pr1,PR1>>, <<case-pr3,PR3>>, <<case-pr4,PR4>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-four-distinct-milestones,[req&#126;ssr-binding-iceoryx2-four-distinct-milestones&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-four-distinct-milestones]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-four-distinct-milestones~1",oft-title="On iceoryx2's selected return realization, physical publication, `FREE` on producer word `P_s`, zero count on `SEALED` and `DONE` remain four distinct milestones",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -451,6 +533,9 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr1,PR1>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-terminal-accounting-semantics,[req&#126;ssr-binding-iceoryx2-terminal-accounting-semantics&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-terminal-accounting-semantics]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-terminal-accounting-semantics~1",oft-title="On iceoryx2's selected return realization, terminal-accounting publication preserves existing counter width semantics",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -465,6 +550,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr1,PR1>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-terminal-accounting-window,[req&#126;ssr-binding-iceoryx2-terminal-accounting-window&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-terminal-accounting-window]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-terminal-accounting-window~1",oft-title="On iceoryx2's selected return realization, terminal-accounting publication preserves existing counter window semantics",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -477,6 +565,9 @@ Here the counter is the per-cell cumulative completion tally kept in the cell's 
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr1,PR1>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-terminal-accounting-overflow,[req&#126;ssr-binding-iceoryx2-terminal-accounting-overflow&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-terminal-accounting-overflow]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-terminal-accounting-overflow~1",oft-title="On iceoryx2's selected return realization, terminal-accounting publication preserves existing counter overflow semantics",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -491,6 +582,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr1,PR1>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-terminal-accounting-no-unsync-writes,[req&#126;ssr-binding-iceoryx2-terminal-accounting-no-unsync-writes&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-terminal-accounting-no-unsync-writes]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-terminal-accounting-no-unsync-writes~1",oft-title="On iceoryx2's selected return realization, terminal-accounting publication does not assume separate unsynchronized phase and count writes are atomic",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -504,6 +598,9 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr1,PR1>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-reuse-no-erase-completion,[req&#126;ssr-binding-iceoryx2-reuse-no-erase-completion&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-reuse-no-erase-completion]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-reuse-no-erase-completion~1",oft-title="On iceoryx2's selected return realization, cell reuse never erases an unaccounted completion",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
@@ -515,6 +612,18 @@ Where the iceoryx2 binding selects the concrete realization named in <<queued-dr
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr1,PR1>>, <<case-pr5,PR5>>)
+
+[NOTE]
+====
+*Judging preservation across lagging observation and cell reuse.*
+A per-cell cumulative completion tally of declared width `W` bits with wrapping overflow has `2^W` distinguishable values (for example, a wrapping 2-bit tally has only 4 values: `0, 1, 2, 3`).
+If an observer lags while cell `d` completes and is reused through `+DONE -> FREE -> RESERVED+` `2^W` times without intervening accounting, the tally wraps back to the observer's previously seen `(phase, tally)` pair and an ambiguous full wrap erases all `2^W` completions.
+Preserving every unaccounted completion across cell reuse therefore requires the binding's declared terminal-accounting protocol to establish an explicit protection mechanism against ambiguous full wrap: (a) a declared observation-lag bound strictly smaller than the distinguishable window (at most `2^W - 1` unseen completions on cell `d` between observer polls for a wrapping `W`-bit tally), enforced by gating reuse or by scheduling/accounting invariants; or (b) non-wrapping/overflow-detecting state that prevents or detects a full wrap before reuse can return the tally to an already-observed value.
+<<case-pr1,PR1>> exercises a delayed observer across reuse up to the largest admitted unseen-completion gap and verifies the declared protection mechanism at the full-wrap boundary (using a reduced-width model where the production tally width cannot wrap directly in test).
+====
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-counters-not-credentials,[req&#126;ssr-binding-iceoryx2-counters-not-credentials&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-counters-not-credentials]]
 [.specitem,oft-sid="req~ssr-binding-iceoryx2-counters-not-credentials~1",oft-title="On iceoryx2's selected return realization, completion counters are never used as incarnation credentials",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
@@ -529,172 +638,215 @@ Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
 
 [[sec-iox2-pr-fault-pending]]
-=== Uncommitted and uncertain-commit failure branch (`FAULT_PENDING`)
+=== Commit-unconfirmed failure branch (`FAULT_PENDING`): proven-uncommitted and commit-unknown
 
-The items below use "prepublication failure" for every publication-call failure without a confirmed commit: C = _no_ or C = _unknown_ in <<tbl-iox2-pr-commit-cases,the four outcomes>>.
-The retention, recording and no-fabrication items apply to all of them.
-The two `FREE` items are gates ("only after"), not duties to release: with C = _no_ and Q proven, `R[d]` is permitted to store `P[s] = FREE`; in every other failure state it is not.
-The ambiguous-commit items add the capability and continuation retention for C = _unknown_.
+The items below use *commit-unconfirmed failure* for the union of every publication-call failure without a confirmed commit—covering both the *proven-uncommitted* branch (`C = _no_`) and the *commit-unknown* branch (`C = _unknown_`, which includes a publication that physically committed without returning confirmation) in <<tbl-iox2-pr-commit-cases,the four outcomes>>.
+Existing requirement anchors and IDs retain their historical `prepub` stem for traceability stability.
+The retention, recording and no-fabrication items apply to both branches of the union.
+The `FREE`-release items below are gates ("only after"), not duties to release: on the proven-uncommitted branch (`C = _no_`) with queue access provably ended, `R[d]` is permitted to store `P[s] = FREE`; in every other commit-unconfirmed failure state (proven-uncommitted with queue access unproven, or any commit-unknown outcome) it is not.
+The commit-unknown items add producer-capability and continuation retention for `C = _unknown_`.
 The payload cutoff of <<req-ssr-binding-iceoryx2-payload-access-ends-before-commit,payload access ends before the earliest possible commit>> has already ended payload access before any of these items applies.
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-retains-pending,[req&#126;ssr-binding-iceoryx2-prepub-fault-retains-pending&#126;2]>>~
+
 [[req-ssr-binding-iceoryx2-prepub-fault-retains-pending]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-retains-pending~2",oft-title="On iceoryx2's selected return realization, on any prepublication failure, grantee `R_d` retains the armed `Sample` in `FAULT_PENDING` as an ownership record that no destructor dereferences, returns again or discards",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-retains-pending~2",oft-title="On iceoryx2's selected return realization, on any commit-unconfirmed failure (proven-uncommitted or commit-unknown), grantee `R_d` retains the armed `Sample` in `FAULT_PENDING` as an ownership record that no destructor dereferences, returns again or discards",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any prepublication failure, the iceoryx2 binding *MUST* ensure that `R[d]` retains the armed `+Sample+` in `+FAULT_PENDING+` as an ownership record only, which no destructor dereferences, returns a second time or discards (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any commit-unconfirmed failure (whether proven uncommitted or commit status unknown), the iceoryx2 binding *MUST* ensure that `R[d]` retains the armed `+Sample+` in `+FAULT_PENDING+` as an ownership record only, which no destructor dereferences, returns a second time or discards (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-retains-lease,[req&#126;ssr-binding-iceoryx2-prepub-fault-retains-lease&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-retains-lease]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-retains-lease~1",oft-title="On iceoryx2's selected return realization, on any prepublication failure, grantee `R_d` retains the `ReturnLease` in `FAULT_PENDING`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-retains-lease~1",oft-title="On iceoryx2's selected return realization, on any commit-unconfirmed failure (proven-uncommitted or commit-unknown), grantee `R_d` retains the `ReturnLease` in `FAULT_PENDING`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any prepublication failure, the iceoryx2 binding *MUST* ensure that `R[d]` retains the `+ReturnLease+` in `+FAULT_PENDING+` (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any commit-unconfirmed failure (whether proven uncommitted or commit status unknown), the iceoryx2 binding *MUST* ensure that `R[d]` retains the `+ReturnLease+` in `+FAULT_PENDING+` (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-retains-charges,[req&#126;ssr-binding-iceoryx2-prepub-fault-retains-charges&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-retains-charges]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-retains-charges~1",oft-title="On iceoryx2's selected return realization, on any prepublication failure, grantee `R_d` retains all charges in `FAULT_PENDING`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-retains-charges~1",oft-title="On iceoryx2's selected return realization, on any commit-unconfirmed failure (proven-uncommitted or commit-unknown), grantee `R_d` retains all charges in `FAULT_PENDING`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any prepublication failure, the iceoryx2 binding *MUST* ensure that `R[d]` retains all charges (`n` and `H`) in `+FAULT_PENDING+` (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any commit-unconfirmed failure (whether proven uncommitted or commit status unknown), the iceoryx2 binding *MUST* ensure that `R[d]` retains all charges (`n` and `H`) in `+FAULT_PENDING+` (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,[req&#126;ssr-binding-iceoryx2-prepub-fault-recorded-once&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-recorded-once]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-recorded-once~1",oft-title="On iceoryx2's selected return realization, on any prepublication failure, grantee `R_d` records the fault",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-recorded-once~1",oft-title="On iceoryx2's selected return realization, on any commit-unconfirmed failure (proven-uncommitted or commit-unknown), grantee `R_d` records the fault",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any prepublication failure, the iceoryx2 binding *MUST* ensure that `R[d]` records the fault.
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any commit-unconfirmed failure (whether proven uncommitted or commit status unknown), the iceoryx2 binding *MUST* ensure that `R[d]` records the fault.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-in-reserved-state,[req&#126;ssr-binding-iceoryx2-prepub-fault-in-reserved-state&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-in-reserved-state]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-in-reserved-state~1",oft-title="On iceoryx2's selected return realization, grantee `R_d` records a prepublication fault in fixed reserved state",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-in-reserved-state~1",oft-title="On iceoryx2's selected return realization, grantee `R_d` records a commit-unconfirmed failure fault in fixed reserved state",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, when `R[d]` records a prepublication fault under <<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,R_d records any prepublication failure fault>>, the iceoryx2 binding *MUST* ensure that `R[d]` records it in fixed reserved state.
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, when `R[d]` records a commit-unconfirmed failure fault under <<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,R_d records any commit-unconfirmed failure fault>>, the iceoryx2 binding *MUST* ensure that `R[d]` records it in fixed reserved state.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-at-most-once,[req&#126;ssr-binding-iceoryx2-prepub-fault-at-most-once&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-at-most-once]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-at-most-once~1",oft-title="On iceoryx2's selected return realization, grantee `R_d` records a prepublication fault at most once",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-at-most-once~1",oft-title="On iceoryx2's selected return realization, grantee `R_d` records a commit-unconfirmed failure fault at most once",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any prepublication failure, the iceoryx2 binding *MUST NOT* permit `R[d]` to record the same fault more than once (<<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,R_d records any prepublication failure fault>>).
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any commit-unconfirmed failure (whether proven uncommitted or commit status unknown), the iceoryx2 binding *MUST NOT* permit `R[d]` to record the same fault more than once (<<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,R_d records any commit-unconfirmed failure fault>>).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion,[req&#126;ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion~1",oft-title="On iceoryx2's selected return realization, on any prepublication failure, grantee `R_d` does not fabricate completion",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion~1",oft-title="On iceoryx2's selected return realization, on any commit-unconfirmed failure (proven-uncommitted or commit-unknown), grantee `R_d` does not fabricate completion",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any prepublication failure, the iceoryx2 binding *MUST NOT* allow `R[d]` to fabricate completion.
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any commit-unconfirmed failure (whether proven uncommitted or commit status unknown), the iceoryx2 binding *MUST NOT* allow `R[d]` to fabricate completion.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-no-auto-receive-fail,[req&#126;ssr-binding-iceoryx2-prepub-fault-no-auto-receive-fail&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-no-auto-receive-fail]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-no-auto-receive-fail~1",oft-title="On iceoryx2's selected return realization, on any prepublication failure, grantee `R_d` does not auto-count a receive failure",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-no-auto-receive-fail~1",oft-title="On iceoryx2's selected return realization, on any commit-unconfirmed failure (proven-uncommitted or commit-unknown), grantee `R_d` does not auto-count a receive failure",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any prepublication failure, the iceoryx2 binding *MUST NOT* allow `R[d]` to auto-count a receive failure.
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any commit-unconfirmed failure (whether proven uncommitted or commit status unknown), the iceoryx2 binding *MUST NOT* allow `R[d]` to auto-count a receive failure.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-no-spin-publisher,[req&#126;ssr-binding-iceoryx2-prepub-fault-no-spin-publisher&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-no-spin-publisher]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-no-spin-publisher~1",oft-title="On iceoryx2's selected return realization, on any prepublication failure, grantee `R_d` does not spin on publisher progress",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-no-spin-publisher~1",oft-title="On iceoryx2's selected return realization, on any commit-unconfirmed failure (proven-uncommitted or commit-unknown), grantee `R_d` does not spin on publisher progress",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any prepublication failure, the iceoryx2 binding *MUST NOT* allow `R[d]` to spin on publisher progress.
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any commit-unconfirmed failure (whether proven uncommitted or commit status unknown), the iceoryx2 binding *MUST NOT* allow `R[d]` to spin on publisher progress.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-no-silent-drop,[req&#126;ssr-binding-iceoryx2-prepub-fault-no-silent-drop&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-no-silent-drop]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-no-silent-drop~1",oft-title="On iceoryx2's selected return realization, on any prepublication failure, grantee `R_d` does not silently drop the sample",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-no-silent-drop~1",oft-title="On iceoryx2's selected return realization, on any commit-unconfirmed failure (proven-uncommitted or commit-unknown), grantee `R_d` does not silently drop the sample",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any prepublication failure, the iceoryx2 binding *MUST NOT* allow `R[d]` to silently drop the sample.
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on any commit-unconfirmed failure (whether proven uncommitted or commit status unknown), the iceoryx2 binding *MUST NOT* allow `R[d]` to silently drop the sample.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted,[req&#126;ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted~1",oft-title="On iceoryx2's selected return realization, on a prepublication failure grantee `R_d` releases `FREE` to producer word `P_s` only after proving no publication committed and no queue access remains",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted~1",oft-title="On iceoryx2's selected return realization, on a commit-unconfirmed failure grantee `R_d` releases `FREE` to producer word `P_s` only on the proven-uncommitted branch",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
-Where the iceoryx2 binding selects the concrete realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure, the iceoryx2 binding *MUST* ensure that `R[d]` releases `P[s] = FREE` only after proving that the attempted queue call ended with no committed publication.
+Where the iceoryx2 binding selects the concrete realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unconfirmed failure, the iceoryx2 binding *MUST* ensure that `R[d]` releases `P[s] = FREE` only after proving that the attempted queue call ended with no committed publication (proven-uncommitted branch).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-fault-free-no-queue-access,[req&#126;ssr-binding-iceoryx2-prepub-fault-free-no-queue-access&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-fault-free-no-queue-access]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-free-no-queue-access~1",oft-title="On prepublication failure, `R_d` releases `P_s` = FREE only after proving no queue access remains",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-fault-free-no-queue-access~1",oft-title="On a commit-unconfirmed failure, `R_d` releases `P_s` = FREE only after proving no queue access remains",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
-Where the iceoryx2 binding selects the concrete realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure, the iceoryx2 binding *MUST* ensure that `R[d]` releases `P[s] = FREE` only after proving that no queue access remains.
+Where the iceoryx2 binding selects the concrete realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unconfirmed failure, the iceoryx2 binding *MUST* ensure that `R[d]` releases `P[s] = FREE` only after proving that no queue access remains.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,[req&#126;ssr-binding-iceoryx2-prepub-ambiguous-retains-cap&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-retains-cap~1",oft-title="On iceoryx2's selected return realization, when prepublication commit status is ambiguous, grantee `R_d` retains its producer capability",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-retains-cap~1",oft-title="On iceoryx2's selected return realization, on a commit-unknown failure, grantee `R_d` retains its producer capability",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure whose commit status is ambiguous, the iceoryx2 binding *MUST* ensure that `R[d]` retains its producer capability without transferring it (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unknown failure (where publication commit status is unknown/ambiguous, including a physical commit whose confirmation was lost), the iceoryx2 binding *MUST* ensure that `R[d]` retains its producer capability without transferring it (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,[req&#126;ssr-binding-iceoryx2-prepub-ambiguous-retains-cont&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-retains-cont~1",oft-title="On iceoryx2's selected return realization, when prepublication commit status is ambiguous, grantee `R_d` retains its continuation",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-retains-cont~1",oft-title="On iceoryx2's selected return realization, on a commit-unknown failure, grantee `R_d` retains its continuation",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure whose commit status is ambiguous, the iceoryx2 binding *MUST* ensure that `R[d]` retains its continuation without transferring it (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unknown failure (where publication commit status is unknown/ambiguous, including a physical commit whose confirmation was lost), the iceoryx2 binding *MUST* ensure that `R[d]` retains its continuation without transferring it (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
 --
 
 [horizontal]
@@ -702,70 +854,88 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: test, review (<<case-pr2,PR2>>, <<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cap,[req&#126;ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cap&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cap]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cap~1",oft-title="On iceoryx2's selected return realization, when prepublication commit status is ambiguous, grantee `R_d` does not replay its producer capability",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cap~1",oft-title="On iceoryx2's selected return realization, on a commit-unknown failure, grantee `R_d` does not replay its producer capability",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure whose commit status is ambiguous, the iceoryx2 binding *MUST NOT* permit `R[d]` to replay its producer capability (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unknown failure (where publication commit status is unknown/ambiguous), the iceoryx2 binding *MUST NOT* permit `R[d]` to replay its producer capability (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cont,[req&#126;ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cont&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cont]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cont~1",oft-title="On iceoryx2's selected return realization, when prepublication commit status is ambiguous, grantee `R_d` does not replay its continuation",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cont~1",oft-title="On iceoryx2's selected return realization, on a commit-unknown failure, grantee `R_d` does not replay its continuation",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure whose commit status is ambiguous, the iceoryx2 binding *MUST NOT* permit `R[d]` to replay its continuation (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unknown failure (where publication commit status is unknown/ambiguous), the iceoryx2 binding *MUST NOT* permit `R[d]` to replay its continuation (no worker-crash recovery is claimed; invariant failures receive no allocator-exhaustion exemption).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-callers,[req&#126;ssr-binding-iceoryx2-prepub-ambiguous-no-delay-callers&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-callers]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-delay-callers~1",oft-title="On iceoryx2's selected return realization, ambiguous prepublication retention does not delay callers",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-delay-callers~1",oft-title="On iceoryx2's selected return realization, commit-unknown retention does not delay callers",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure whose commit status is ambiguous, the iceoryx2 binding *MUST NOT* permit ``R[d]``'s retention of its producer capability and continuation (<<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Ambiguous prepublication commit retains R_d's producer capability>>, <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Ambiguous prepublication commit retains R_d's continuation>>) to delay callers.
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unknown failure (where publication commit status is unknown/ambiguous), the iceoryx2 binding *MUST NOT* permit ``R[d]``'s retention of its producer capability and continuation (<<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Commit-unknown failure retains R_d's producer capability>>, <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Commit-unknown failure retains R_d's continuation>>) to delay callers.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-drops,[req&#126;ssr-binding-iceoryx2-prepub-ambiguous-no-delay-drops&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-drops]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-delay-drops~1",oft-title="On iceoryx2's selected return realization, ambiguous prepublication retention does not delay drops",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-delay-drops~1",oft-title="On iceoryx2's selected return realization, commit-unknown retention does not delay drops",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure whose commit status is ambiguous, the iceoryx2 binding *MUST NOT* permit ``R[d]``'s retention of its producer capability and continuation (<<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Ambiguous prepublication commit retains R_d's producer capability>>, <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Ambiguous prepublication commit retains R_d's continuation>>) to delay drops.
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unknown failure (where publication commit status is unknown/ambiguous), the iceoryx2 binding *MUST NOT* permit ``R[d]``'s retention of its producer capability and continuation (<<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Commit-unknown failure retains R_d's producer capability>>, <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Commit-unknown failure retains R_d's continuation>>) to delay drops.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-health,[req&#126;ssr-binding-iceoryx2-prepub-ambiguous-no-delay-health&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-health]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-delay-health~1",oft-title="On iceoryx2's selected return realization, ambiguous prepublication retention does not delay health reporting",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-delay-health~1",oft-title="On iceoryx2's selected return realization, commit-unknown retention does not delay health reporting",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
 *Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
-Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure whose commit status is ambiguous, the iceoryx2 binding *MUST NOT* permit ``R[d]``'s retention of its producer capability and continuation (<<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Ambiguous prepublication commit retains R_d's producer capability>>, <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Ambiguous prepublication commit retains R_d's continuation>>) to delay health reporting.
+Where the iceoryx2 binding selects the concrete realization named in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unknown failure (where publication commit status is unknown/ambiguous), the iceoryx2 binding *MUST NOT* permit ``R[d]``'s retention of its producer capability and continuation (<<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Commit-unknown failure retains R_d's producer capability>>, <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Commit-unknown failure retains R_d's continuation>>) to delay health reporting.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-unrelated,[req&#126;ssr-binding-iceoryx2-prepub-ambiguous-no-delay-unrelated&#126;1]>>~
 
 [[req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-unrelated]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-delay-unrelated~1",oft-title="On iceoryx2's selected return realization, ambiguous prepublication retention does not delay unrelated endpoints",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-no-delay-unrelated~1",oft-title="On iceoryx2's selected return realization, commit-unknown retention does not delay unrelated endpoints",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
-Where the iceoryx2 binding selects the concrete realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure whose commit status is ambiguous, the iceoryx2 binding *MUST NOT* permit ``R[d]``'s retention of its producer capability and continuation to delay unrelated endpoints.
+Where the iceoryx2 binding selects the concrete realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unknown failure (where publication commit status is unknown/ambiguous), the iceoryx2 binding *MUST NOT* permit ``R[d]``'s retention of its producer capability and continuation to delay unrelated endpoints.
 --
 
 [horizontal]
@@ -773,10 +943,13 @@ ASIL:: B
 Allocated to:: the iceoryx2 binding
 Verification:: review (<<case-pr5,PR5>>)
 
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-prepub-ambiguous-delay-same-queue-only,[req&#126;ssr-binding-iceoryx2-prepub-ambiguous-delay-same-queue-only&#126;1]>>~
+
 [[req-ssr-binding-iceoryx2-prepub-ambiguous-delay-same-queue-only]]
-[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-delay-same-queue-only~1",oft-title="Any delay from ambiguous prepublication failure retention is confined to returns needing that exact queue",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-prepub-ambiguous-delay-same-queue-only~1",oft-title="Any delay from commit-unknown failure retention is confined to returns needing that exact queue",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
 --
-Where the iceoryx2 binding selects the concrete realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a prepublication failure whose commit status is ambiguous, the iceoryx2 binding *MUST* confine any delay caused by ``R[d]``'s retention of its producer capability and continuation solely to returns needing that exact queue.
+Where the iceoryx2 binding selects the concrete realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, on a commit-unknown failure (where publication commit status is unknown/ambiguous), the iceoryx2 binding *MUST* confine any delay caused by ``R[d]``'s retention of its producer capability and continuation solely to returns needing that exact queue.
 --
 
 [horizontal]
@@ -796,11 +969,13 @@ Verification:: review (<<case-pr5,PR5>>)
 | [[case-pr1]]PR1
 | test
 a|
-* *Stimulus:* Exercise normal queued drainage after failed replacement, maintenance-receive non-consumption, separate `H`/`n`/`S` ledger checks, terminal-accounting publication on `+DONE+`, and `+DONE -> FREE -> RESERVED+` reuse across counter boundaries.
+* *Stimulus:* Exercise normal queued drainage after failed replacement, maintenance-receive non-consumption, separate `H`/`n`/`S` ledger checks, terminal-accounting publication on `+DONE+`, and `+DONE -> FREE -> RESERVED+` reuse across counter boundaries—including a lagging-observer reuse schedule held back to the binding's largest admitted unseen-completion gap and a full-wrap boundary test (exercising a reduced-width model, such as a 2-bit wrapping tally with 4 states, where the production width cannot wrap directly in test).
 * *Expected observation:*
 ** `R[d]` never retries after queue `Release` commit and publishes `+DONE+` with `Release` ordering carrying the terminal-accounting record as its final access to cell `d`.
 ** Publication, `P[s] = FREE`, `+SEALED+` zero-count, and `+DONE+` remain four distinct milestones.
-** Terminal accounting preserves existing counter width, window, and overflow semantics without assuming unsynchronized writes are atomic, and cell reuse never erases an unaccounted completion. Boundary check: under the declared observation protocol, start a cell with its per-cell completion tally at `0`, complete one return (observing a coherent terminal record carrying the declared successor—`1` where representable), reuse the cell through `+DONE -> FREE -> RESERVED+` and complete again (observing the declared successor—`2` where representable—confirming the first completion was not erased), then preset the tally to the largest value its declared width allows and complete once more at the declared overflow boundary (observing the declared next tally value, for example `0` under wrapping semantics, and confirming an observer under the declared protocol never observes a phase/tally pair that was not published together). For a packed atomic terminal word only, also verify that packing preserves the full declared tally width and compare the ordinary `+DONE+` word to the rollover `+DONE+` word to confirm both carry the exact `+DONE+` phase encoding with zero carry from the tally into the phase bits.
+** Terminal accounting preserves existing counter width, window, and overflow semantics without assuming unsynchronized writes are atomic, and cell reuse never erases an unaccounted completion.
+** *In-step and overflow-boundary check:* under the declared observation protocol, start a cell with its per-cell completion tally at `0`, complete one return (observing a coherent terminal record carrying the declared successor—`1` where representable), reuse the cell through `+DONE -> FREE -> RESERVED+` and complete again (observing the declared successor—`2` where representable—confirming the first completion was not erased), then preset the tally to the largest value its declared width allows and complete once more at the declared overflow boundary (observing the declared next tally value, for example `0` under wrapping semantics, and confirming an observer under the declared protocol never observes a phase/tally pair that was not published together). For a packed atomic terminal word only, also verify that packing preserves the full declared tally width and compare the ordinary `+DONE+` word to the rollover `+DONE+` word to confirm both carry the exact `+DONE+` phase encoding with zero carry from the tally into the phase bits.
+** *Delayed-observer and full-wrap protection check:* record an initial observer baseline on cell `d`, then hold the observer back (without polling) while reusing cell `d` through `+DONE -> FREE -> RESERVED+` and completing returns up to the binding's largest admitted unseen-completion gap within its declared counter window (for a wrapping `W`-bit tally, up to `2^W - 1` unseen completions—e.g. `3` unseen completions on a 2-bit reduced-width model); when the delayed observer subsequently reads the terminal record under the declared protocol, verify that the observed delta accounts for every single unseen completion with zero erasures. Then attempt the full-wrap boundary (`2^W` unseen completions without intervening observer accounting—e.g. a 4th unseen completion on the 2-bit model) and verify the binding's declared protection mechanism: either reuse/admission gating prevents the cell from reaching an ambiguous full wrap before prior completions are accounted, or explicit overflow/wrap detection reports the breach rather than silently returning to the observer's prior `(phase, tally)` pair.
 a|
 * <<req-ssr-binding-iceoryx2-producer-release,`R[d]` never retries post-commit queue publish>>
 * <<req-ssr-binding-iceoryx2-publishes-done-final-access,`R[d]` publishes DONE after destroying inert fields>>
@@ -817,32 +992,35 @@ a|
 | [[case-pr2]]PR2
 | test
 a|
-* *Stimulus:* Execute independent-return schedules including injected prepublication failures (distinct from post-commit paths) alongside overlapping receive, immediate refusal, empty-pop rollback, and autonomous return. Cross the commit fact (C = _no_, C = _unknown_) with the queue state (quiescence proven, access outstanding, access unknown), and include a confirmed-commit control. Add a lost-confirmation schedule: let the queue's `Release` store take effect, make the call report a failure that leaves the commit unknown, and have the publisher immediately reuse the backing slot.
+* *Stimulus:* Execute independent-return schedules including injected commit-unconfirmed failures across both branches—proven-uncommitted failures (`C = _no_`, including both a path that fails before reaching any commit-capable action and a path that reaches a commit-capable point without committing) and commit-unknown failures (`C = _unknown_`, which include a publication that physically committed without returning confirmation, distinct from the confirmed-commit post-commit release path)—alongside overlapping receive, immediate refusal, empty-pop rollback, and autonomous return. Cross the commit fact (`C = _no_`, `C = _unknown_`) with queue quiescence (`Queue access ended?` = _proven_, access outstanding, access unknown), and include a confirmed-commit control (`C = _yes_`). Add a lost-confirmation schedule (`C = _unknown_` with physical commit): let the queue's `Release` store take effect, make the call report a failure that leaves the commit unknown, and have the publisher immediately reuse the backing slot.
 * *Expected observation:*
-** Prepublication failure retains the armed `+Sample+`, `+ReturnLease+`, and all charges in `+FAULT_PENDING+`, records exactly one fault record per distinct injected fault in pre-reserved state (a run that records none fails; a repeated observation of the same fault adds none), and fabricates zero sample completions.
-** `P[s] = FREE` is stored on a failure only in a C = _no_ run whose quiescence was proven; it is never stored earlier, and the run does not fail merely because `R[d]` leaves `P[s]` held on that permitted branch; where it is stored, the armed `+Sample+`, `+ReturnLease+`, `n` and `H` all remain afterwards (no inerting, no final `n` decrement and no `+DONE+`). C = _unknown_ runs keep `P[s]` and the continuation held whatever the queue state.
-** The trace marks, on every branch, the earliest action capable of committing ``R[d]``'s completion-queue publication (the queue's `Release` store or the first action able to expose the return); the call's invocation serves as this mark only where the queue contract permits the publication to commit immediately on invocation.
-** In the lost-confirmation schedule, the trace shows zero payload reads or writes by the old owner from that earliest commit-capable action onward, zero second returns, zero destructor runs on the armed `+Sample+`, one reserved fault record, and `P[s]`, `+ReturnLease+`, `n` and `H` all retained; no `+DONE+` and no credit release are observed. The confirmed-commit and proven-uncommitted controls show the same zero payload accesses from that action onward.
+** Both commit-unconfirmed branches (proven-uncommitted and commit-unknown) retain the armed `+Sample+`, `+ReturnLease+`, and all charges in `+FAULT_PENDING+`, record exactly one fault record per distinct injected fault in pre-reserved state (a run that records none fails; a repeated observation of the same fault adds none), and fabricate zero sample completions.
+** `P[s] = FREE` is stored on a commit-unconfirmed failure only in a proven-uncommitted (`C = _no_`) run whose queue access has provably ended; it is never stored earlier, and the run does not fail merely because `R[d]` leaves `P[s]` held on that permitted branch; where it is stored, the armed `+Sample+`, `+ReturnLease+`, `n` and `H` all remain afterwards (no inerting, no final `n` decrement and no `+DONE+`). Commit-unknown (`C = _unknown_`) runs keep `P[s]` and the continuation held whatever the queue quiescence state.
+** *Branches reaching a commit-capable point:* on every branch that reaches an action capable of committing ``R[d]``'s completion-queue publication (the confirmed-commit control, every commit-unknown / lost-confirmation schedule, and any proven-uncommitted run that reaches a commit-capable point without committing), the trace marks that earliest commit-capable action (the queue's `Release` store or the first action able to expose the return; call invocation serves as this mark only where the queue contract permits immediate commit on invocation) and shows zero payload reads or writes by the old owner from that mark onward.
+** *Proven-uncommitted branch failing before any commit-capable point:* where a proven-uncommitted (`C = _no_`) run fails before reaching any commit-capable action, the trace explicitly shows that no commit-capable point was reached (without substituting a non-committing invocation as a commit mark) and verifies separately that (1) the returning owner performed zero payload reads or writes on or after entry to the failure path, and (2) the retained-handle restrictions hold (`+Sample+` retained armed in `+FAULT_PENDING+` as an ownership record only, with zero payload reads or writes, zero second returns, and zero destructor runs on the armed `+Sample+`).
+** In the lost-confirmation schedule (`C = _unknown_` with physical commit), the trace shows zero payload reads or writes by the old owner from that earliest commit-capable action onward, zero second returns, zero destructor runs on the armed `+Sample+`, one reserved fault record, and `P[s]`, `+ReturnLease+`, `n` and `H` all retained; no `+DONE+` and no credit release are observed.
 ** Committed publications are never retried.
 a|
 * <<req-ssr-binding-iceoryx2-producer-release,`R[d]` never retries post-commit queue publish>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-retains-pending,Prepublication failure retains armed Sample in FAULT_PENDING>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-retains-lease,Prepublication failure retains ReturnLease in FAULT_PENDING>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-retains-charges,Prepublication failure retains all charges in FAULT_PENDING>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,`R[d]` records any prepublication failure fault>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-in-reserved-state,`R[d]` records prepublication fault in reserved state>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-at-most-once,`R[d]` records prepublication fault at most once>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion,Prepublication failure never fabricates sample completion>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted,Prepublication failure releases FREE only when proven uncommitted>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-free-no-queue-access,Prepublication failure releases FREE after proving queue quiescence>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Ambiguous commit retains ``R[d]``'s capability>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Ambiguous prepublication commit retains ``R[d]``'s continuation>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-retains-pending,Commit-unconfirmed failure retains armed Sample in FAULT_PENDING>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-retains-lease,Commit-unconfirmed failure retains ReturnLease in FAULT_PENDING>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-retains-charges,Commit-unconfirmed failure retains all charges in FAULT_PENDING>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,`R[d]` records any commit-unconfirmed failure fault>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-in-reserved-state,`R[d]` records commit-unconfirmed failure fault in reserved state>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-at-most-once,`R[d]` records commit-unconfirmed failure fault at most once>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion,Commit-unconfirmed failure never fabricates sample completion>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted,Commit-unconfirmed failure releases FREE only when proven uncommitted>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-free-no-queue-access,Commit-unconfirmed failure releases FREE after proving queue quiescence>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Commit-unknown failure retains ``R[d]``'s capability>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Commit-unknown failure retains ``R[d]``'s continuation>>
 * <<req-ssr-binding-iceoryx2-payload-access-ends-before-commit,Payload access ends before the earliest possible commit>>
 
 | [[case-pr3]]PR3
 | fault-injection
 a|
 * *Stimulus:* Different-endpoint control: run same-port, different-endpoint paused-return schedules (`a` on endpoint `s_a` and `b` on endpoint `s_b` of one port), pausing `R[a]` before request/grant, inside publication, immediately after publication before `P[s_a] = FREE`, and after `P[s_a] = FREE` before the `n[s_a]` decrement or `+DONE+`. Same-endpoint progress after `FREE` is proved by <<case-pr4,PR4>>, not by this control.
+* *Configuration prerequisites by schedule:* Before running, record for the configuration under test the values `H`, `S` and the per-slot submission-queue capacity `Q`. Every one of the four pause schedules needs two simultaneously occupied cells on two distinct endpoint slots of one port (`H >= 2`, `S >= 2` and two connected endpoints `s_a` and `s_b`, each with `Q >= 1`).
+* *Evidence when a schedule is not realizable:* For each schedule whose prerequisites the exact configuration cannot meet, record it as *not realizable on this configuration* together with the setup-envelope values that exclude it (for example `H = 1` or `S = 1` excludes every PR3 schedule). Where the same build is also released for a supported configuration that does realize the schedule, run it there and record the result as evidence for that other configuration, explicitly not as an execution on the configuration under test. Every schedule that the exact configuration can realize is executed on it.
 * *Expected observation:*
 ** In all four pauses, `R[b]` completes independently through `P[s_b] = FREE`, inerting, final `Release` decrement of `n[s_b]`, and `+DONE+` carrying the terminal-accounting record of `b`.
 ** The incomplete charge of `a` stays active and no terminal record is published for `a` before `+DONE+`.
@@ -867,6 +1045,8 @@ a|
 | fault-injection
 a|
 * *Stimulus:* Run same-endpoint paused-return controls (`a` and `b` on endpoint `s`, so both share the single access count `n[s]`, which starts at `2`), pausing `R[a]` before request, at parked grant, while holding `P[s]` (including post-publication before `FREE`), after `P[s] = FREE` before the `n[s]` decrement performed by `R[a]`, and after that decrement before `+DONE+`.
+* *Configuration prerequisites by schedule:* Before running, record for the configuration under test the values `H`, `S`, the per-slot submission-queue capacity `Q`, route headroom, peer sample slots, and borrow and return capacity. Every one of the five pause schedules needs two simultaneously occupied cells on one endpoint slot `s`, so that `n[s]` starts at `2` (`H >= 2` and sufficient route headroom, peer sample slots, and borrow and return capacity on that incarnation — exercising sequential enqueue/pop at `Q = 1` wherever reachable rather than requiring `Q >= 2`).
+* *Evidence when a schedule is not realizable:* For each schedule whose prerequisites the exact configuration cannot meet, record it as *not realizable on this configuration* together with the setup-envelope values that exclude it (for example `H = 1` excludes every PR4 schedule). Where the same build is also released for a supported configuration that does realize the schedule, run it there and record the result as evidence for that other configuration, explicitly not as an execution on the configuration under test. Every schedule that the exact configuration can realize is executed on it.
 * *Expected observation:*
 ** Pause before request: `R[a]` holds nothing on `P[s]`, so `R[b]` arbitrates, wins a grant and completes without waiting for any store by `R[a]`; `n[s]` changes from `2` to `1` by the decrement of `R[b]` alone. This matches the before-request row of <<producer-arbitration.adoc#case-pa2,PA2>>.
 ** Parked grant, or `R[a]` holding `P[s]` (including post-publication before `FREE`): `R[b]` waits on exact queue `s` only, and completes after `R[a]` resumes and stores `P[s] = FREE`; callers, drops, health and other endpoints are unaffected. This matches the parked and executing-grantee rows of <<producer-arbitration.adoc#case-pa2,PA2>>.
@@ -898,13 +1078,13 @@ a|
 | [[case-pr5]]PR5
 | review
 a|
-* *Artifact:* The binding's post-commit producer-release sequence, sample/lease inerting code, terminal-accounting publication, and prepublication failure / ambiguous-commit handlers.
+* *Artifact:* The binding's post-commit producer-release sequence, sample/lease inerting code, terminal-accounting publication, and commit-unconfirmed failure (proven-uncommitted and commit-unknown) handlers.
 * *Accept when:*
 ** *Payload cutoff:* On every branch, including a confirmed commit, the returning owner's last payload read or write through the cell's `+Sample+` precedes the earliest point at which the queue's `Release` store can commit, and no later code path (diagnostics, destructors, retained handles) reaches those bytes.
-** *Post-commit release:* `R[d]` never retries after queue `Release` commit (confirmed or not); only after the call confirms the commit (C = _yes_) does it finish the queue method before storing `P[s] = FREE`, while a commit that took effect without confirmation takes the fault branch below; on the confirmed branch it stores `P[s] = FREE` (`SeqCst`, which also meets the `Release`-or-stronger minimum), stops accessing the queue and producer capability after `FREE`, and renders its producer guard inert so same-endpoint arbitration/grants/completions unblock immediately.
+** *Post-commit release:* `R[d]` never retries after queue `Release` commit (confirmed or not); only after the call confirms the commit (`C = _yes_`) does it finish the queue method before storing `P[s] = FREE`, while a commit that took effect without confirmation takes the commit-unknown fault branch below; on the confirmed branch it stores `P[s] = FREE` (`SeqCst`, which also meets the `Release`-or-stronger minimum), stops accessing the queue and producer capability after `FREE`, and renders its producer guard inert so same-endpoint arbitration/grants/completions unblock immediately.
 ** *Inerting, `n` decrement & `DONE`:* After the confirmed-commit `FREE` (and never after a `FREE` released on a proven-uncommitted failure, which leaves the armed `+Sample+`, `+ReturnLease+` and charges in place), `R[d]` disables `+Sample+` payload/return access and inerts `+ReturnLease+` before performing its final `Release` decrement of `n`, stops accessing core/`P[s]`/incarnation metadata after decrement, destroys only inert fields, and `Release`-publishes `+DONE+` carrying the terminal-accounting record as its final cell access—keeping publication, `FREE`, `+SEALED+` zero, and `+DONE+` strictly distinct.
-** *Terminal accounting:* Preserves existing counter width, window, and overflow semantics; never assumes unsynchronized writes are atomic; cell reuse never erases an unaccounted completion; and counters never serve as incarnation credentials.
-** *Uncommitted and uncertain-commit failures (`FAULT_PENDING`):* For every publication-call failure without a confirmed commit—branching cleanly between proven-uncommitted failures and uncertain (ambiguous) commit results—retains armed `+Sample+`, `+ReturnLease+`, and all charges in `+FAULT_PENDING+`; records exactly one fault record per distinct fault in reserved state (none recorded fails; a repeated observation adds none); never fabricates completion, auto-counts a receive failure, spins on publisher progress, or silently drops the sample; releases `P[s] = FREE` only when proven uncommitted and queue-quiescent, treating that release as permitted rather than required, and keeps `P[s]` held when non-commit is proven but queue access is outstanding or unknown; and on uncertain commit retains ``R[d]``'s producer capability and continuation without replay, confining any delay solely to returns needing that exact queue (never delaying callers, drops, health, or unrelated endpoints).
+** *Terminal accounting:* Preserves existing counter width, window, and overflow semantics; never assumes unsynchronized writes are atomic; explicitly declares and enforces the observation-lag bound, reuse gating, or wrap-detection mechanism preventing cell reuse from erasing an unaccounted completion across an ambiguous full wrap; and counters never serve as incarnation credentials.
+** *Commit-unconfirmed failures (`FAULT_PENDING`: proven-uncommitted and commit-unknown):* For every publication-call failure without a confirmed commit—branching cleanly between proven-uncommitted failures (`C = _no_`) and commit-unknown failures (`C = _unknown_`, which include physical commits whose confirmation was lost)—retains armed `+Sample+`, `+ReturnLease+`, and all charges in `+FAULT_PENDING+`; records exactly one fault record per distinct fault in reserved state (none recorded fails; a repeated observation adds none); never fabricates completion, auto-counts a receive failure, spins on publisher progress, or silently drops the sample; releases `P[s] = FREE` only when proven uncommitted and queue access has provably ended, treating that release as permitted rather than required, and keeps `P[s]` held when non-commit is proven but queue access is unproven (outstanding or unknown); and on commit-unknown retains ``R[d]``'s producer capability and continuation without replay, confining any delay solely to returns needing that exact queue (never delaying callers, drops, health, or unrelated endpoints).
 a|
 * <<req-ssr-binding-iceoryx2-producer-release,`R[d]` never retries post-commit queue publish>>
 * <<req-ssr-binding-iceoryx2-release-finishes-queue-method,`R[d]` finishes queue call before `P[s]`>>
@@ -938,26 +1118,26 @@ a|
 * <<req-ssr-binding-iceoryx2-terminal-accounting-no-unsync-writes,Terminal accounting never assumes unsynchronized writes atomic>>
 * <<req-ssr-binding-iceoryx2-reuse-no-erase-completion,Cell reuse never erases an unaccounted completion>>
 * <<req-ssr-binding-iceoryx2-counters-not-credentials,Completion counters never serve as incarnation credentials>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-retains-pending,Prepublication failure retains armed Sample in FAULT_PENDING>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-retains-lease,Prepublication failure retains ReturnLease in FAULT_PENDING>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-retains-charges,Prepublication failure retains all charges in FAULT_PENDING>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,`R[d]` records any prepublication failure fault>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-in-reserved-state,`R[d]` records prepublication fault in reserved state>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-at-most-once,`R[d]` records prepublication fault at most once>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion,Prepublication failure never fabricates sample completion>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-no-auto-receive-fail,Prepublication failure never auto-counts a receive failure>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-no-spin-publisher,Prepublication failure never spins on publisher progress>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-no-silent-drop,Prepublication failure never silently drops the sample>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted,Prepublication failure releases FREE only when proven uncommitted>>
-* <<req-ssr-binding-iceoryx2-prepub-fault-free-no-queue-access,Prepublication failure releases FREE after proving queue quiescence>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Ambiguous commit retains ``R[d]``'s capability>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Ambiguous prepublication commit retains ``R[d]``'s continuation>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cap,Ambiguous prepublication commit bars producer-capability replay>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cont,Ambiguous prepublication commit bars continuation replay>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-callers,Ambiguous prepublication retention never delays callers>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-drops,Ambiguous prepublication retention never delays drops>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-health,Ambiguous prepublication retention never delays health reporting>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-unrelated,Ambiguous prepublication retention never delays unrelated endpoints>>
-* <<req-ssr-binding-iceoryx2-prepub-ambiguous-delay-same-queue-only,Ambiguous prepublication delay confined to same queue>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-retains-pending,Commit-unconfirmed failure retains armed Sample in FAULT_PENDING>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-retains-lease,Commit-unconfirmed failure retains ReturnLease in FAULT_PENDING>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-retains-charges,Commit-unconfirmed failure retains all charges in FAULT_PENDING>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-recorded-once,`R[d]` records any commit-unconfirmed failure fault>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-in-reserved-state,`R[d]` records commit-unconfirmed failure fault in reserved state>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-at-most-once,`R[d]` records commit-unconfirmed failure fault at most once>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-no-fabricated-completion,Commit-unconfirmed failure never fabricates sample completion>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-no-auto-receive-fail,Commit-unconfirmed failure never auto-counts a receive failure>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-no-spin-publisher,Commit-unconfirmed failure never spins on publisher progress>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-no-silent-drop,Commit-unconfirmed failure never silently drops the sample>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-free-only-uncommitted,Commit-unconfirmed failure releases FREE only when proven uncommitted>>
+* <<req-ssr-binding-iceoryx2-prepub-fault-free-no-queue-access,Commit-unconfirmed failure releases FREE after proving queue quiescence>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cap,Commit-unknown failure retains ``R[d]``'s capability>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-retains-cont,Commit-unknown failure retains ``R[d]``'s continuation>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cap,Commit-unknown failure bars producer-capability replay>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-replay-cont,Commit-unknown failure bars continuation replay>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-callers,Commit-unknown retention never delays callers>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-drops,Commit-unknown retention never delays drops>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-health,Commit-unknown retention never delays health reporting>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-no-delay-unrelated,Commit-unknown retention never delays unrelated endpoints>>
+* <<req-ssr-binding-iceoryx2-prepub-ambiguous-delay-same-queue-only,Commit-unknown delay confined to same queue>>
 * <<req-ssr-binding-iceoryx2-payload-access-ends-before-commit,Payload access ends before the earliest possible commit>>
 |===

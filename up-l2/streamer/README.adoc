@@ -15,7 +15,7 @@
 
 The Streamer forwards messages between transports along forwarding routes that are fixed at activation.
 It implements the `uStreamer` dispatcher role (xref:../dispatchers/README.adoc#dispatcher-types[dispatcher roles]) and follows the rules that every dispatcher follows in xref:../dispatchers/README.adoc[Dispatching].
-It forwards payloads without decoding them and makes at most one payload copy per hop.
+It forwards payloads without decoding them and makes at most one payload copy per submit attempt (bounded across a hop by the route's per-hop retry bound when a failed Zero-Copy send consumes its transmit slot and a permitted retry refills a fresh slot).
 In runtime mode, the Streamer’s forwarding code neither acquires nor releases heap memory, and the Streamer and its binary prevent abnormal termination in their own code.
 Every frame it discards, it counts under a named cause.
 
@@ -28,7 +28,7 @@ Part of xref:../README.adoc[Communication Layer (uP-L2)].
 
 Setup and activation run once, in this order. The runtime concerns that follow apply to every frame on an active route.
 
-.Setup and activation (informative)
+.Setup and activation
 [cols="2,6,3",options="header"]
 |===
 | Phase | What the Streamer does | Page
@@ -51,17 +51,17 @@ The _selection_, which decides the one cause under which a lost frame is counted
 The full path, with its rules, is the xref:forwarding-and-payloads.adoc#streamer-route-pipeline[Streamer forwarding route pipeline].
 
 . *Capacity before take.* The Streamer checks egress capacity before it takes a frame (xref:egress-metadata-and-invariants.adoc#req-up-streamer-capacity-before-take[capacity before take]).
-. *Route identification and admission.* The frame comes from an xref:route-config-and-safety.adoc#req-up-streamer-config-exact-addresses[exact source address] that a route reserved, on a route whose gate is enabled (xref:route-config-and-safety.adoc[route configuration], xref:workers-and-route-gates.adoc[route gates]).
-. *Per-frame checks.* Egress payload, token and envelope limits; native representations against the route's wires and serialized payloads against any declared encoding filter; and, for positive TTLs, expiry, with unreadable-clock refusals recorded separately (xref:per-frame-checks-and-filters.adoc[per-frame checks]).
-Expiry is the exception to "any order": whenever the Streamer takes expiry, it is the selected cause.
+. *Route identification and gate check (admission begins; steps 2–4 together form full route admission).* The frame comes from an xref:route-config-and-safety.adoc#req-up-streamer-config-exact-addresses[exact source address] that a route reserved, on a route whose gate is enabled (xref:route-config-and-safety.adoc[route configuration], xref:workers-and-route-gates.adoc[route gates]).
+. *Per-frame checks (part of admission).* Egress payload, token and envelope limits; native representations against the route's wires and serialized payloads against any declared encoding filter; and, for positive TTLs, expiry, with unreadable-clock refusals recorded separately (xref:per-frame-checks-and-filters.adoc[per-frame checks]).
+Evaluation order remains free even for expiry; what is fixed is selection precedence—whenever the Streamer takes expiry under its xref:per-frame-checks-and-filters.adoc#sec-streamer-expiry-window[expiry window] (where `E` is the whole elapsed wall-time milliseconds from the message ID timestamp, with refusal optional at `E = TTL + 1` ms and mandatory at `E >= TTL + 2` ms), expiry wins as the selected cause regardless of check order.
 A request with `TTL = 100 ms`, judged at `E = 102` ms and also refused by the encoding filter, is counted once under `expired` and answered `DeadlineExceeded`, never `PermissionDenied`.
-. *Metadata.* Eligible metadata is reused or converted; ineligible metadata is converted by a specified conversion where one exists (xref:egress-metadata-and-invariants.adoc[egress metadata]).
-. *Payload and send.* Payload bytes, presence and encoding IDs are preserved, with at most one copy per hop, and the egress sends the frame (xref:forwarding-and-payloads.adoc[forwarding and payloads]).
+. *Metadata (part of admission).* Eligible metadata is reused or converted; ineligible metadata is converted by a specified conversion where one exists (xref:egress-metadata-and-invariants.adoc[egress metadata]).
+. *Payload and send.* Payload bytes, presence and encoding IDs are preserved, with at most one copy per submit attempt (bounded across the hop by `1 + R` for per-hop retry bound `R` when a failed Zero-Copy send requires a fresh transmit slot on retry), and the egress sends the frame (xref:forwarding-and-payloads.adoc[forwarding and payloads]).
 The Streamer decides whether the frame is eligible for a submit immediately before each submit starts; a submit that completes with success forwards the frame (xref:workers-and-route-gates.adoc#sec-submit-timing[submit timing]).
 
 A frame leaves this path on one of the branches below; the selection table states which cause each branch records.
 
-.Branches off the path (informative)
+.Branches off the path
 [cols="2,6,3",options="header"]
 |===
 | Branch | Where it leads | Page
@@ -75,8 +75,8 @@ A frame leaves this path on one of the branches below; the selection table state
 | xref:workers-and-route-gates.adoc#sec-one-way-route-gates[route gates]
 
 | No egress capacity, found at step 1
-| The check's result is kept while step 2 still identifies and admits the frame. Only then can the frame be parked, within the route's retained budget; the only other queues are the transports' reserved slots, and a parked frame is resent only while its gate stays enabled, within the retry bound and, for a positive TTL, before it expires. Beyond that budget, the admitted non-waiting overflow policy of the egress selects the frame that is dropped. The budget is one of work and storage, not an allowance of time.
-| xref:egress-metadata-and-invariants.adoc#req-up-streamer-park-within-budget[parking], xref:egress-metadata-and-invariants.adoc#req-up-streamer-overflow-policy[overflow policy], xref:egress-metadata-and-invariants.adoc#req-up-streamer-containment[declared budget], xref:workers-and-route-gates.adoc#req-up-streamer-slots-only-queues[slots only]
+| The saved capacity result is kept while steps 2–4 identify the route and complete all applicable admission checks (exact source match, enabled gate, per-frame checks including limits/TTL/encoding filter, and metadata). The saved capacity result is acted on only after every applicable admission check in steps 2–4 passes: a frame that fails an admission check alone (for example, an excluded encoding filter) leaves the path under its selected refusal cause, consumes no parking slot, and evicts no parked frame. Only a fully admitted frame can be parked within the route's retained budget; the only other queues are the transports' reserved slots, and a parked frame proceeds (for its deferred first submit, or for a permitted retry after a failed submit within the per-hop retry bound) only while its gate stays enabled and, for a positive TTL, before it expires. Beyond that budget, the admitted non-waiting overflow policy of the egress selects the frame that is dropped. The budget is one of work and storage, not an allowance of time.
+| xref:egress-metadata-and-invariants.adoc#req-up-streamer-park-within-budget[parking], xref:egress-metadata-and-invariants.adoc#req-up-streamer-overflow-policy[overflow policy], xref:egress-metadata-and-invariants.adoc#req-up-streamer-containment[declared budget], xref:workers-and-route-gates.adoc#req-up-streamer-slots-only-queues[slots only], xref:per-frame-checks-and-filters.adoc#case-pf2[PF2]
 
 | A failing check at step 2, 3 or 4
 | One count under the selected cause, on the frame's route.
@@ -89,7 +89,7 @@ A frame leaves this path on one of the branches below; the selection table state
 
 === Supervision, loss and RPC errors
 
-.Supervision, loss and RPC errors (informative)
+.Supervision, loss and RPC errors
 [cols="2,6,3",options="header"]
 |===
 | Concern | Where it is stated | Page
@@ -115,7 +115,7 @@ A frame leaves this path on one of the branches below; the selection table state
 | xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-response-counted[sent], xref:loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-response-not-sent-counted[not sent]
 
 | RPC error: an address that no route reserved
-| No reverse route exists, so a response is attempted, never sent, and accounted as unsent, apart from the count of the frame.
+| No reverse route exists, so response generation is attempted, zero transport send calls are made, and the unsent response (or generation failure) is counted or reported separately from the Streamer-wide count of the unreserved frame.
 | xref:loss-accounting-and-rpc-errors.adoc#sec-rpc-error-responses[RPC error responses], xref:../dispatchers/README.adoc#dsn-dispatcher-rpc-error-response-unsent-accounted[unsent accounted]
 |===
 
@@ -129,7 +129,7 @@ A frame leaves this path on one of the branches below; the selection table state
 | route locking, frozen subscriptions, exact source addresses and exact Zero-Copy physical services, heap-free Streamer forwarding code, runtime termination safeguards and checked, saturating or intentional wrapping arithmetic
 
 | xref:forwarding-and-payloads.adoc[Forwarding routes, payloads and Zero-Copy egress]
-| forwarding route definitions; unchanged payload bytes and encoding identifiers with at most one copy per hop; payload presence; native frames at a Zero-Copy egress
+| forwarding route definitions; unchanged payload bytes and encoding identifiers with at most one copy per submit attempt (bounded across a hop by the per-hop retry bound); payload presence; native frames at a Zero-Copy egress
 
 | xref:egress-metadata-and-invariants.adoc[Egress metadata, invariants and non-blocking ingress]
 | egress metadata reuse, conversion and placement, opaque forwarding, ingress and worker budgets, overflow, fault containment and per-leg QoS
@@ -150,10 +150,21 @@ A frame leaves this path on one of the branches below; the selection table state
 | monitors on workers and transport legs; trip latching; degraded-mode reporting; watchdog hooks
 
 | xref:loss-accounting-and-rpc-errors.adoc[Dispatch loss accounting, retry and RPC errors]
-| per-cause counters, listed discard causes, bounded retries, best-effort RPC errors and the xref:loss-accounting-and-rpc-errors.adoc#sec-shared-requirement-sets-up-l2-streamer[per-frame refusal and refused-startup report sets]
+| per-cause counters, listed discard causes, bounded retries and best-effort RPC errors
 
-| xref:closed-set-memberships.adoc[Route table startup storage]
-| the 18 startup-storage requirements and checks for the Streamer’s route table
+| <<sec-local-scope-membership,Route table startup storage>>
+| startup-storage rules and checks for the Streamer’s route table
 |===
 
 As an integrator, read xref:deployment-validation.adoc[deployment validation], xref:startup-and-reports.adoc[startup reports] and xref:monitors-and-watchdogs.adoc[monitors and watchdogs] first: they state the deployment data that you supply and the reports and hooks that you observe.
+
+[[sec-local-scope-membership]]
+== Route table startup storage
+
+The Streamer builds its route table once, at startup, and never reallocates it while forwarding.
+The Streamer owns that table and places its storage under the Language Library startup-storage rules and checks listed in xref:startup-and-reports.adoc#req-sdk-memory-streamer-route-table[Streamer route table follows startup-storage rules], each applied under its original conditions.
+The items cover where the table's memory comes from, the regions that supply it, and the checks made before any part of it becomes reachable.
+That requirement states the Streamer's duty to do so.
+
+Each linked item is stated for the Language Library and keeps its own conditions here.
+Several apply only in a declared configuration or path: a xref:../../basics/resources/startup-memory.adoc#term-bounded-memory-deterministic-startup-path[declared bounded-memory / deterministic-startup path], a static-only startup configuration, a heap-backed startup configuration, or a target that can make memory non-resident (for example, by demand paging or lazy backing).

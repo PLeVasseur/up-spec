@@ -22,44 +22,48 @@ The three core services manage subscriptions, discover services, and cache recei
 == Architecture Patterns
 
 The three patterns differ in how they address recipients, how many attempts a sender makes, and how many times a listener can receive each sent message.
-Keep two units separate:
+Keep three units separate—sender `UTransport::send` attempts, transport receipts at the receiving transport, and `UListener::onReceive` listener callbacks:
 
-* *Deliveries per sent message (all three patterns):* in the intended case (no hop retry), a single sent `UMessage` reaches a recipient's listener *0 or 1 times* ("at most once" — a publication, notification, or RPC message can be lost). That is not a hard upper bound: a dispatcher can xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-retry[retry a point-to-point hop] after a send whose transfer had in fact succeeded (xref:../up-l1/utransport.adoc#send[`UTransport::send`]), causing even a *single* sent message to be delivered *2 or more times* because no uProtocol layer deduplicates. Recipients that cannot tolerate duplicates therefore process idempotently.
-* *Client attempts per logical RPC call:* for a valid request that passes local `RpcClient` validation and reaches send (invalid call options can be rejected before any send per xref:../up-l2/api.adoc#dsn-communication-layer-rpc-client-call-options-ttl-invalid[`RpcClient` option validation]), a logical RPC without a client retry policy sends *1* request message (which can be lost, or duplicated by a hop retry). With a client retry policy (<<req-up-l3-rpc-client-retry-policy,client retry policy>>), the client sends *1* attempt when the initial invocation succeeds, and sends additional attempts only when the retry policy fires (for example after an invocation timeout or transient error) within the logical call's overall budget. Client retries are a *necessary* condition for end-to-end at-least-once RPC delivery, *not* a sufficient one: per xref:../up-l1/utransport.adoc#send[`UTransport::send`], retries alone do not guarantee delivery (all attempts can still be lost before retries stop or the logical budget expires). The at-least-once RPC regime referenced by <<req-up-l3-rpc-server-idempotency,server idempotency>> holds only when the client keeps retrying until a correlated response arrives *and* the transport path and service eventually recover so at least one attempt is delivered and answered.
+* *Deliveries per sent message (all three patterns):* in a loss-or-single-delivery illustration where no layer redelivers, a single sent `UMessage` produces *0 or 1* transport receipts and *0 or 1* `onReceive` listener callbacks (a publication, notification, or RPC message can be lost). That is not a hard upper bound, even without any dispatcher or client retry: push `UTransport` delivery invokes a registered listener *at least once* for each valid, unexpired matching receipt (xref:../up-l1/utransport.adoc#dsn-utransport-registerlistener-start-invoking-listeners[push listener delivery]), so a push transport can invoke a listener *2 or more times* on a single matching receipt, and a dispatcher can also xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-retry[retry a point-to-point hop] after a send whose transfer had in fact succeeded (xref:../up-l1/utransport.adoc#send[`UTransport::send`]). Because no uProtocol layer deduplicates, a single sent message can reach a listener *2 or more times*; recipients that cannot tolerate duplicates therefore process idempotently.
+* *Client attempts per logical RPC call:* for a valid request that passes local `RpcClient` validation and reaches send (invalid call options can be rejected before any send per xref:../up-l2/api.adoc#dsn-communication-layer-rpc-client-call-options-ttl-invalid[`RpcClient` option validation]), a logical RPC without a client retry policy sends *1* request message (which can still be lost, or delivered multiple times by push transport redelivery or a dispatcher hop retry). With a client retry policy (<<req-up-l3-rpc-client-retry-policy,client retry policy>>), the client sends *1* attempt when the initial invocation succeeds, and sends additional attempts only when the retry policy fires (for example after an invocation timeout or transient error) within the logical call's overall budget. Client retries are a *necessary* condition for end-to-end at-least-once delivery, *not* a sufficient one: per xref:../up-l1/utransport.adoc#send[`UTransport::send`], retries alone do not guarantee delivery (all attempts can still be lost before retries stop or the logical budget expires), so an actual call succeeds end-to-end only when the transport path and service eventually recover so at least one attempt is delivered and answered. By contrast, the *at-least-once RPC delivery regime* that scopes <<req-up-l3-rpc-server-idempotency,server idempotency>> is a property of the service contract or deployment configuration decided before calls run (namely, that clients are configured or permitted to retry unanswered invocations), not a runtime fact about whether a given call's path eventually recovers.
 
-.Architecture Patterns (informative overview)
+.Architecture Patterns
 [width="100%",cols="14%,24%,26%,36%",options="header",]
 |===
 |Pattern |Per-send delivery and call regime |Use |Rules
 
 |*RPC*
-|Per attempt that reaches send: 0 or 1 deliveries intended; a retried hop can deliver a single send multiple times. Per logical call: 1 attempt without client retries (can lose the call); with client retries, 1 attempt on initial success and further attempts only when the retry policy fires; at-least-once holds only in a regime where client retries continue until acknowledged and the path/service eventually recovers (otherwise all attempts can still be lost and the call times out).
-|A uEntity invokes a service method and, from the client view, receives a successful response (with an optional payload that can be absent), an error status, or `UCode.DeadlineExceeded`, as the xref:../up-l2/api.adoc#_rpcclient[RpcClient outcome table] defines. On the provider side, a conforming provider of a Protobuf operation always sends a present payload, which is zero bytes long when the response message is empty (xref:../basics/error_model.adoc#dsn-service-error-model-success-payload[provider success payload]).
+|Per attempt that reaches send: 0 or 1 listener callbacks when no layer redelivers; either push transport at-least-once redelivery (even with no dispatcher or client retry) or a retried dispatcher hop can invoke the listener multiple times for one send. Per logical call: 1 attempt without client retries (can lose the call); with client retries, 1 attempt on initial success and further attempts only when the retry policy fires; end-to-end delivery still requires path/service recovery within the retry budget (otherwise all attempts can be lost and the call times out).
+|A uEntity invokes a service method and, from the client view, receives a successful response (with an optional payload that can be absent), an error status, or `UCode.DeadlineExceeded`, as the xref:../up-l2/api.adoc#_rpcclient[RpcClient outcome table] defines. On the provider side, on success when the service contract defines a Protobuf response message, a conforming provider sends a present payload (zero bytes long when the response message is empty; xref:../basics/error_model.adoc#dsn-service-error-model-success-payload[provider success payload]); on failure, it sets a canonical non-`Ok` `commstatus` (xref:../basics/error_model.adoc#dsn-service-error-model-error-response[provider error response]) and is recommended to populate the payload with a matching `UStatus` (xref:../basics/error_model.adoc#dsn-service-error-model-error-status-payload[provider error status payload]).
 a|
 * <<req-up-l3-rpc-client-retry-policy,Client retry policy>>.
-* <<req-up-l3-rpc-server-idempotency,Idempotent handling of retried requests>> (applies where RPC delivery is at-least-once).
+* <<req-up-l3-rpc-server-idempotency,Idempotent handling of retried requests>> (applies to services/deployments configured for an at-least-once RPC delivery regime).
 * For an undispatchable request the dispatcher attempts to generate an xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-rpc-error-response[RPC error response]. If it generates one, it makes a xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-rpc-error-response-send[best-effort send].
 
 |*Publication*
-|Per sent message: 0 or 1 deliveries per subscriber in the intended case; a retried hop can deliver a single send multiple times. No client call-retry layer.
+|Per sent message: 0 or 1 listener callbacks per subscriber when no layer redelivers; push transport at-least-once redelivery or a retried dispatcher hop can invoke a subscriber's listener multiple times for one send. No client call-retry layer.
 |A uEntity publishes a UMessage to a topic for any number of subscribers (_fire and forget_).
 a|
 * In point-to-point traffic to and from a dispatcher, xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-no-silent-loss[loss accounting] covers counting or reporting each discarded or unforwarded message with its xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-loss-cause-reported[loss cause]. A dispatcher can also use a xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-dead-letter-topic[Dead Letter Topic].
 
 |*Notification*
-|Per sent message: 0 or 1 deliveries to the addressee in the intended case; a retried hop can deliver a single send multiple times. No client call-retry layer.
+|Per sent message: 0 or 1 listener callbacks to the addressee when no layer redelivers; push transport at-least-once redelivery or a retried dispatcher hop can invoke the listener multiple times for one send. No client call-retry layer.
 |A uEntity sends a `Notification` to one specific uEntity. Its xref:../basics/uattributes.adoc#notification-attributes[destination address] has resource ID zero and no wildcards.
 a|
 * The same xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-no-silent-loss[point-to-point loss accounting], xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-loss-cause-reported[cause reporting], and optional xref:../up-l2/dispatchers/README.adoc#dsn-dispatcher-dead-letter-topic[Dead Letter Topic] rules apply.
 |===
 
-.Attempts, deliveries, and repeated execution (informative example)
+.Attempts, deliveries, and repeated execution
 ====
-* *First-attempt success (1 attempt, 1 delivery):* Client C has a client retry policy configured and sends a valid `SetTemperature(21)` request. Service S applies it and replies before the first invocation's `UAttributes.ttl` expires. Because the initial attempt succeeded, C sends *1* attempt total and does not retry.
-* *All attempts lost (0 deliveries):* Client C sends `SetTemperature(21)` and retries twice while the link is severed. All three attempts are lost; Service S receives *0* deliveries and C fails with `UCode.DeadlineExceeded`. Retries alone did not establish delivery.
-* *One send delivered twice (no client retry):* Client C sends `SetTemperature(21)` once (outside any at-least-once client retry regime). An intermediate dispatcher times out waiting for a hop acknowledgement after the packet actually crossed, and retries that hop. Service S receives *2* deliveries from C's single attempt.
-* *Client retry after lost reply:* Client C calls `SetTemperature(21)` with a per-invocation `UAttributes.ttl` shorter than C's overall logical call budget. Service S applies the request, but the reply is lost. That first invocation's `UAttributes.ttl` expires with `UCode.DeadlineExceeded`; because time remains in the logical call budget, C's retry policy fires and sends a second invocation. S receives it a second time. In an at-least-once RPC regime, <<req-up-l3-rpc-server-idempotency,server idempotency>> binds S to handle the repeat idempotently: setting an absolute value changes nothing on the second call, whereas an operation such as `IncreaseTemperature(1)` would raise the temperature twice unless S detects the repeat.
+* *First-attempt success (1 attempt, 1 transport receipt, 1 callback):* Client C has a client retry policy configured and sends a valid `SetTemperature(21)` request. Service S applies it and replies, and C accepts that correlated, admitted successful terminal response at or before the first invocation's deadline (before any other terminal event). Because the initial attempt succeeded at C, C sends *1* attempt total and does not retry.
+* *All attempts lost (0 deliveries):* Client C sends `SetTemperature(21)` and retries twice while the link is severed, with no earlier transport error returned to fail an invocation before its deadline. All three attempts are lost; Service S receives *0* deliveries and each invocation (and the call) fails with `UCode.DeadlineExceeded`. Retries alone did not establish delivery.
+* *Single-send push redelivery (no dispatcher or client retry):* Client C sends `SetTemperature(21)` once directly over a push `UTransport` with no intermediate dispatcher retry and no client retry. The receiving push transport delivers the matching receipt to S's `UListener::onReceive` twice under at-least-once push delivery (xref:../up-l1/utransport.adoc#dsn-utransport-registerlistener-start-invoking-listeners[push listener delivery]). S sees *2* listener callbacks carrying the same `UAttributes.id` from C's single send.
+* *One send delivered twice by a dispatcher hop retry (no client retry):* Client C sends `SetTemperature(21)` once (outside any configured client retry regime). An intermediate dispatcher times out waiting for a hop acknowledgement after the packet actually crossed, and retries that hop. Service S receives *2* deliveries from C's single attempt.
+* *Client retry after lost reply:* Client C calls a service configured for an at-least-once RPC delivery regime, with a per-invocation `UAttributes.ttl` shorter than C's overall logical call budget. Service S applies the first invocation, but the reply is lost. That first invocation's `UAttributes.ttl` expires with `UCode.DeadlineExceeded`; because time remains in the logical call budget, C's retry policy fires and sends a second invocation carrying a fresh `UAttributes.id`. Under <<req-up-l3-rpc-server-idempotency,server idempotency>>, S handles the repeat idempotently: for a naturally idempotent operation such as `SetTemperature(21)`, applying the absolute value again produces the same state; for a non-naturally-idempotent operation such as `IncreaseTemperature(1, op_id)`, S recognizes the same logical operation across new `UAttributes.id` values using an application-level operation key (`op_id`) defined by the service contract rather than raising the temperature twice.
 ====
+
+[.rule-id]
+~<<req-up-l3-rpc-client-retry-policy,[req&#126;up-l3-rpc-client-retry-policy&#126;1]>>~
 
 [[req-up-l3-rpc-client-retry-policy]]
 [.specitem,oft-sid="req~up-l3-rpc-client-retry-policy~1",oft-title="Client uEntity implements RPC retry policy when business logic requires it",oft-needs="impl,utest",oft-tags="ServiceConsumer"]
@@ -67,17 +71,25 @@ a|
 If client-side business logic requires a retry policy for RPC calls, the client uEntity *MUST* implement that retry policy.
 --
 
+[.rule-id]
+~<<req-up-l3-rpc-server-idempotency,[req&#126;up-l3-rpc-server-idempotency&#126;2]>>~
+
 [[req-up-l3-rpc-server-idempotency]]
-[.specitem,oft-sid="req~up-l3-rpc-server-idempotency~1",oft-title="Server-side logic handles retried RPC requests idempotently under at-least-once delivery",oft-needs="impl,utest",oft-tags="ServiceProvider"]
+[.specitem,oft-sid="req~up-l3-rpc-server-idempotency~2",oft-title="Server-side logic handles retried RPC requests idempotently in a configured at-least-once regime",oft-needs="impl,utest",oft-tags="ServiceProvider"]
 --
-Where RPC delivery is at-least-once, server-side service logic *MUST* handle retried requests idempotently.
+For any service or deployment configured for an at-least-once RPC delivery regime (where clients are configured or permitted by service contract or deployment policy to retry unanswered RPC invocations), server-side service logic *MUST* handle retried requests for the same logical operation idempotently.
 --
+
+NOTE: *Scope and duplicate recognition.* Whether a service operates in an at-least-once RPC delivery regime is a property of the service contract or deployment configuration decided before calls run, not of whether a particular call's transport path eventually recovers. Outside that mandatory scope, push transport redelivery or dispatcher hop retries can still deliver duplicates of a single send, so idempotent handling remains sound practice for any duplicate-capable path. Because each new client retry invocation carries a fresh `UAttributes.id` (whereas transport or hop redelivery repeats the same `UAttributes.id`), services whose operations are not naturally idempotent recognize one logical operation across client retries through an application-level idempotency key or equivalent state token defined in their service contract.
 
 [#_core_uprotocol_uentities]
 == Core uProtocol uEntities
 
 The core uEntities provide the Layer 3 services of a uP-L3-capable uDevice.
 The hosting obligation depends on uP-L3 capability; a uP-L1-only device falls outside its scope.
+
+[.rule-id]
+~<<req-up-l3-core-uentities-hosting,[req&#126;up-l3-core-uentities-hosting&#126;1]>>~
 
 [[req-up-l3-core-uentities-hosting]]
 [.specitem,oft-sid="req~up-l3-core-uentities-hosting~1",oft-title="uP-L3-capable uDevice hosts Core uProtocol uEntities",oft-needs="impl,utest",oft-tags="ServiceProvider"]
@@ -88,39 +100,55 @@ A uP-L3-capable uDevice *MUST* host the Core uProtocol uEntities (uSubscription,
 Core uEntities use the `core` reserved namespace category (xref:../basics/namespace.adoc[naming conventions]) and follow the service versioning rules of xref:../basics/versioning.adoc[uProtocol versioning].
 Their names begin with the `core.` prefix, and their `ue_type_id` values lie in the Eclipse uProtocol range of the xref:../basics/name_number_registry.adoc[uProtocol name and number registry].
 
-[[dsn-namespace-core-declared-l3]]
-[.specitem,oft-sid="dsn~namespace-core-declared-l3~2",oft-needs="uman",oft-title="uP-L3 hosted core reserved category uEntities and interfaces are declared in uP-L3 Specifications",oft-tags="SpecGovernance"]
---
-The uP-L3 specification maintainers *MUST* declare each uP-L3 hosted uEntity and its `+core.*+` service interface(s) in the `core` reserved category in the registration columns (`Hosted uEntity` and `Registered service interface(s)`) of the <<core-uentities-table,Core uEntities>> table of the uP-L3 Specifications, recording each hosted component together with its registered `+core.*+` service name, `service_id`, and declared major version.
---
+[.rule-id]
+~<<dsn-namespace-core-declared-l3,[dsn&#126;namespace-core-declared-l3&#126;3]>>~
 
-NOTE: In <<core-uentities-table,Core uEntities>>, only the `Hosted uEntity` and `Registered service interface(s)` columns carry the authoritative registration under `+dsn~namespace-core-declared-l3~2+`. The `Informative summary and chapter links` column is navigational only and imposes no independent deployment constraint. Listing a current major version neither withdraws nor prohibits other specified versions (such as xref:usubscription/v3/README.adoc[uSubscription v3]) and imposes no requirement to host multiple versions simultaneously. Layer 2 identity-only reservations in the `core` namespace (such as `core.ustreamer`, `service_id = 4`, major version `1`, which defines no uP-L3 service RPCs) lie outside this uP-L3 hosted register.
+[[dsn-namespace-core-declared-l3]]
+[.specitem,oft-sid="dsn~namespace-core-declared-l3~3",oft-needs="uman",oft-title="uP-L3 hosted core reserved category uEntities and interfaces are declared in uP-L3 Specifications",oft-tags="SpecGovernance"]
+--
+The uP-L3 specification maintainers *MUST* declare each uP-L3 hosted uEntity and its `+core.*+` service interface(s) in the `core` reserved category in the <<core-uentities-table,Core uEntities>> register table below, recording each hosted component together with its registered `+core.*+` service name, `service_id`, and declared major version.
 
 [[core-uentities-table]]
-.Core uEntities register (registration columns normative under `+dsn~namespace-core-declared-l3~2+`; summary column informative navigation)
-[width="100%",cols="16%,32%,52%",options="header",]
+.Core uEntities
+[width="100%",cols="28%,72%",options="header",]
 |===
-|Hosted uEntity |Registered service interface(s) |Informative summary and chapter links
+|Hosted uEntity |Registered service interface(s)
 
 |*uSubscription*
 a|
 * `core.usubscription` (`service_id = 0`, major version `4`)
+
+|*uDiscovery*
+a|
+* Public query interface: `core.udiscovery` (`service_id = 1`, major version `3`)
+* Internal replication interface: `core.udiscovery_replicator` (`service_id = 2`, major version `1`)
+
+|*uTwin*
+a|
+* `core.utwin` (`service_id = 3`, major version `2`)
+|===
+--
+
+NOTE: Device hosting obligations are governed separately by <<req-up-l3-core-uentities-hosting,Core uProtocol uEntities hosting>>. Listing a current major version in <<core-uentities-table,Core uEntities>> neither withdraws nor prohibits other specified versions (such as xref:usubscription/v3/README.adoc[uSubscription v3]) and imposes no requirement to host multiple versions simultaneously. Layer 2 identity-only reservations in the `core` namespace (such as `core.ustreamer`, `service_id = 4`, major version `1`, which defines no uP-L3 service RPCs) lie outside this uP-L3 hosted register.
+
+[[core-uentities-overview]]
+.Core uEntities chapter navigation and summaries
+[width="100%",cols="22%,78%",options="header",]
+|===
+|Hosted uEntity |Summary and chapter links
+
+|*uSubscription*
 a|
 Chapter: xref:usubscription/v4/README.adoc[uSubscription v4] (current listed version; the distinct xref:usubscription/v3/README.adoc[uSubscription v3] contract remains specified for deployments that use it, and a device need not host both). +
 Tracks which subscribers want which topics, locally and across devices. A xref:usubscription/v4/topics-states-and-notifications.adoc#subscription-change-message-topic[dynamic subscription-driven dispatcher] can use it to forward only the published messages that remote subscribers have requested. The xref:../up-l2/streamer/README.adoc[setup-locked Streamer profile] instead uses a fixed route directory and refuses live subscription sources.
 
 |*uDiscovery*
 a|
-* Public query interface: `core.udiscovery` (`service_id = 1`, major version `3`)
-* Internal replication interface: `core.udiscovery_replicator` (`service_id = 2`, major version `1`)
-a|
 Chapter: xref:udiscovery/v3/README.adoc[uDiscovery v3]. +
 One hosted core component exposing two separately named and versioned interfaces: public `core.udiscovery` (`v3`) and internal `core.udiscovery_replicator` (`v1`). The internal replicator interface is not a fourth separately hosted core uEntity, does not inherit major version `3` from the `uprotocol.core.udiscovery.v3` package suffix, and ships no Language Library client stub (see xref:udiscovery/v3/service.adoc#udiscovery-setservicetopics[SetServiceTopics()]). +
 Locates instances of a specified service type by authority, instance ID, and major version, and returns `ServiceTopicInfo` topic descriptors (topic URI, topic ID and name, Protobuf message type name, resources, optional minimum read permission level, and metadata TTL). Instances replicate metadata along a tree that typically connects device, domain, and central instances.
 
 |*uTwin*
-a|
-* `core.utwin` (`service_id = 3`, major version `2`)
 a|
 Chapter: xref:utwin/v2/README.adoc[uTwin v2]. +
 Caches the last event received for each topic it manages. An authorized caller can still miss an event, for example if no publication reached the device and no remote copy was retrieved.

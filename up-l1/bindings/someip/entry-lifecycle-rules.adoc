@@ -21,14 +21,14 @@ The translator correlates each request it carries through one correlation cache 
 A _forward_ entry tracks a uProtocol client's request to a stock server, and a _reverse_ entry tracks a stock client's request to a uProtocol server.
 An entry is open, claimed or released; release is terminal, happens once and restores cache capacity.
 The translator activates an entry by the time the request is exposed and no later than an accepted or indeterminate transfer outcome.
-Until its fixed deadline passes—matching the strict greater-than expiry test `t_current > t_id + ttl` in xref:../../../basics/uattributes.adoc#common-attributes[common TTL expiry] (`+t_current <= t_id + ttl+` is still on time, and `t_current > t_id + ttl` is expired)—an entry can match an answer under its key only while open or active in transfer, never while claimed or released.
-For example, for a request created at `1000 ms` with `ttl = 500 ms` (deadline `1500 ms`), an answer arriving at `1500 ms` is still on time and can claim the entry, whereas at `1501 ms` the entry is expired.
+Until its fixed deadline passes—matching the strict greater-than expiry test `t_current > t_id + ttl` in xref:../../../basics/uattributes.adoc#common-attributes[common TTL expiry] (`+t_current <= t_id + ttl+` is still on time, and `t_current > t_id + ttl` is expired)—an entry can match an answer under its key only while open or active in transfer, never while claimed or released, and never for a forward entry under the `association` boundary once its transport association has ended.
+For example, for a request created at `1000 ms` with `ttl = 500 ms` (deadline `1500 ms`), an answer evaluated at the atomic claim observation point at `1500 ms` is still on time and can claim the entry, whereas at `1501 ms` the entry is expired.
 
 Part of xref:README.adoc[SOME/IP].
 
 A claim changes what happens at the deadline. For an unclaimed entry still in transfer, expiry depends on whether the translator knows that the request was exposed.
 
-.Deadline scenarios (informative)
+.Deadline scenarios
 [[someip-deadlines]]
 [cols="2,3,5",options="header"]
 |===
@@ -57,12 +57,15 @@ A claim changes what happens at the deadline. For an unclaimed entry still in tr
 * *Reverse claimed entry:* if SOME/IP delivery for the answer is still pending at `1501 ms` (`t_current > t_deadline`), the translator waits for that transfer's outcome instead of expiring immediately; acceptance releases the entry under RV7, indeterminate failure releases it under RV9, and pre-exposure refusal reopens it under RV8 where RV10 expires it immediately.
 
 [[someip-entry]]
-== The two entry lifecycles
+== Forward and reverse entry lifecycles
 
 === Cache bounds and terminal release
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-lifecycles,[dsn&#126;up-transport-someip-entry-lifecycles&#126;3]>>~
+
 [#dsn-up-transport-someip-entry-lifecycles]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-lifecycles~2",oft-title="Correlation cache keeps its size bound",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-lifecycles~3",oft-title="Correlation cache keeps its size bound",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 The translator *MUST* enforce the declared size bound on its correlation cache.
 The single-cache rule is stated in <<dsn-up-transport-someip-single-cache-per-instance,one correlation cache per translator instance>>.
@@ -84,10 +87,15 @@ Pending request transfer outcome and entry eligibility are orthogonal, as summar
 | No (matches no answer; no deadline)
 | Reserves key against a second request; if transfer fails before exposure, dropped (not a release and starts no exclusion).
 
-| Active and unclaimed (open, or active in transfer before any claim)
+| Active and unclaimed (open, or active in transfer before any claim; excluding an ended-association forward entry under `association`)
 | Pending or settled (accepted/indeterminate)
-| Yes, while `+t_current <= t_deadline+`
+| Yes, while `+t_current <= t_deadline+` (under `bound D` and `cycle`, remains Yes across TCP connection loss)
 | First valid answer claims it (FW5/RV5), even before transfer outcome settles.
+
+| Open on an ended association (forward entry under `association` boundary)
+| Pending or settled
+| No (association veto, even while `+t_current <= t_deadline+`)
+| Stays open until `t_current > t_deadline`, then ends by FW11 (<<forward-entry-lifecycle.adoc#dsn-up-transport-someip-connection-loss-policy,connection loss policy>>). Once loss takes effect on the entry, any queued or later answer reaching lookup finds no matchable entry and exits under FW12 (_unmatched_). Under `bound D` and `cycle`, TCP connection loss imposes no such veto.
 
 | Open again after RV8
 | Pending or settled, including a late refusal before exposure
@@ -116,10 +124,12 @@ A prepared record is no entry of these tables (<<dsn-up-transport-someip-prepare
 An entry exists from its _activation_, the point from which it is matchable under its key (<<dsn-up-transport-someip-entry-active-at-handover,entry active once the request is sent>>, <<dsn-up-transport-someip-entry-early-activation-permitted,earlier entry activation is permitted>> and <<dsn-up-transport-someip-active-in-handover-matchable,matching an entry still being sent>>); no two active entries ever share a key (`+dsn~up-transport-someip-live-uniqueness~1+`).
 
 *Matchable entries.*
-Entry matchability is defined by direction, key, state, and deadline—independently of the answer's validation checks.
+Entry matchability is defined by direction, key, state, deadline, and—for a forward entry under the `association` boundary—association liveness, independently of the answer's validation checks.
 Within the applicable scope and direction, lookup selects by correlation scope (and association where applicable) plus complete `RequestID` for a stock answer, or by `reqid` matching the reconstructed request's `id` for a local `RpcResponse`.
-An entry is _matchable_ solely when it is active and currently unclaimed—either open (including reopened by row RV8) or active in its request transfer before any claim—and its original fixed deadline has not passed (`+t_current <= t_deadline+` under the strict greater-than TTL expiry test `t_current > t_id + ttl` in xref:../../../basics/uattributes.adoc#common-attributes[common TTL expiry]: `t_current == t_deadline` is timely, and `t_current > t_deadline` is expired).
-Prepared (private, not yet active), currently claimed (even while its request transfer is still pending), withdrawn, released, and expired (`t_current > t_deadline`) entries are never matchable (<<dsn-up-transport-someip-prepared-record-not-matchable,prepared record matches no answer>>, <<dsn-up-transport-someip-claimed-or-released-not-matchable,claimed or released entries never match>>, <<dsn-up-transport-someip-expired-pending-handover-no-claim,expired pending entry is not claimed>>, and <<dsn-up-transport-someip-expired-pending-handover-post-expiry,answer routing after a pending entry expires>>).
+An entry is _matchable_ solely when: (1) it is active and currently unclaimed—either open (including reopened by row RV8) or active in its request transfer before any claim; (2) its original fixed deadline has not passed (`+t_current <= t_deadline+` under the strict greater-than TTL expiry test `t_current > t_id + ttl` in xref:../../../basics/uattributes.adoc#common-attributes[common TTL expiry]: `t_current == t_deadline` is timely, and `t_current > t_deadline` is expired); and (3) for a forward entry under the `association` reuse boundary, its transport association has not ended (<<forward-entry-lifecycle.adoc#dsn-up-transport-someip-connection-loss-policy,connection loss policy>>, <<forward-entry-lifecycle.adoc#dsn-up-transport-someip-association-loss-stays-open,association loss stays open>>).
+Association-loss processing and an answer claim are ordered as non-interleaving atomic transitions on the entry (<<dsn-up-transport-someip-claim-outcome-non-interleaving,non-interleaving entry transitions>>): if a valid answer claims the entry before association loss takes effect on it, the claim holds and proceeds under FW7–FW10; once association loss takes effect on an unclaimed forward entry under `association`, the association veto applies immediately, the entry stays open until FW11 at `t_current > t_deadline` without becoming matchable again, and any answer already queued on that association (or arriving later) that reaches lookup after loss takes effect finds no matchable entry and routes to row FW12 (ignored, counted once as _unmatched_, entry left open until FW11).
+By contrast, under `bound D` and `cycle`, TCP connection loss imposes no association veto: an open unclaimed forward entry remains matchable while `+t_current <= t_deadline+` on any connection of the scope (<<forward-entry-lifecycle.adoc#dsn-up-transport-someip-reconnection-claim-permitted,reconnection claim permitted>>).
+Prepared (private, not yet active), currently claimed (even while its request transfer is still pending), ended-association forward entries under `association`, withdrawn, released, and expired (`t_current > t_deadline`) entries are never matchable (<<dsn-up-transport-someip-prepared-record-not-matchable,prepared record matches no answer>>, <<dsn-up-transport-someip-claimed-or-released-not-matchable,claimed or released entries never match>>, <<dsn-up-transport-someip-expired-pending-handover-no-claim,expired pending entry is not claimed>>, and <<dsn-up-transport-someip-expired-pending-handover-post-expiry,answer routing after a pending entry expires>>).
 Answer checks run only after a matchable entry has been selected: for a forward stock answer after stage IN4, no matchable entry routes to row FW12 (_unmatched_), whereas on a matchable entry Message ID and Interface Version are checked first (row FW6 _mismatched_), then the joint type/code pair and payload slot rules (row FW6 _answer refused_), and only the first passing answer claims under row FW5; for a local `RpcResponse` passing rows 1 and 2 of <<caller-results-and-notifications.adoc#someip-results,caller result rules>>, no matchable entry routes to row RV11 (`UCode.NotFound`, _response refused_), whereas a matchable entry with a wrong reversed source or sink or another row 1–7 refusal routes to row RV6 (leaving the entry unchanged), and only the first passing response claims under row RV5.
 
 *Order.*
@@ -138,47 +148,68 @@ Deadline immutability, immediate expiry of late transfers, no revival, preparati
 A reconstructed message is a new uProtocol message in both tables, so the response of row FW5 behaves as a native server's response does, and the entry of row RV2 lives by the TTL that the contract supplies, not by any lifetime of the stock client's.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-single-cache-per-instance,[dsn&#126;up-transport-someip-single-cache-per-instance&#126;1]>>~
+
 [#dsn-up-transport-someip-single-cache-per-instance]
 [.specitem,oft-sid="dsn~up-transport-someip-single-cache-per-instance~1",oft-title="One correlation cache per translator instance",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
 --
 The translator *MUST* serve each translator instance with a single correlation cache.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-release-restores-capacity,[dsn&#126;up-transport-someip-entry-release-restores-capacity&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-release-restores-capacity]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-release-restores-capacity~1",oft-title="Entry release restores cache capacity",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-release-restores-capacity~1",oft-title="Entry release restores cache capacity",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 When the translator releases a correlation entry, the translator *MUST* restore that entry's correlation-cache capacity.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-exclusion-record-no-message,[dsn&#126;up-transport-someip-exclusion-record-no-message&#126;1]>>~
+
 [#dsn-up-transport-someip-exclusion-record-no-message]
-[.specitem,oft-sid="dsn~up-transport-someip-exclusion-record-no-message~1",oft-title="Exclusion record keeps no message",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-exclusion-record-no-message~1",oft-title="Exclusion record keeps no message",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 The translator *MUST NOT* retain a message in the exclusion record of a released forward key.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-release-no-revive,[dsn&#126;up-transport-someip-entry-release-no-revive&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-release-no-revive]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-release-no-revive~1",oft-title="Released entry is never revived",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-release-no-revive~1",oft-title="Released entry is never revived",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines (_No revival_).*
 Once a correlation entry has been released, the translator *MUST NOT* revive (create again) that entry upon any later outcome or result (<<forward-entry-lifecycle.adoc#someip-forward,row FW13>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV13>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-release-no-alter,[dsn&#126;up-transport-someip-entry-release-no-alter&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-release-no-alter]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-release-no-alter~1",oft-title="Released entry is never altered",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-release-no-alter~1",oft-title="Released entry is never altered",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines (_No revival_).*
 Once a correlation entry has been released, the translator *MUST NOT* alter that entry upon any later outcome or result (<<forward-entry-lifecycle.adoc#someip-forward,row FW13>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV13>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-release-terminal,[dsn&#126;up-transport-someip-entry-release-terminal&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-release-terminal]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-release-terminal~1",oft-title="Released entry is never released again",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-release-terminal~1",oft-title="Released entry is never released again",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines (_No revival_).*
 Once a correlation entry has been released, the translator *MUST NOT* release that entry again upon any later outcome or result (<<forward-entry-lifecycle.adoc#someip-forward,row FW13>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV13>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-release-no-recount,[dsn&#126;up-transport-someip-entry-release-no-recount&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-release-no-recount]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-release-no-recount~1",oft-title="Released entry is never counted again",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-release-no-recount~1",oft-title="Released entry is never counted again",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines (_No revival_).*
 Once a correlation entry has been released, the translator *MUST NOT* count that entry again upon any later outcome or result (<<forward-entry-lifecycle.adoc#someip-forward,row FW13>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV13>>).
@@ -186,103 +217,148 @@ Once a correlation entry has been released, the translator *MUST NOT* count that
 
 === Preparation, activation, and matchability
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-prepare-permitted,[dsn&#126;up-transport-someip-entry-prepare-permitted&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-prepare-permitted]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-prepare-permitted~1",oft-title="Entry preparation before activation is permitted",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-prepare-permitted~1",oft-title="Entry preparation before activation is permitted",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Preparation and activation.*
 Before and during a request transfer, the translator *MAY* prepare for the correlation entry (reserving storage, taking the candidate, or writing a prepared record).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-preparation-private,[dsn&#126;up-transport-someip-entry-preparation-private&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-preparation-private]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-preparation-private~1",oft-title="Entry preparation stays private",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-preparation-private~1",oft-title="Entry preparation stays private",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Preparation and activation.*
 Where the translator prepares for a correlation entry before or during a request transfer, the translator *MUST* keep that preparation private.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-prepared-record-not-matchable,[dsn&#126;up-transport-someip-prepared-record-not-matchable&#126;1]>>~
+
 [#dsn-up-transport-someip-prepared-record-not-matchable]
-[.specitem,oft-sid="dsn~up-transport-someip-prepared-record-not-matchable~1",oft-title="Prepared record matches no answer",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-prepared-record-not-matchable~1",oft-title="Prepared record matches no answer",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 The translator *MUST NOT* match any inbound answer against a prepared record before the correlation entry is activated.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-prepared-record-no-deadline,[dsn&#126;up-transport-someip-prepared-record-no-deadline&#126;1]>>~
+
 [#dsn-up-transport-someip-prepared-record-no-deadline]
-[.specitem,oft-sid="dsn~up-transport-someip-prepared-record-no-deadline~1",oft-title="Prepared record gets no deadline",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-prepared-record-no-deadline~1",oft-title="Prepared record gets no deadline",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 The translator *MUST NOT* assign a deadline to a prepared record before the correlation entry is activated.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-prepared-record-no-deadline-applied,[dsn&#126;up-transport-someip-prepared-record-no-deadline-applied&#126;1]>>~
+
 [#dsn-up-transport-someip-prepared-record-no-deadline-applied]
-[.specitem,oft-sid="dsn~up-transport-someip-prepared-record-no-deadline-applied~1",oft-title="No deadline applies to a prepared record",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-prepared-record-no-deadline-applied~1",oft-title="No deadline applies to a prepared record",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 The translator *MUST NOT* apply a deadline to a prepared record before the correlation entry is activated.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-prepared-drop-no-release,[dsn&#126;up-transport-someip-prepared-drop-no-release&#126;1]>>~
+
 [#dsn-up-transport-someip-prepared-drop-no-release]
-[.specitem,oft-sid="dsn~up-transport-someip-prepared-drop-no-release~1",oft-title="Dropped prepared record is no release",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-prepared-drop-no-release~1",oft-title="Dropped prepared record is no release",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Preparation and activation.*
 When the translator drops a prepared record, the translator *MUST NOT* treat that drop as a release of a correlation entry.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-prepared-drop-no-exclusion,[dsn&#126;up-transport-someip-prepared-drop-no-exclusion&#126;1]>>~
+
 [#dsn-up-transport-someip-prepared-drop-no-exclusion]
-[.specitem,oft-sid="dsn~up-transport-someip-prepared-drop-no-exclusion~1",oft-title="Dropped prepared record starts no exclusion",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-prepared-drop-no-exclusion~1",oft-title="Dropped prepared record starts no exclusion",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Preparation and activation / Deadlines (_Preparation expires nothing_).*
 When the translator drops a prepared record (including when a request transfer ends as a refusal before exposure without a prior claim under <<forward-entry-lifecycle.adoc#someip-forward,row FW3>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV3>>), the translator *MUST NOT* start a key exclusion.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-pre-exposure-refusal-no-entry,[dsn&#126;up-transport-someip-pre-exposure-refusal-no-entry&#126;1]>>~
+
 [#dsn-up-transport-someip-pre-exposure-refusal-no-entry]
-[.specitem,oft-sid="dsn~up-transport-someip-pre-exposure-refusal-no-entry~1",oft-title="Pre-exposure refusal leaves no entry",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-pre-exposure-refusal-no-entry~1",oft-title="Pre-exposure refusal leaves no entry",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines (_Preparation expires nothing_).*
 When a request transfer ends as a refusal before exposure without a prior claim (<<forward-entry-lifecycle.adoc#someip-forward,row FW3>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV3>>), whatever was prepared and however long the transfer took, the translator *MUST NOT* leave a correlation entry.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-pre-exposure-refusal-no-timeout,[dsn&#126;up-transport-someip-pre-exposure-refusal-no-timeout&#126;1]>>~
+
 [#dsn-up-transport-someip-pre-exposure-refusal-no-timeout]
-[.specitem,oft-sid="dsn~up-transport-someip-pre-exposure-refusal-no-timeout~1",oft-title="Pre-exposure refusal generates no timeout",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-pre-exposure-refusal-no-timeout~1",oft-title="Pre-exposure refusal generates no timeout",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines (_Preparation expires nothing_).*
 When a request transfer ends as a refusal before exposure without a prior claim (<<forward-entry-lifecycle.adoc#someip-forward,row FW3>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV3>>), whatever was prepared and however long the transfer took, the translator *MUST NOT* generate a timeout response.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-active-at-handover,[dsn&#126;up-transport-someip-entry-active-at-handover&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-active-at-handover]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-active-at-handover~1",oft-title="Entry active once the request is sent",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-active-at-handover~1",oft-title="Entry active once the request is sent",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Preparation and activation.*
 The translator *MUST* have a request's correlation entry active no later than when its transfer ends as accepted or indeterminate.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-early-activation-permitted,[dsn&#126;up-transport-someip-entry-early-activation-permitted&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-early-activation-permitted]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-early-activation-permitted~1",oft-title="Earlier entry activation is permitted",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-early-activation-permitted~1",oft-title="Earlier entry activation is permitted",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Preparation and activation.*
 The translator *MAY* activate a request's correlation entry earlier inside the transfer (subject to <<reverse-entry-lifecycle.adoc#dsn-up-transport-someip-entry-visibility,entry is visible before any answer>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-active-in-handover-matchable,[dsn&#126;up-transport-someip-active-in-handover-matchable&#126;2]>>~
+
 [#dsn-up-transport-someip-active-in-handover-matchable]
-[.specitem,oft-sid="dsn~up-transport-someip-active-in-handover-matchable~1",oft-title="Matching an entry still being sent",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-active-in-handover-matchable~2",oft-title="Matching an entry still being sent",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Preparation and activation.*
-While a correlation entry is active and unclaimed in its transfer (neither claimed nor released, subject to the first-claim exclusion in <<dsn-up-transport-someip-claimed-or-released-not-matchable,claimed or released entries never match>>) and its original deadline has not passed (`+t_current <= t_deadline+`, matching the strict greater-than expiry test `t_current > t_id + ttl` in xref:../../../basics/uattributes.adoc#common-attributes[common TTL expiry]), the translator *MUST* judge an arriving answer against it as against an open entry (<<forward-entry-lifecycle.adoc#someip-forward,rows FW5 and FW6>> and <<reverse-entry-lifecycle.adoc#someip-reverse,rows RV5 and RV6>>).
+While a correlation entry is active and unclaimed in its transfer (neither claimed nor released, subject to the first-claim exclusion in <<dsn-up-transport-someip-claimed-or-released-not-matchable,claimed or released entries never match>>), its original deadline has not passed (`+t_current <= t_deadline+`, matching the strict greater-than expiry test `t_current > t_id + ttl` in xref:../../../basics/uattributes.adoc#common-attributes[common TTL expiry]), and—for a forward entry under the `association` boundary—its transport association has not ended (<<forward-entry-lifecycle.adoc#dsn-up-transport-someip-connection-loss-policy,connection loss policy>>), the translator *MUST* judge an arriving answer against it as against an open entry (<<forward-entry-lifecycle.adoc#someip-forward,rows FW5 and FW6>> and <<reverse-entry-lifecycle.adoc#someip-reverse,rows RV5 and RV6>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-claimed-or-released-not-matchable,[dsn&#126;up-transport-someip-claimed-or-released-not-matchable&#126;1]>>~
+
 [#dsn-up-transport-someip-claimed-or-released-not-matchable]
-[.specitem,oft-sid="dsn~up-transport-someip-claimed-or-released-not-matchable~1",oft-title="Claimed or released entries never match",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-claimed-or-released-not-matchable~1",oft-title="Claimed or released entries never match",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Matchable entries.*
 The translator *MUST NOT* match a new answer against a correlation entry that is in the claimed or released state.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-expired-pending-handover-no-claim,[dsn&#126;up-transport-someip-expired-pending-handover-no-claim&#126;1]>>~
+
 [#dsn-up-transport-someip-expired-pending-handover-no-claim]
-[.specitem,oft-sid="dsn~up-transport-someip-expired-pending-handover-no-claim~1",oft-title="Expired pending entry is not claimed",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-expired-pending-handover-no-claim~1",oft-title="Expired pending entry is not claimed",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Matchable entries.*
 Where a correlation entry's deadline passes while its transfer outcome is still pending and the translator does not know that the request has been exposed, the translator *MUST NOT* allow an answer arriving before the outcome is decided to claim the entry.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-expired-pending-handover-post-expiry,[dsn&#126;up-transport-someip-expired-pending-handover-post-expiry&#126;2]>>~
+
 [#dsn-up-transport-someip-expired-pending-handover-post-expiry]
-[.specitem,oft-sid="dsn~up-transport-someip-expired-pending-handover-post-expiry~2",oft-title="Answer routing after a pending entry expires",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-expired-pending-handover-post-expiry~2",oft-title="Answer routing after a pending entry expires",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Matchable entries.*
 Where a correlation entry's deadline passes (`t_current > t_deadline`) while its transfer outcome is still pending and the translator does not know that the request has been exposed, the translator *MUST* route an answer arriving before the outcome is decided as an answer after expiry by direction: (a) for a forward entry, an inbound stock `RESPONSE` or `ERROR` that has passed stages IN1 to IN4 of <<inbound-admission.adoc#someip-pipeline,inbound pipeline>> takes <<forward-entry-lifecycle.adoc#someip-forward,row FW12>> (ignored, counted once as _unmatched_, entry unchanged); and (b) for a reverse entry, a local `RpcResponse` given to `send` that passes rows 1 and 2 of <<caller-results-and-notifications.adoc#someip-results,caller result rules>> takes <<reverse-entry-lifecycle.adoc#someip-reverse,row RV11>> (refused with `UCode.NotFound`, counted once as _response refused_, entry unchanged).
@@ -290,29 +366,51 @@ Where a correlation entry's deadline passes (`t_current > t_deadline`) while its
 
 === Ordering of claim and transfer outcome
 
+[.rule-id]
+~<<dsn-up-transport-someip-claim-outcome-non-interleaving,[dsn&#126;up-transport-someip-claim-outcome-non-interleaving&#126;2]>>~
+
 [#dsn-up-transport-someip-claim-outcome-non-interleaving]
-[.specitem,oft-sid="dsn~up-transport-someip-claim-outcome-non-interleaving~1",oft-title="Claim and outcome transitions never interleave",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-claim-outcome-non-interleaving~2",oft-title="Claim and outcome transitions never interleave",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Order.*
-The translator *MUST NOT* interleave a claim transition and a transfer-outcome transition on the same correlation entry (each is a single atomic transition, and either can come first).
+The translator *MUST NOT* interleave a claim transition, a transfer-outcome transition, an expiry transition, or an `association`-loss transition on the same correlation entry: each is a single atomic transition, and both the entry's matchability state and its timeliness (`+t_current <= t_deadline+` vs. `t_current > t_deadline`) are decided together at that single atomic entry-transition _observation point_ (without prescribing any specific lock, queue, or scheduler).
 --
 
+.Worked trace: receipt, checking, and claim straddling the deadline (`t_deadline = 1500 ms`)
+====
+Suppose a forward request was created at `1000 ms` with `ttl = 500 ms` (`t_deadline = 1500 ms`), and its entry is open and unclaimed.
+A matching `RESPONSE` reaches the translator's socket at `1500 ms`.
+Timeliness and entry state are decided together at the single atomic entry-transition _observation point_ (not independently at wire arrival vs. post-check claim):
+
+* *Observation point at `1500 ms` (`t_obs == t_deadline`, claim commits before expiry):* the claim transition wins—FW5 moves the entry to _claimed_ and offers the reconstructed response (FW11 does not fire).
+* *Bytes arrive at `1500 ms`, checking completes and reaches the entry at `1501 ms` (`t_obs > t_deadline`):* at the observation point `t_obs > t_deadline`, so expiry wins (the entry is expired and unmatchable). No claim occurs: the forward answer exits under row FW12 (_unmatched_), and the unclaimed entry expires under row FW11 (for a reverse entry, a local `RpcResponse` evaluated at `t_obs = 1501 ms` exits under row RV11 with `UCode.NotFound` and _response refused_, while the unclaimed entry expires under row RV10).
+====
+
+[.rule-id]
+~<<dsn-up-transport-someip-claim-first-not-undone,[dsn&#126;up-transport-someip-claim-first-not-undone&#126;1]>>~
+
 [#dsn-up-transport-someip-claim-first-not-undone]
-[.specitem,oft-sid="dsn~up-transport-someip-claim-first-not-undone~1",oft-title="Answer claimed first is not undone",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-claim-first-not-undone~1",oft-title="Answer claimed first is not undone",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Order (_A claim first_).*
 Where an answer passes its checks and claims an active correlation entry before the request's transfer outcome is decided, the translator *MUST NOT* undo that claim when the transfer outcome is later decided, even if that outcome is a refusal before exposure (<<forward-entry-lifecycle.adoc#someip-forward,row FW13>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV13>>, including where <<reverse-entry-lifecycle.adoc#someip-reverse,row RV8>> later returns a reverse entry to open).
 --
 
 
+[.rule-id]
+~<<dsn-up-transport-someip-claim-first-entry-unaltered,[dsn&#126;up-transport-someip-claim-first-entry-unaltered&#126;1]>>~
+
 [#dsn-up-transport-someip-claim-first-entry-unaltered]
-[.specitem,oft-sid="dsn~up-transport-someip-claim-first-entry-unaltered~1",oft-title="Claim first entry unaltered",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-claim-first-entry-unaltered~1",oft-title="Claim first entry unaltered",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 Where an answer passes its checks and claims an active correlation entry before the request's transfer outcome is decided, the translator *MUST NOT* alter the entry when the transfer outcome is later decided, even if that outcome is a refusal before exposure (<<forward-entry-lifecycle.adoc#someip-forward,row FW13>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV13>>, including where <<reverse-entry-lifecycle.adoc#someip-reverse,row RV8>> later returns a reverse entry to open).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-claim-first-send-returns-own-result,[dsn&#126;up-transport-someip-claim-first-send-returns-own-result&#126;2]>>~
+
 [#dsn-up-transport-someip-claim-first-send-returns-own-result]
-[.specitem,oft-sid="dsn~up-transport-someip-claim-first-send-returns-own-result~2",oft-title="Send returns its own result after early claim",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-claim-first-send-returns-own-result~2",oft-title="Send returns its own result after early claim",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Order (_A claim first_).*
 Where an answer claims an active correlation entry before the originating request's transfer outcome is decided and that request transfer has an in-progress `send` caller (a forward request under <<forward-entry-lifecycle.adoc#someip-forward,row FW13>>), the translator *MUST* still return that `send` call's own transfer result (and settle its candidate under <<forward-entry-lifecycle.adoc#dsn-up-transport-someip-fw13-candidate-settled,row FW13 settles the late candidate>> even if the entry was already released).
@@ -321,86 +419,122 @@ For a reverse entry, the inbound reconstructed-request delivery (push or pull) h
 
 === Deadlines and claimed-entry expiry
 
+[.rule-id]
+~<<dsn-up-transport-someip-entry-deadline-fixed,[dsn&#126;up-transport-someip-entry-deadline-fixed&#126;1]>>~
+
 [#dsn-up-transport-someip-entry-deadline-fixed]
-[.specitem,oft-sid="dsn~up-transport-someip-entry-deadline-fixed~1",oft-title="Correlation entry deadline never moves",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-entry-deadline-fixed~1",oft-title="Correlation entry deadline never moves",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines.*
 Once a correlation entry's original deadline is set, the translator *MUST NOT* move or extend that deadline.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-forward-entry-deadline-ttl,[dsn&#126;up-transport-someip-forward-entry-deadline-ttl&#126;1]>>~
+
 [#dsn-up-transport-someip-forward-entry-deadline-ttl]
-[.specitem,oft-sid="dsn~up-transport-someip-forward-entry-deadline-ttl~1",oft-title="Forward entry deadline is the request TTL",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-forward-entry-deadline-ttl~1",oft-title="Forward entry deadline is the request TTL",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines.*
 For a forward correlation entry, the translator *MUST* set its deadline to the expiry of its uProtocol request's TTL.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-reverse-entry-deadline-ttl,[dsn&#126;up-transport-someip-reverse-entry-deadline-ttl&#126;1]>>~
+
 [#dsn-up-transport-someip-reverse-entry-deadline-ttl]
-[.specitem,oft-sid="dsn~up-transport-someip-reverse-entry-deadline-ttl~1",oft-title="Reverse entry deadline is the supplied TTL",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-reverse-entry-deadline-ttl~1",oft-title="Reverse entry deadline is the supplied TTL",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines.*
 For a reverse correlation entry, the translator *MUST* set its deadline to the expiry of the supplied TTL of the reconstructed request.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-late-handover-expires-at-once,[dsn&#126;up-transport-someip-late-handover-expires-at-once&#126;1]>>~
+
 [#dsn-up-transport-someip-late-handover-expires-at-once]
-[.specitem,oft-sid="dsn~up-transport-someip-late-handover-expires-at-once~1",oft-title="Late send outcome gets no fresh lifetime",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-late-handover-expires-at-once~1",oft-title="Late send outcome gets no fresh lifetime",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines (_No fresh lifetime_).*
 Where a request's transfer ends as accepted or indeterminate only after the correlation entry's original deadline has passed, the translator *MUST* expire the resulting open entry at once without granting a fresh lifetime (<<forward-entry-lifecycle.adoc#someip-forward,row FW11>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV10>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-in-handover-expiry-exposure-gated,[dsn&#126;up-transport-someip-in-handover-expiry-exposure-gated&#126;2]>>~
+
 [#dsn-up-transport-someip-in-handover-expiry-exposure-gated]
-[.specitem,oft-sid="dsn~up-transport-someip-in-handover-expiry-exposure-gated~2",oft-title="Expiry of an unsent entry awaits exposure",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-in-handover-expiry-exposure-gated~2",oft-title="Expiry of an unsent entry awaits exposure",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *Deadlines (_Preparation expires nothing_).*
 The translator *MUST* apply the expiry rows (<<forward-entry-lifecycle.adoc#someip-forward,row FW11>> and <<reverse-entry-lifecycle.adoc#someip-reverse,row RV10>>) to a correlation entry still in transfer only where that entry is _unclaimed_ and the translator knows that its request has been exposed (an _unclaimed entry with an active transfer of known exposure_; a claimed entry at expiry follows <<dsn-up-transport-someip-forward-claimed-released-at-deadline,claimed forward entry released at deadline>> under FW10 or <<dsn-up-transport-someip-reverse-claimed-deadline-waits-handover,claimed reverse entry awaits the send outcome>> under RV7 to RV10, even while the request transfer is still pending).
 --
 
 
+[.rule-id]
+~<<dsn-up-transport-someip-in-handover-deadline-at-outcome,[dsn&#126;up-transport-someip-in-handover-deadline-at-outcome&#126;1]>>~
+
 [#dsn-up-transport-someip-in-handover-deadline-at-outcome]
-[.specitem,oft-sid="dsn~up-transport-someip-in-handover-deadline-at-outcome~1",oft-title="In transfer deadline at outcome",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-in-handover-deadline-at-outcome~1",oft-title="In transfer deadline at outcome",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 Where the deadline passes while a correlation entry is still in transfer and the translator does not know that the request has been exposed, when the transfer outcome is decided the translator *MUST* apply the passed deadline in this branch order: (1) if an earlier answer already claimed or released the entry, preserve that state unchanged under <<dsn-up-transport-someip-claim-first-entry-unaltered,claim first entry unaltered>> (FW13 / RV13); (2) otherwise, if the outcome is a refusal before exposure, withdraw the unclaimed entry with no entry left and no timeout generated under <<dsn-up-transport-someip-pre-exposure-refusal-no-entry,pre-exposure refusal leaves no entry>> and <<dsn-up-transport-someip-pre-exposure-refusal-no-timeout,pre-exposure refusal generates no timeout>> (FW3 / RV3); (3) otherwise, for an accepted or indeterminate outcome on the unclaimed entry, expire the resulting open entry immediately under <<forward-entry-lifecycle.adoc#someip-forward,row FW11>> or <<reverse-entry-lifecycle.adoc#someip-reverse,row RV10>>.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-reverse-claimed-deadline-waits-handover,[dsn&#126;up-transport-someip-reverse-claimed-deadline-waits-handover&#126;1]>>~
+
 [#dsn-up-transport-someip-reverse-claimed-deadline-waits-handover]
-[.specitem,oft-sid="dsn~up-transport-someip-reverse-claimed-deadline-waits-handover~1",oft-title="Claimed reverse entry awaits the send outcome",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-reverse-claimed-deadline-waits-handover~1",oft-title="Claimed reverse entry awaits the send outcome",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *A claimed entry at its deadline.*
 Where a reverse correlation entry is claimed when its TTL passes, the translator *MUST* defer judging that entry's expiry until the outcome of the answer's transfer is known (releasing it under rows RV7 and RV9, or returning it to open under row RV8 where it expires at once by <<reverse-entry-lifecycle.adoc#someip-reverse,row RV10>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-reverse-handover-result-owed,[dsn&#126;up-transport-someip-reverse-handover-result-owed&#126;1]>>~
+
 [#dsn-up-transport-someip-reverse-handover-result-owed]
-[.specitem,oft-sid="dsn~up-transport-someip-reverse-handover-result-owed~1",oft-title="Claimed reverse entry owes the send result",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-reverse-handover-result-owed~1",oft-title="Claimed reverse entry owes the send result",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *A claimed entry at its deadline.*
 Where a reverse correlation entry is claimed when its TTL passes and the answer's transfer is the caller's own `send`, the translator *MUST* return that transfer's result to the caller.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-forward-claimed-released-at-deadline,[dsn&#126;up-transport-someip-forward-claimed-released-at-deadline&#126;1]>>~
+
 [#dsn-up-transport-someip-forward-claimed-released-at-deadline]
-[.specitem,oft-sid="dsn~up-transport-someip-forward-claimed-released-at-deadline~1",oft-title="Claimed forward entry released at deadline",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-forward-claimed-released-at-deadline~1",oft-title="Claimed forward entry released at deadline",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *A claimed entry after its deadline passes.*
 Where a forward correlation entry is claimed when its original deadline passes (`t_current > t_deadline`; an offer accepted at `t_current == t_deadline` still completes under FW7), even while an offer of the answer is under way on a transport leg, the translator *MUST* release the entry upon expiry by <<forward-entry-lifecycle.adoc#someip-forward,row FW10>>.
 The offer might have delivered the answer all the same: nothing here cancels a leg's `send`, _answer not delivered_ records that no acceptance was confirmed before expiry (`+t_current <= t_deadline+`), and no general rule defers an expiry until a transfer returns.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-forward-late-offer-no-re-release,[dsn&#126;up-transport-someip-forward-late-offer-no-re-release&#126;1]>>~
+
 [#dsn-up-transport-someip-forward-late-offer-no-re-release]
-[.specitem,oft-sid="dsn~up-transport-someip-forward-late-offer-no-re-release~1",oft-title="Late forward offer causes no second release",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-forward-late-offer-no-re-release~1",oft-title="Late forward offer causes no second release",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *A claimed entry after its deadline passes.*
 After releasing a claimed forward correlation entry upon expiry (`t_current > t_deadline`) by <<forward-entry-lifecycle.adoc#someip-forward,row FW10>> while an offer of the answer was under way on a transport leg, the translator *MUST NOT* release that entry again upon any later report from that offer (<<forward-entry-lifecycle.adoc#someip-forward,row FW13>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-forward-late-offer-no-retry,[dsn&#126;up-transport-someip-forward-late-offer-no-retry&#126;1]>>~
+
 [#dsn-up-transport-someip-forward-late-offer-no-retry]
-[.specitem,oft-sid="dsn~up-transport-someip-forward-late-offer-no-retry~1",oft-title="Late forward offer is not retried",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-forward-late-offer-no-retry~1",oft-title="Late forward offer is not retried",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *A claimed entry after its deadline passes.*
 After releasing a claimed forward correlation entry upon expiry (`t_current > t_deadline`) by <<forward-entry-lifecycle.adoc#someip-forward,row FW10>> while an offer of the answer was under way on a transport leg, the translator *MUST NOT* offer the answer again upon any later report from that offer (<<forward-entry-lifecycle.adoc#someip-forward,row FW13>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-forward-late-offer-no-recount,[dsn&#126;up-transport-someip-forward-late-offer-no-recount&#126;1]>>~
+
 [#dsn-up-transport-someip-forward-late-offer-no-recount]
-[.specitem,oft-sid="dsn~up-transport-someip-forward-late-offer-no-recount~1",oft-title="Late forward offer is not counted again",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~2,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
+[.specitem,oft-sid="dsn~up-transport-someip-forward-late-offer-no-recount~1",oft-title="Late forward offer is not counted again",oft-needs="impl,utest",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-tags="SomeIpTranslator"]
 --
 *A claimed entry after its deadline passes.*
 After releasing a claimed forward correlation entry upon expiry (`t_current > t_deadline`) by <<forward-entry-lifecycle.adoc#someip-forward,row FW10>> while an offer of the answer was under way on a transport leg, the translator *MUST NOT* count anything further upon any later report from that offer (<<forward-entry-lifecycle.adoc#someip-forward,row FW13>>).
@@ -415,6 +549,9 @@ Only requests allocate a correlation cache entry: a response reuses the existing
 Separating cache capacity from delivery-queue capacity ensures a full correlation cache never blocks the response that will release an occupied entry.
 ====
 
+[.rule-id]
+~<<dsn-up-transport-someip-full-cache-request-refused,[dsn&#126;up-transport-someip-full-cache-request-refused&#126;1]>>~
+
 [#dsn-up-transport-someip-full-cache-request-refused]
 [.specitem,oft-sid="dsn~up-transport-someip-full-cache-request-refused~1",oft-title="Full cache request refused",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
 --
@@ -422,11 +559,17 @@ Only a request needs a free entry.
 When an outbound uProtocol `RpcRequest` passes rows 1 to 5 of <<caller-results-and-notifications.adoc#someip-results,caller result rules>> (so, for example, an expired request stops at row 5 with `UCode.DeadlineExceeded` before reaching row 6) and finds the correlation cache full at row 6, the translator *MUST* refuse it with `UCode.ResourceExhausted` (row 6 of <<caller-results-and-notifications.adoc#someip-results,caller result rules>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-full-cache-stock-request-refused,[dsn&#126;up-transport-someip-full-cache-stock-request-refused&#126;1]>>~
+
 [#dsn-up-transport-someip-full-cache-stock-request-refused]
 [.specitem,oft-sid="dsn~up-transport-someip-full-cache-stock-request-refused~1",oft-title="Full cache stock request refused",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
 --
 When an inbound stock `REQUEST` passes stages IN1 to IN4, steps 1 to 6, and the earlier ordered checks of step 7 of <<inbound-admission.adoc#someip-request-list,REQUEST admission list>> (client identity entry, request-slot body admission, and live received-key repeat check under <<inbound-admission.adoc#dsn-up-transport-someip-request-step7-order,step 7 judges its causes in order>>) and then finds the correlation cache full, the translator *MUST* refuse it at step 7 of <<inbound-admission.adoc#someip-request-list,REQUEST admission list>>.
 --
+
+[.rule-id]
+~<<dsn-up-transport-someip-full-cache-stock-request-counted,[dsn&#126;up-transport-someip-full-cache-stock-request-counted&#126;1]>>~
 
 [#dsn-up-transport-someip-full-cache-stock-request-counted]
 [.specitem,oft-sid="dsn~up-transport-someip-full-cache-stock-request-counted~1",oft-title="Full cache stock request counted",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
@@ -434,11 +577,17 @@ When an inbound stock `REQUEST` passes stages IN1 to IN4, steps 1 to 6, and the 
 When the translator refuses an inbound stock `REQUEST` at step 7 of <<inbound-admission.adoc#someip-request-list,REQUEST admission list>> because the correlation cache is full, the translator *MUST* count that refusal under <<caller-results-and-notifications.adoc#someip-counts,counted events>>.
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-full-cache-stock-request-no-send,[dsn&#126;up-transport-someip-full-cache-stock-request-no-send&#126;1]>>~
+
 [#dsn-up-transport-someip-full-cache-stock-request-no-send]
 [.specitem,oft-sid="dsn~up-transport-someip-full-cache-stock-request-no-send~1",oft-title="Full cache sends nothing for stock request",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
 --
 When the translator refuses an inbound stock `REQUEST` at step 7 of <<inbound-admission.adoc#someip-request-list,REQUEST admission list>> because the correlation cache is full, the translator *MUST NOT* send any SOME/IP reply.
 --
+
+[.rule-id]
+~<<dsn-up-transport-someip-response-not-cache-refused,[dsn&#126;up-transport-someip-response-not-cache-refused&#126;1]>>~
 
 [#dsn-up-transport-someip-response-not-cache-refused]
 [.specitem,oft-sid="dsn~up-transport-someip-response-not-cache-refused~1",oft-title="Full cache never refuses a response",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
@@ -447,11 +596,17 @@ The translator *MUST NOT* refuse a response because the correlation cache is ful
 Room in a delivery mechanism is a different bound, and it is judged where that mechanism accepts or refuses (<<service-translation-delivery.adoc#someip-delivery-acceptance,uProtocol delivery acceptance>>).
 --
 
+[.rule-id]
+~<<dsn-up-transport-someip-response-uses-answered-entry,[dsn&#126;up-transport-someip-response-uses-answered-entry&#126;1]>>~
+
 [#dsn-up-transport-someip-response-uses-answered-entry]
 [.specitem,oft-sid="dsn~up-transport-someip-response-uses-answered-entry~1",oft-title="Response uses answered entry",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
 --
 When handling a response, the translator *MUST* use the correlation entry that the response answers rather than allocating a new cache entry.
 --
+
+[.rule-id]
+~<<dsn-up-transport-someip-event-uses-no-cache-entry,[dsn&#126;up-transport-someip-event-uses-no-cache-entry&#126;1]>>~
 
 [#dsn-up-transport-someip-event-uses-no-cache-entry]
 [.specitem,oft-sid="dsn~up-transport-someip-event-uses-no-cache-entry~1",oft-title="Event uses no cache entry",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]

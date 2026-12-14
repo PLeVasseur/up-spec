@@ -25,9 +25,12 @@ Part of xref:README.adoc[uP-L1 transport runtime].
 [cols="2,3,2",options="header"]
 |===
 | Lease-drop guarantee | Rule summary | Governing items
-| Slot return multiplicity and timing | Dropping a lease returns its slot at most once—immediately if no release is pending, or only after release completes—and completing an RPC call keeps its slot until pending release finishes. | <<req-ssr-release-lease-drop,Slot only>>, <<req-ssr-release-lease-drop-at-most-once,at most once>>, <<req-ssr-release-lease-drop-immediate,immediate>>, <<req-ssr-rpc-completion-no-slot-return,RPC keeps slot>>
+| Slot return multiplicity and timing | A lease's slot is returned at most once, in one of three states: (1) *lease live*—the slot stays charged, whether or not anything is pending; (2) *lease dropped, nothing pending*—the slot returns at once on the drop; (3) *lease dropped, release in progress or pending*—the slot stays charged and returns only when that release completes. Logical completion of an RPC call never returns its slot by itself in any of these states: a live call lease keeps its slot until it is dropped, and a dropped one follows state (2) or (3). | <<req-ssr-release-lease-drop,Slot only>>, <<req-ssr-release-lease-drop-at-most-once,at most once>>, <<req-ssr-release-lease-drop-immediate,immediate>>, <<req-ssr-release-lease-drop-after-release,delayed return after release>>, <<req-ssr-rpc-completion-no-slot-return,RPC completion keeps slot>>
 | Queue isolation | Release-service and deferred-return submission paths are never used to buffer unread receive traffic as a second receive queue. | <<req-ssr-release-handoff-not-receive-queue,Not a receive queue>>
 |===
+
+[.rule-id]
+~<<req-ssr-release-lease-drop,[req&#126;ssr-release-lease-drop&#126;1]>>~
 
 [[req-ssr-release-lease-drop]]
 [.specitem,oft-sid="req~ssr-release-lease-drop~1",oft-title="A lease gives back its slot and nothing else",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -41,14 +44,22 @@ The prohibition on using that release submission to queue unread traffic as a se
 *Bindings.*
 The duties of a binding's frame destructor are stated in:
 
-* <<closed-set-memberships-cleanup-and-overflow.adoc#def-s2-sc-runtime-binding-frame-destructor-duties,Binding frame destructor duties>>
+* In xref:../bindings/lifecycle/frame-drop.adoc[binding frame drop], the following requirements (each range includes both endpoints and all intervening requirements): xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-frame-drop[frame drop does not block] through xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-retry-bounded[drop retries bounded] and xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-releases-own-once[drop releases own storage once] through xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-releases-only-own[drop releases only own storage] and xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-releases-nothing-else[drop releases nothing else] through xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-revokes-no-retained-owner[drop revokes no retained owner].
+* xref:../bindings/lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-drop-no-panic[binding drop never panics].
+* Requirements from xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-native-no-inline-wait[native drop performs no wait] through xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-native-keeps-infrastructure[native drop keeps permanent infrastructure].
+* All requirements in xref:../bindings/lifecycle/deferred-return-native-and-backing.adoc[native deferred return and backing].
+* All requirements in xref:../bindings/lifecycle/deferred-return-middleware-permits.adoc[deferred-return middleware permits].
+* In xref:../bindings/lifecycle/frame-drop.adoc[binding frame drop], the following requirements (each range includes both endpoints and all intervening requirements): xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-on-path[waiting-route drop releases on path] and xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-deferred[non-waiting route defers unestablished release] through xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-immediate-non-waiting-only[immediate release only when established].
+* All requirements in xref:../bindings/lifecycle/deferred-return-transfer.adoc[deferred-return transfer].
 
+NOTE: *Route-class scoping.* The no-block rule allows the single declared allocation-domain wait on a waiting-tolerant allocating serialized route, where the on-path release duty itself is the listed item xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-on-path[waiting-route drop releases allocation on own path]; as separate context outside this list, the wait permission and its no-other-wait limit live in xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-wait-domain-permitted[waiting-route drop domain wait permission] and xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-no-other-wait[waiting-route drop meets no other wait]. The drop/transfer heap bans apply to native and heap-free routes (keeping Class 2 deferred middleware lifecycle work strictly behind its admitted permit and policy).
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the element
 Verification:: test, miri, review (<<case-ld1,LD1>>, <<case-ld2,LD2>>, <<case-ld3,LD3>>, <<case-ld4,LD4>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-reusable-slot-return[Slot return after final dependency]
 
 *Rationale.*
 Returning a slot permits reuse within the fixed reservation.
@@ -115,7 +126,7 @@ A release that waits for an allocator's or a middleware's own lock cannot observ
 So the element states when the ending operation's outcome is due, not when its cleanup completes.
 It keeps what the cleanup owns charged, and keeps pending cleanup from holding what the element needs for other work.
 
-.Three designs whose pending cleanup is not isolated
+.Designs whose pending cleanup is not isolated
 ====
 * A single worker that serves every route, which one stalled release could stop for all of them.
 * A release that, while it waits, holds a lock that an allocation for a bounded operation also needs.
@@ -131,6 +142,9 @@ _Native routes._
 On a native route, a retained owner's return gives it back to the middleware through the middleware's own interface, and frees no heap.
 Returning a preallocated transmit slot never frees the backing it lives in (xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none[native paths use no heap in runtime mode], xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-release[element releases no runtime heap on native paths], xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-wire-declares-none[native-route wires declare heap class none per direction], xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-wire-no-acquire[wires acquire no runtime heap on native paths], xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-wire-no-release[wires release no runtime heap on native paths], xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-provider-no-acquire[providers acquire no runtime heap on native paths], xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-provider-no-release[providers release no runtime heap on native paths], xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-no-backing-release[native paths free no frame backing or infrastructure], xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-no-adapter[native paths admit no serialized runtime adapters]).
 
+[.rule-id]
+~<<req-ssr-release-handoff-not-receive-queue,[req&#126;ssr-release-handoff-not-receive-queue&#126;1]>>~
+
 [[req-ssr-release-handoff-not-receive-queue]]
 [.specitem,oft-sid="req~ssr-release-handoff-not-receive-queue~1",oft-title="Release submission is not used to queue unread traffic as a second receive queue",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -143,6 +157,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: review, test (<<case-ld5,LD5>>, <<case-ld6,LD6>>)
 
+[.rule-id]
+~<<req-ssr-release-lease-drop-at-most-once,[req&#126;ssr-release-lease-drop-at-most-once&#126;1]>>~
+
 [[req-ssr-release-lease-drop-at-most-once]]
 [.specitem,oft-sid="req~ssr-release-lease-drop-at-most-once~1",oft-title="The drop of a per-message lease MUST give the lease's slot back to its fixed table at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -153,6 +170,10 @@ When the drop of a per-message lease (a received message, an RPC call, a request
 ASIL:: B
 Allocated to:: the element
 Verification:: test, miri (<<case-ld1,LD1>>, <<case-ld7,LD7>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-lease-slot-return-once[At-most-once lease slot return]
+
+[.rule-id]
+~<<req-ssr-release-lease-drop-immediate,[req&#126;ssr-release-lease-drop-immediate&#126;1]>>~
 
 [[req-ssr-release-lease-drop-immediate]]
 [.specitem,oft-sid="req~ssr-release-lease-drop-immediate~1",oft-title="Where a dropped lease's slot holds nothing with in-progress or pending release, the element MUST give the slot back at once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -165,6 +186,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: test, miri (<<case-ld1,LD1>>, <<case-ld7,LD7>>)
 
+[.rule-id]
+~<<req-ssr-release-lease-drop-after-release,[req&#126;ssr-release-lease-drop-after-release&#126;1]>>~
+
 [[req-ssr-release-lease-drop-after-release]]
 [.specitem,oft-sid="req~ssr-release-lease-drop-after-release~1",oft-title="Where a dropped lease's slot holds something with in-progress or pending release, the element MUST give the slot back only when that release completes",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -175,6 +199,10 @@ Where the slot of a dropped per-message lease (a received message, an RPC call, 
 ASIL:: B
 Allocated to:: the element
 Verification:: test, miri (<<case-ld1,LD1>>, <<case-ld7,LD7>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-slot-dependencies-cleared[Slot retention during live dependencies]
+
+[.rule-id]
+~<<req-ssr-rpc-completion-no-slot-return,[req&#126;ssr-rpc-completion-no-slot-return&#126;1]>>~
 
 [[req-ssr-rpc-completion-no-slot-return]]
 [.specitem,oft-sid="req~ssr-rpc-completion-no-slot-return~1",oft-title="Logically completing an RPC call MUST NOT return its slot by itself",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -186,6 +214,7 @@ The element *MUST NOT* return an RPC call's slot solely because that RPC call lo
 ASIL:: B
 Allocated to:: the element
 Verification:: test (<<case-ld2,LD2>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-slot-dependencies-cleared[Slot retention during live dependencies]
 
 [[sec-lease-drop-verification]]
 === Verification cases
@@ -194,7 +223,7 @@ Verification:: test (<<case-ld2,LD2>>)
 |===
 | Case | Method | What it shows | Items
 | [[case-ld1]]LD1 | test | Setup: drop per-message leases from fixed slot tables under both conditions—(a) a lease holding a value with no pending release and (b) a lease whose release is in progress or pending—tracking slot availability counts and return events. Expect: each slot returns at most once; case (a) returns immediately on drop, case (b) stays charged until release completes and then returns once, and no other resource is released. | <<req-ssr-release-lease-drop,Lease gives back its slot and nothing more>>; <<req-ssr-release-lease-drop-at-most-once,Lease drop returns its slot at most once>>; <<req-ssr-release-lease-drop-immediate,Slot without pending release returns at once>>; <<req-ssr-release-lease-drop-after-release,Slot with pending release returns after completion>>
-| [[case-ld2]]LD2 | test | Setup: run two separate RPC calls—(a) a call whose lease stays live with zero pending release, completing the call logically before dropping the lease, and (b) a call whose owned value has a release stalled on the pending-cleanup path, completing the call logically and inspecting slot availability before and after the pending release finishes. Expect: in (a) logical completion alone leaves the slot charged while the lease stays live, and dropping the lease returns the slot once; in (b) the slot remains charged upon call completion and returns once only after the pending release finishes. | <<req-ssr-release-lease-drop,Lease gives back its slot and nothing more>>; <<req-ssr-rpc-completion-no-slot-return,Completing an RPC call keeps its slot>>
+| [[case-ld2]]LD2 | test | Setup: run two separate RPC calls—(a) a call whose lease stays live with zero pending release, completing the call logically before dropping the lease, and (b) a call whose owned value has a release stalled on the pending-cleanup path: complete the call logically, then drop the call's lease explicitly (recording the drop event, at which the caller relinquishes the lease and the value passes to pending cleanup, held there—by the route awaiting a later eligible operation or by the release service—while the release stays stalled), then let the pending release finish. Probe four events separately and record their order: logical completion, relinquishment by the drop, physical completion of the release, and slot return. Expect: in (a) logical completion alone leaves the slot charged while the lease stays live, and dropping the lease returns the slot once; in (b) the slot remains charged after logical completion and after the drop, while the caller no longer holds the value and pending cleanup does, and returns once only after physical completion of the release, so that slot return follows both relinquishment and physical completion and neither logical completion nor the drop alone authorizes reuse. | <<req-ssr-release-lease-drop,Lease gives back its slot and nothing more>>; <<req-ssr-rpc-completion-no-slot-return,Completing an RPC call keeps its slot>>
 | [[case-ld3]]LD3 | miri | Setup: run the lease-drop, slot-return and release-submission test suites under Miri with Stacked Borrows / Tree Borrows checking enabled. Expect: zero undefined behavior, zero use-after-free and zero memory leaks across all lease-drop and slot-return paths. | <<req-ssr-release-lease-drop,Lease gives back its slot and nothing more>>
 | [[case-ld4]]LD4 | review | Artifact: route capacity accounting tables, pending-release ownership state machine, and drop-path call graphs across native, heap-free and allocating routes. Accept when: dropping a lease returns only its own slot, revokes no other owner, and releases no runtime infrastructure. | <<req-ssr-release-lease-drop,Lease gives back its slot and nothing more>>
 | [[case-ld5]]LD5 | review | Artifact: release-service and deferred-return submission queue architectures, ingress dispatch code and receive-path data flow. Accept when: receive ingress never enqueues unread frames into release-service or deferred-return submission queues. | <<req-ssr-release-handoff-not-receive-queue,Release submission is no second receive queue>>
@@ -205,7 +234,7 @@ Verification:: test (<<case-ld2,LD2>>)
 [[sec-drop-work]]
 == Drop work on every route
 
-The first ten rules below govern the element's own drop work across *all* routes (native, heap-free serialized, and allocating serialized), keeping the element's own drop steps distinct from any external decoded-value destructor; <<sec-native-drop-limits,native-specific drop and submission limits>> follow below.
+The cross-route rules below govern the element's own drop work across *all* routes (native, heap-free serialized, and allocating serialized), keeping the element's own drop steps distinct from any external decoded-value destructor; <<sec-native-drop-limits,native-specific drop and submission limits>> follow below.
 
 [cols="2,3,2",options="header"]
 |===
@@ -214,6 +243,9 @@ The first ten rules below govern the element's own drop work across *all* routes
 | Non-blocking, non-panicking element work | Element lease-drop work never blocks, takes no waiting lock, never panics, and bounds any lock-free retry by same-process thread progress. | <<req-ssr-drop-no-block,No block>>, <<req-ssr-drop-no-waiting-lock,no lock>>, <<req-ssr-drop-retry-bounded,bounded retry>>, <<req-ssr-drop-no-panic,no panic>>
 | Native drop, release submission and Class 2 limits | Native drop and release-submission work performs only permitted work with zero heap use, no panics and no waits; any separately admitted Class 2 deferred lifecycle work runs only after release submission, within permit and policy, and frees no live backing or permanent infrastructure. | <<req-ssr-native-drop-nothing-else,Permitted work>>, <<req-ssr-native-drop-no-heap-acquire,no heap>>, <<req-ssr-native-class2-after-handoff,Class 2 after transfer>>, <<req-ssr-native-class2-keeps-live-backing,keeps live backing>>
 |===
+
+[.rule-id]
+~<<req-ssr-drop-no-release-route,[req&#126;ssr-drop-no-release-route&#126;1]>>~
 
 [[req-ssr-drop-no-release-route]]
 [.specitem,oft-sid="req~ssr-drop-no-release-route~1",oft-title="On a native, heap-free or allocating route, dropping a per-message lease MUST NOT release any route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -226,6 +258,10 @@ On a native, heap-free or allocating route, the element *MUST NOT* let the drop 
 ASIL:: B
 Allocated to:: the element
 Verification:: review (<<case-dw1,DW1>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-release-ownership-boundary[Release within message ownership]
+
+[.rule-id]
+~<<req-ssr-drop-no-release-role,[req&#126;ssr-drop-no-release-role&#126;1]>>~
 
 [[req-ssr-drop-no-release-role]]
 [.specitem,oft-sid="req~ssr-drop-no-release-role~1",oft-title="On a native, heap-free or allocating route, dropping a per-message lease MUST NOT release any role",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -238,6 +274,10 @@ On a native, heap-free or allocating route, the element *MUST NOT* let the drop 
 ASIL:: B
 Allocated to:: the element
 Verification:: review (<<case-dw1,DW1>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-release-ownership-boundary[Release within message ownership]
+
+[.rule-id]
+~<<req-ssr-drop-no-release-table,[req&#126;ssr-drop-no-release-table&#126;1]>>~
 
 [[req-ssr-drop-no-release-table]]
 [.specitem,oft-sid="req~ssr-drop-no-release-table~1",oft-title="On a native, heap-free or allocating route, dropping a per-message lease MUST NOT release any table",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -250,6 +290,10 @@ On a native, heap-free or allocating route, the element *MUST NOT* let the drop 
 ASIL:: B
 Allocated to:: the element
 Verification:: review (<<case-dw1,DW1>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-release-ownership-boundary[Release within message ownership]
+
+[.rule-id]
+~<<req-ssr-drop-no-release-startup-region,[req&#126;ssr-drop-no-release-startup-region&#126;1]>>~
 
 [[req-ssr-drop-no-release-startup-region]]
 [.specitem,oft-sid="req~ssr-drop-no-release-startup-region~1",oft-title="On a native, heap-free or allocating route, dropping a per-message lease MUST NOT release any startup region",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -263,6 +307,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: review (<<case-dw1,DW1>>)
 
+[.rule-id]
+~<<req-ssr-drop-no-release-other-resource,[req&#126;ssr-drop-no-release-other-resource&#126;1]>>~
+
 [[req-ssr-drop-no-release-other-resource]]
 [.specitem,oft-sid="req~ssr-drop-no-release-other-resource~1",oft-title="On a native, heap-free or allocating route, dropping a per-message lease MUST NOT release any other runtime resource",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -274,6 +321,10 @@ On a native, heap-free or allocating route, the element *MUST NOT* let the drop 
 ASIL:: B
 Allocated to:: the element
 Verification:: review (<<case-dw1,DW1>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-release-ownership-boundary[Release within message ownership]
+
+[.rule-id]
+~<<req-ssr-drop-no-revoke-owner,[req&#126;ssr-drop-no-revoke-owner&#126;1]>>~
 
 [[req-ssr-drop-no-revoke-owner]]
 [.specitem,oft-sid="req~ssr-drop-no-revoke-owner~1",oft-title="On a native, heap-free or allocating route, dropping a per-message lease MUST NOT revoke any other owner",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -286,6 +337,10 @@ On a native, heap-free or allocating route, the element *MUST NOT* let the drop 
 ASIL:: B
 Allocated to:: the element
 Verification:: review (<<case-dw1,DW1>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-release-survivor-rights[Independent rights after lease release]
+
+[.rule-id]
+~<<req-ssr-drop-no-block,[req&#126;ssr-drop-no-block&#126;1]>>~
 
 [[req-ssr-drop-no-block]]
 [.specitem,oft-sid="req~ssr-drop-no-block~1",oft-title="The element's own work in the drop of a per-message lease MUST NOT block",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -298,6 +353,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: review (<<case-dw2,DW2>>)
 
+[.rule-id]
+~<<req-ssr-drop-no-waiting-lock,[req&#126;ssr-drop-no-waiting-lock&#126;1]>>~
+
 [[req-ssr-drop-no-waiting-lock]]
 [.specitem,oft-sid="req~ssr-drop-no-waiting-lock~1",oft-title="The element's own work in the drop of a per-message lease MUST NOT take a lock that can wait",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -309,6 +367,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: review (<<case-dw2,DW2>>)
 
+[.rule-id]
+~<<req-ssr-drop-retry-bounded,[req&#126;ssr-drop-retry-bounded&#126;1]>>~
+
 [[req-ssr-drop-retry-bounded]]
 [.specitem,oft-sid="req~ssr-drop-retry-bounded~1",oft-title="Any lock-free retry in the element's own drop work MUST be allowed only under same-process thread progress bounds",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -319,6 +380,9 @@ Where the element's own work in the drop of a per-message lease performs a lock-
 ASIL:: B
 Allocated to:: the element
 Verification:: test, review (<<case-dw3,DW3>>, <<case-dw4,DW4>>)
+
+[.rule-id]
+~<<req-ssr-drop-no-panic,[req&#126;ssr-drop-no-panic&#126;1]>>~
 
 [[req-ssr-drop-no-panic]]
 [.specitem,oft-sid="req~ssr-drop-no-panic~1",oft-title="The element's own work in a lease drop never panics",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -334,6 +398,9 @@ Verification:: miri (<<case-dw5,DW5>>)
 [[sec-native-drop-limits]]
 === Native-route drop and release-submission limits
 
+[.rule-id]
+~<<req-ssr-native-drop-nothing-else,[req&#126;ssr-native-drop-nothing-else&#126;1]>>~
+
 [[req-ssr-native-drop-nothing-else]]
 [.specitem,oft-sid="req~ssr-native-drop-nothing-else~1",oft-title="On a native route, the element MUST NOT let its own drop work do anything other than permitted native drop and release-submission work",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -345,6 +412,9 @@ On a native route, the element *MUST NOT* let the element's own drop work do any
 ASIL:: B
 Allocated to:: the element
 Verification:: heap-window (<<case-dw6,DW6>>)
+
+[.rule-id]
+~<<req-ssr-native-handoff-nothing-else,[req&#126;ssr-native-handoff-nothing-else&#126;1]>>~
 
 [[req-ssr-native-handoff-nothing-else]]
 [.specitem,oft-sid="req~ssr-native-handoff-nothing-else~1",oft-title="On a native route, the element MUST NOT let its own release-submission work do anything other than permitted native release-submission work",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -358,6 +428,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: heap-window (<<case-dw6,DW6>>)
 
+[.rule-id]
+~<<req-ssr-native-drop-no-heap-acquire,[req&#126;ssr-native-drop-no-heap-acquire&#126;1]>>~
+
 [[req-ssr-native-drop-no-heap-acquire]]
 [.specitem,oft-sid="req~ssr-native-drop-no-heap-acquire~1",oft-title="On a native route, the element's own drop work MUST NOT acquire heap memory",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -369,6 +442,9 @@ On a native route, the element *MUST NOT* let the element's own drop work acquir
 ASIL:: B
 Allocated to:: the element
 Verification:: heap-window (<<case-dw6,DW6>>)
+
+[.rule-id]
+~<<req-ssr-native-drop-no-heap-release,[req&#126;ssr-native-drop-no-heap-release&#126;1]>>~
 
 [[req-ssr-native-drop-no-heap-release]]
 [.specitem,oft-sid="req~ssr-native-drop-no-heap-release~1",oft-title="On a native route, the element's own drop work MUST NOT release heap memory",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -382,6 +458,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: heap-window (<<case-dw6,DW6>>)
 
+[.rule-id]
+~<<req-ssr-native-drop-no-panic,[req&#126;ssr-native-drop-no-panic&#126;1]>>~
+
 [[req-ssr-native-drop-no-panic]]
 [.specitem,oft-sid="req~ssr-native-drop-no-panic~1",oft-title="On a native route, the element's own drop work MUST NOT panic",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -393,6 +472,9 @@ On a native route, the element *MUST NOT* let the element's own drop work panic.
 ASIL:: B
 Allocated to:: the element
 Verification:: test, review (<<case-dw7,DW7>>, <<case-dw8,DW8>>)
+
+[.rule-id]
+~<<req-ssr-native-drop-no-wait,[req&#126;ssr-native-drop-no-wait&#126;1]>>~
 
 [[req-ssr-native-drop-no-wait]]
 [.specitem,oft-sid="req~ssr-native-drop-no-wait~1",oft-title="On a native route, the element's own drop work MUST NOT wait",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -406,6 +488,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: test, review (<<case-dw9,DW9>>, <<case-dw10,DW10>>)
 
+[.rule-id]
+~<<req-ssr-native-handoff-no-heap-acquire,[req&#126;ssr-native-handoff-no-heap-acquire&#126;1]>>~
+
 [[req-ssr-native-handoff-no-heap-acquire]]
 [.specitem,oft-sid="req~ssr-native-handoff-no-heap-acquire~1",oft-title="On a native route, the element's own release-submission work MUST NOT acquire heap memory",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -417,6 +502,9 @@ On a native route, the element *MUST NOT* let the element's own release-submissi
 ASIL:: B
 Allocated to:: the element
 Verification:: heap-window (<<case-dw6,DW6>>)
+
+[.rule-id]
+~<<req-ssr-native-handoff-no-heap-release,[req&#126;ssr-native-handoff-no-heap-release&#126;1]>>~
 
 [[req-ssr-native-handoff-no-heap-release]]
 [.specitem,oft-sid="req~ssr-native-handoff-no-heap-release~1",oft-title="On a native route, the element's own release-submission work MUST NOT release heap memory",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -430,6 +518,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: heap-window (<<case-dw6,DW6>>)
 
+[.rule-id]
+~<<req-ssr-native-handoff-no-panic,[req&#126;ssr-native-handoff-no-panic&#126;1]>>~
+
 [[req-ssr-native-handoff-no-panic]]
 [.specitem,oft-sid="req~ssr-native-handoff-no-panic~1",oft-title="On a native route, the element's own release-submission work MUST NOT panic",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -441,6 +532,9 @@ On a native route, the element *MUST NOT* let the element's own release-submissi
 ASIL:: B
 Allocated to:: the element
 Verification:: test, review (<<case-dw11,DW11>>, <<case-dw12,DW12>>)
+
+[.rule-id]
+~<<req-ssr-native-handoff-no-wait,[req&#126;ssr-native-handoff-no-wait&#126;1]>>~
 
 [[req-ssr-native-handoff-no-wait]]
 [.specitem,oft-sid="req~ssr-native-handoff-no-wait~1",oft-title="On a native route, the element's own release-submission work MUST NOT wait",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -454,6 +548,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: test, review (<<case-dw13,DW13>>, <<case-dw14,DW14>>)
 
+[.rule-id]
+~<<req-ssr-native-class2-after-handoff,[req&#126;ssr-native-class2-after-handoff&#126;1]>>~
+
 [[req-ssr-native-class2-after-handoff]]
 [.specitem,oft-sid="req~ssr-native-class2-after-handoff~1",oft-title="On a native route, the element MUST ensure separately admitted Class 2 middleware deferred lifecycle work runs only after release submission",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -465,6 +562,9 @@ On a native route, the element *MUST* ensure that any separately admitted Class 
 ASIL:: B
 Allocated to:: the element
 Verification:: test, review (<<case-dw15,DW15>>, <<case-dw16,DW16>>)
+
+[.rule-id]
+~<<req-ssr-native-class2-within-permit-policy,[req&#126;ssr-native-class2-within-permit-policy&#126;1]>>~
 
 [[req-ssr-native-class2-within-permit-policy]]
 [.specitem,oft-sid="req~ssr-native-class2-within-permit-policy~1",oft-title="On a native route, the element MUST ensure separately admitted Class 2 middleware deferred lifecycle work runs only under its admitted permit and policy",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -478,6 +578,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: test, review (<<case-dw17,DW17>>, <<case-dw18,DW18>>)
 
+[.rule-id]
+~<<req-ssr-native-class2-within-policy,[req&#126;ssr-native-class2-within-policy&#126;1]>>~
+
 [[req-ssr-native-class2-within-policy]]
 [.specitem,oft-sid="req~ssr-native-class2-within-policy~1",oft-title="On a native route, separately admitted Class 2 deferred lifecycle work runs only within its admitted policy",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -490,6 +593,9 @@ ASIL:: B
 Allocated to:: the element
 Verification:: test, review (<<case-dw19,DW19>>, <<case-dw20,DW20>>)
 
+[.rule-id]
+~<<req-ssr-native-class2-keeps-live-backing,[req&#126;ssr-native-class2-keeps-live-backing&#126;1]>>~
+
 [[req-ssr-native-class2-keeps-live-backing]]
 [.specitem,oft-sid="req~ssr-native-class2-keeps-live-backing~1",oft-title="On a native route, the element MUST NOT let separately admitted Class 2 middleware deferred lifecycle work release live backing",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
@@ -501,6 +607,9 @@ On a native route, the element *MUST NOT* let any separately admitted Class 2 mi
 ASIL:: B
 Allocated to:: the element
 Verification:: test, review (<<case-dw21,DW21>>, <<case-dw22,DW22>>)
+
+[.rule-id]
+~<<req-ssr-native-class2-keeps-permanent-infra,[req&#126;ssr-native-class2-keeps-permanent-infra&#126;1]>>~
 
 [[req-ssr-native-class2-keeps-permanent-infra]]
 [.specitem,oft-sid="req~ssr-native-class2-keeps-permanent-infra~1",oft-title="On a native route, the element MUST NOT let separately admitted Class 2 middleware deferred lifecycle work release permanent infrastructure",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
@@ -552,8 +661,8 @@ Verification:: test, review (<<case-dw23,DW23>>, <<case-dw24,DW24>>)
 [cols="2,3,2",options="header"]
 |===
 | Serialized route class | Rule summary | Governing items
-| Heap-free serialized routes | Lease drop frees zero heap memory and runs destructors only for types admitted under the wire's heap-free claim. | <<req-ssr-heap-free-drop,No heap free>>, <<req-ssr-heap-free-drop-admitted-destructor,admitted types only>>
-| Allocating serialized routes (ordinary eligible drop; non-waiting release not required) | Lease drop relinquishes caller ownership and ends the owned value at most once on the drop's own eligible path under the declared policy; freeing the value's own wire, binding, provider or adapter allocations is permitted within that policy (and performed on successful destruction per <<destruction-by-route-class.adoc#req-ssr-ordinary-destruction-frees-allocated,Destroying owning types frees all their allocations>>), and waiting inside the policy-named allocation domain is permitted when disclosed in the route report. | <<req-ssr-allocating-drop-ends-value,Ends value once>>, <<req-ssr-allocating-drop-may-free,may free allocations>>, <<req-ssr-allocating-drop-waiting-admissible,waiting admissible>>, <<req-ssr-allocating-drop-route-path,follows declared policy>>, <<req-ssr-allocating-drop-may-wait,waiting in domain permitted>>, <<req-ssr-allocating-drop-wait-reported,wait reported>>
+| Heap-free serialized routes | Lease drop frees zero heap memory and runs destructors only for types admitted under the wire's heap-free claim. Execution path of an admitted non-allocating destructor that can wait: on a route not requiring non-waiting release, it runs on the drop's eligible route path (or on a later eligible operation of that route if dropped in excluded work), and the route report states that it can wait; on a route requiring non-waiting release, its destruction is mandatorily submitted, without waiting, to the route's autonomous release service, as for any destruction that is not proven non-waiting (<<destruction-outcomes-and-external-code.adoc#case-dp8,DP8>>). | <<req-ssr-heap-free-drop,No heap free>>, <<req-ssr-heap-free-drop-admitted-destructor,admitted types only>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path,route path>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-later-route-op,later route op>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-wait-reported,wait reported>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-handed-over,handed to service>>
+| Allocating serialized routes (ordinary eligible drop; non-waiting release not required) | Lease drop relinquishes caller ownership and ends the owned value at most once on the drop's own eligible path under the declared policy; freeing the value's own wire, binding, provider or adapter allocations is permitted within that policy (and performed on successful destruction per <<destruction-by-route-class.adoc#req-ssr-ordinary-destruction-frees-allocated,Destroying owning types frees all their allocations>>), and waiting inside the policy-named allocation domain is permitted when disclosed in the route report. | <<req-ssr-allocating-drop-ends-value,Ends value once>>, <<req-ssr-allocating-drop-may-free,freeing allocations permitted>>, <<req-ssr-allocating-drop-waiting-admissible,waiting admissible>>, <<req-ssr-allocating-drop-route-path,follows declared policy>>, <<req-ssr-allocating-drop-may-wait,waiting in domain permitted>>, <<req-ssr-allocating-drop-wait-reported,wait reported>>
 | Allocating serialized routes (native, native-caused, native-shared or shared peer-failure drop context; non-waiting release not required) | Dropping in native work, work caused by a native operation, work shared by a native route, or peer-death or peer-restart work shared by a heap-class-`none` route (whatever the destruction would release) relinquishes caller ownership without destroying the value there; pending ownership keeps the slot charged until an independent later eligible operation of the same route ends the value at most once under the declared policy. | <<req-ssr-allocating-drop-route-path,Follows declared policy>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-later-route-op,later eligible route operation>>, <<req-ssr-allocating-drop-ends-value-at-most-once,at most once>>
 | Allocating serialized routes (non-waiting release required) | Caller ownership ends immediately. An immediately proven non-waiting release in an eligible context (outside native, native-caused, native-shared work, and—for a peer-death or peer-restart transition where dropping inline would release heap storage—work shared by a heap-class-`none` route) is permitted to run inline or defer voluntarily to a conforming release service. Every possibly waiting release—and every drop in excluded work (native, native-caused, native-shared work, or heap-releasing peer-death/restart work shared by a heap-class-`none` route), even if proven non-waiting—is submitted without waiting, locking, or panicking to the initialization-created autonomous release service, which ends the value at most once while the slot stays charged until release completes. If a reachable excluded context has no legal ending path (for example, native-shared work or heap-releasing peer-failure work shared with a heap-class-`none` route without a release service), setup refuses the composition by name. | <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-inline-permitted,Inline if proven and eligible>>, <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff,submits waiting release to service>>, <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-ineligible-context-handoff,submits excluded-context drop to service>>, <<req-ssr-allocating-drop-ends-value,ends value via permitted path>>, <<req-ssr-allocating-drop-ends-value-at-most-once,at most once>>
 |===
@@ -571,8 +680,29 @@ Verification:: test, review (<<case-dw23,DW23>>, <<case-dw24,DW24>>)
 
 NOTE: The counter above records destructor *entries* (not completions), and row 2 shows one controlled schedule in which the worker is held at an initial barrier before invocation. Without a test barrier, a legal early-worker interleaving can begin destruction (entry count `1`, slot still charged) or even complete release (entry count `1`, slot returned once) before `drop()` returns to the caller. For an *immediate* slot-return example (no pending release in the slot), see <<case-ld1,LD1>> trial (a) and <<case-sd4,SD4>> trial (a), where nothing remains pending in the slot so the slot returns immediately on drop.
 
+[[sec-serialized-drop-eligible-context]]
+*Eligible and excluded drop contexts.*
+
+[.rule-id]
+~<<def-ssr-serialized-drop-eligible-context,[def&#126;ssr-serialized-drop-eligible-context&#126;1]>>~
+
+[[def-ssr-serialized-drop-eligible-context]]
+[.specitem,oft-sid="def~ssr-serialized-drop-eligible-context~1",oft-title="Eligible and excluded serialized drop contexts",oft-tags="SafetyUpRustCore"]
+--
+For each serialized-route lease-drop item importing this definition, a drop context is *excluded* whenever it runs in native work, work caused by a native operation, work shared by a native route, or—for a peer-death or peer-restart transition—work shared by a route whose heap class is `none` (xref:../peers/faulty-peer-model.adoc#req-ssr-peer-failure-no-shared-work-release[peer death avoids heap release in shared work] and xref:../peers/faulty-peer-model.adoc#req-ssr-peer-restart-no-shared-work-release[peer restart avoids heap release in shared work]).
+That shared peer-failure exclusion follows the route's release mode:
+
+* On a route *not* requiring non-waiting release, it excludes every drop in such shared peer-failure work regardless of what destruction would release (<<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path,eligible transition path destroys>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-later-route-op,later eligible route operation>>).
+* On a route requiring non-waiting release, it excludes a drop in such shared peer-failure work only where dropping inline would release heap storage (<<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-inline-permitted,proven non-waiting inline permission>>).
+
+Every other execution context is an *eligible context*.
+--
+
+[.rule-id]
+~<<req-ssr-heap-free-drop,[req&#126;ssr-heap-free-drop&#126;1]>>~
+
 [[req-ssr-heap-free-drop]]
-[.specitem,oft-sid="req~ssr-heap-free-drop~1",oft-title="On a heap-free serialized route, lease drop frees no heap and destroys only admitted types",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+[.specitem,oft-sid="req~ssr-heap-free-drop~1",oft-title="On a heap-free serialized route, lease drop frees no heap",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Heap-free routes.*
 On a serialized route whose heap class is none, the element *MUST NOT* free heap in the drop.
@@ -583,11 +713,20 @@ ASIL:: B
 Allocated to:: the element
 Verification:: heap-window (<<case-sd1,SD1>>)
 
+[.rule-id]
+~<<req-ssr-heap-free-drop-admitted-destructor,[req&#126;ssr-heap-free-drop-admitted-destructor&#126;1]>>~
+
 [[req-ssr-heap-free-drop-admitted-destructor]]
 [.specitem,oft-sid="req~ssr-heap-free-drop-admitted-destructor~1",oft-title="On a heap-free serialized route, lease drop runs a destructor only for admitted types",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Heap-free routes.*
-On a serialized route whose heap class is none, the element *MUST* run a destructor in the drop only for a type that <<destruction-by-route-class.adoc#req-ssr-heap-free-wire-allocation-refused,heap-free route refuses an allocating wire>>, <<destruction-by-route-class.adoc#req-ssr-heap-free-wire-refusal-names-route,allocating-wire refusal names the route>>, <<destruction-by-route-class.adoc#req-ssr-heap-free-wire-refusal-names-type,allocating-wire refusal names the type>>, <<destruction-by-route-class.adoc#req-ssr-heap-free-wire-refusal-names-wire,allocating-wire refusal names the wire>> and <<destruction-by-route-class.adoc#req-ssr-heap-free-type-admitted-on-wire-claim,heap-free route admits types on wire's claim>> and <<destruction-by-route-class.adoc#req-ssr-heap-free-destruction,heap-free serialized destruction acquires no heap>> and <<destruction-by-route-class.adoc#req-ssr-heap-free-destruction-no-release,heap-free serialized destruction releases no heap>> admit there.
+On a serialized route whose heap class is none, the element *MUST* run a destructor in the drop only for a type admitted on that route.
+
+_Admission rule:_ a type is admitted there on its wire's heap-free claim for the direction concerned (<<destruction-by-route-class.adoc#req-ssr-heap-free-type-admitted-on-wire-claim,heap-free route admits types on wire's claim>>), subject to the route check that refuses an allocating wire (<<destruction-by-route-class.adoc#req-ssr-heap-free-wire-allocation-refused,heap-free route refuses an allocating wire>>).
+
+_Refusal reporting (diagnostic fields, not admission predicates):_ <<destruction-by-route-class.adoc#req-ssr-heap-free-wire-refusal-names-route,allocating-wire refusal names the route>>, <<destruction-by-route-class.adoc#req-ssr-heap-free-wire-refusal-names-type,allocating-wire refusal names the type>> and <<destruction-by-route-class.adoc#req-ssr-heap-free-wire-refusal-names-wire,allocating-wire refusal names the wire>>.
+
+_No-heap duties of the destruction itself:_ <<destruction-by-route-class.adoc#req-ssr-heap-free-destruction,heap-free serialized destruction acquires no heap>> and <<destruction-by-route-class.adoc#req-ssr-heap-free-destruction-no-release,heap-free serialized destruction releases no heap>>.
 --
 
 [horizontal]
@@ -595,13 +734,22 @@ ASIL:: B
 Allocated to:: the element
 Verification:: heap-window (<<case-sdr1,SDR1>>)
 
+[.rule-id]
+~<<req-ssr-allocating-drop-ends-value,[req&#126;ssr-allocating-drop-ends-value&#126;3]>>~
+
 [[req-ssr-allocating-drop-ends-value]]
 [.specitem,oft-sid="req~ssr-allocating-drop-ends-value~3",oft-title="On an allocating serialized route, lease drop ends the owned value once via the route's permitted path",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Routes that declare allocation.*
-On a serialized route whose declared heap class admits allocation, upon lease drop (which relinquishes caller ownership of the lease immediately), the element *MUST* end the initialized owned value the lease held under that class strictly via one of the route's permitted paths (where an *eligible context* is neither native work, work caused by a native operation, work shared by a native route, nor—for a peer-death or peer-restart transition—work shared by a route whose heap class is `none`, per xref:../peers/faulty-peer-model.adoc#req-ssr-peer-failure-no-shared-work-release[peer death avoids heap release in shared work] and xref:../peers/faulty-peer-model.adoc#req-ssr-peer-restart-no-shared-work-release[peer restart avoids heap release in shared work]; on a route not requiring non-waiting release that peer-failure exclusion applies to every drop in such shared work under <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path,eligible transition path destroys>> and <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-later-route-op,later eligible route operation>>, and on a route requiring non-waiting release it applies only where dropping inline would release heap storage under <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-inline-permitted,proven non-waiting inline permission>>): (a) on the drop's own path in an eligible context (either on a route not requiring non-waiting release under declared policy, or inline on a route requiring non-waiting release where <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-inline-permitted,inline proven non-waiting release on drop permitted>> applies); (b) on an independent later eligible operation of the same serialized route, only on a route not requiring non-waiting release where <<req-ssr-allocating-drop-route-path,waiting allocating-route lease drop follows declared policy>> applies (for every drop there in native, native-caused or native-shared work or in peer-death or peer-restart work shared by a heap-class-`none` route); or (c) by handing off to the route's initialization-created autonomous release service on a route requiring non-waiting release—where <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff,non-waiting drop submits waiting releases to service>> requires it for a possibly waiting release, where <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-ineligible-context-handoff,ineligible-context non-waiting drop submits to service>> requires it for a drop in any excluded context (native, native-caused, or native-shared work, or heap-releasing peer-death/restart work shared by a heap-class-`none` route, including an immediately proven non-waiting release), or where the element voluntarily chooses to defer an immediately proven non-waiting release in an eligible context to a conforming service:
+On a serialized route whose declared heap class admits allocation, upon lease drop (which relinquishes caller ownership of the lease immediately), the element *MUST* end the initialized owned value the lease held under that class strictly via one of the route's permitted paths, using the context split as defined in <<def-ssr-serialized-drop-eligible-context,eligible and excluded drop contexts>>:
 
-* <<shared-sets.adoc#def-ssr-serialized-ordinary-destruction-set,Serialized ordinary destruction set>>
+* (a) On the drop's own path in an eligible context—either on a route not requiring non-waiting release under declared policy, or inline on a route requiring non-waiting release where <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-inline-permitted,inline proven non-waiting release on drop permitted>> applies.
+* (b) On an independent later eligible operation of the same serialized route—only on a route not requiring non-waiting release where <<req-ssr-allocating-drop-route-path,waiting allocating-route lease drop follows declared policy>> applies (for any drop in an excluded context).
+* (c) By handing off to the route's initialization-created autonomous release service on a route requiring non-waiting release—where <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff,non-waiting drop submits waiting releases to service>> requires it for a possibly waiting release, where <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-ineligible-context-handoff,ineligible-context non-waiting drop submits to service>> requires it for a drop in any excluded context (including an immediately proven non-waiting release), or where the element voluntarily defers an immediately proven non-waiting release in an eligible context to a conforming service.
+
+Each permitted path obeys:
+
+* <<README.adoc#sec-scope-ssr-serialized-ordinary-destruction,Serialized ordinary destruction and declared-policy cleanup>>
 
 --
 
@@ -609,14 +757,24 @@ On a serialized route whose declared heap class admits allocation, upon lease dr
 ASIL:: B
 Allocated to:: the element
 Verification:: heap-window, test (<<case-sd3,SD3>>, <<case-sd4,SD4>>, <<case-sd7,SD7>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-ended-value-destruction[Destruction when decoded ownership ends]
+
+[.rule-id]
+~<<req-ssr-allocating-drop-ends-value-at-most-once,[req&#126;ssr-allocating-drop-ends-value-at-most-once&#126;3]>>~
 
 [[req-ssr-allocating-drop-ends-value-at-most-once]]
 [.specitem,oft-sid="req~ssr-allocating-drop-ends-value-at-most-once~3",oft-title="On an allocating serialized route, lease drop ends the owned value at most once across all permitted paths",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Routes that declare allocation.*
-On a serialized route whose declared heap class admits allocation, upon lease drop, the element *MUST* end the initialized owned value the lease held at most once under that class—across (a) the drop's own eligible path (including inline execution under <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-inline-permitted,inline proven non-waiting release on drop permitted>>), (b) an independent later eligible operation of the same serialized route permitted by <<req-ssr-allocating-drop-route-path,waiting allocating-route lease drop follows declared policy>> on a route not requiring non-waiting release (including a drop in peer-death or peer-restart work shared with a heap-class-`none` route), or (c) the initialization-created autonomous release service on a route requiring non-waiting release (under mandatory waiting-release handoff in <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff,non-waiting drop submits waiting releases to service>>, mandatory excluded-context handoff in <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-ineligible-context-handoff,ineligible-context non-waiting drop submits to service>> including heap-releasing peer-death/restart work shared with a heap-class-`none` route, or voluntary deferral of an eligible proven non-waiting release):
+On a serialized route whose declared heap class admits allocation, upon lease drop, the element *MUST* end the initialized owned value the lease held at most once under that class across all permitted paths as defined in <<def-ssr-serialized-drop-eligible-context,eligible and excluded drop contexts>>:
 
-* <<shared-sets.adoc#def-ssr-serialized-ordinary-destruction-set,Serialized ordinary destruction set>>
+* (a) the drop's own eligible path (including inline execution under <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-inline-permitted,inline proven non-waiting release on drop permitted>>);
+* (b) an independent later eligible operation of the same serialized route permitted by <<req-ssr-allocating-drop-route-path,waiting allocating-route lease drop follows declared policy>> on a route not requiring non-waiting release (for any drop in an excluded context); or
+* (c) the initialization-created autonomous release service on a route requiring non-waiting release (under mandatory waiting-release handoff in <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff,non-waiting drop submits waiting releases to service>>, mandatory excluded-context handoff in <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-ineligible-context-handoff,ineligible-context non-waiting drop submits to service>>, or voluntary deferral of an eligible proven non-waiting release).
+
+Each permitted path obeys:
+
+* <<README.adoc#sec-scope-ssr-serialized-ordinary-destruction,Serialized ordinary destruction and declared-policy cleanup>>
 
 --
 
@@ -624,14 +782,18 @@ On a serialized route whose declared heap class admits allocation, upon lease dr
 ASIL:: B
 Allocated to:: the element
 Verification:: test (<<case-sd4,SD4>>, <<case-sd5,SD5>>, <<case-sd7,SD7>>)
+Refines:: xref:../../../../../basics/ownership.adoc#req-sdk-value-destroy-once[At-most-once initialized value destruction]
 
-NOTE: *No legal ending path vs. service-absence protection.* On a route requiring non-waiting release where a reachable drop occurs in an excluded context (native, native-caused, or native-shared work, or—for a peer-death or peer-restart transition whose inline drop would release heap storage—work shared by a route whose heap class is `none`) and no autonomous release service exists—even if the release itself is immediately proven non-waiting—no legal ending path exists, so setup refuses the composition by name before taking ownership under <<value-ending-and-single-destruction.adoc#req-ssr-ending-path-required,composition without non-native ending path refused at setup>> and <<value-ending-and-single-destruction.adoc#req-ssr-ending-path-refusal-named,refusal names the missing ending path>>. Conversely, where every reachable drop of an immediately proven non-waiting release runs in an eligible context (including a peer-death/restart drop that frees zero heap storage), inline execution suffices and absence of an unused release service never causes a refusal (preserving <<deferred-release-admission.adoc#req-ssr-no-release-service-admits-other,missing release service refuses no route not requiring it>> and <<deferred-release-admission.adoc#req-ssr-no-release-service-admits-other-element,element admits other routes>>).
+NOTE: *No legal ending path vs. service-absence protection.* On a route requiring non-waiting release where a reachable drop runs in an excluded context (<<def-ssr-serialized-drop-eligible-context,eligible and excluded drop contexts>>) and no autonomous release service exists—even if the release itself is immediately proven non-waiting—no legal ending path exists, so setup refuses the composition by name before taking ownership under <<value-ending-and-single-destruction.adoc#req-ssr-ending-path-required,composition without non-native ending path refused at setup>> and <<value-ending-and-single-destruction.adoc#req-ssr-ending-path-refusal-named,refusal names the missing ending path>>. Conversely, where every reachable drop of an immediately proven non-waiting release runs in an eligible context (including a peer-death/restart drop that frees zero heap storage), inline execution suffices and absence of an unused release service never causes a refusal (preserving <<deferred-release-admission.adoc#req-ssr-no-release-service-admits-other,missing release service admits non-requiring routes>> and <<deferred-release-admission.adoc#req-ssr-no-release-service-admits-other-element,element admits other routes>>).
+
+[.rule-id]
+~<<req-ssr-allocating-drop-may-free,[req&#126;ssr-allocating-drop-may-free&#126;1]>>~
 
 [[req-ssr-allocating-drop-may-free]]
 [.specitem,oft-sid="req~ssr-allocating-drop-may-free~1",oft-title="On an allocating serialized route, lease drop destruction may free wire, binding or allocation-provider allocations",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Routes that declare allocation.*
-On a serialized route whose declared heap class admits allocation, the element *MAY* have the destruction of <<req-ssr-allocating-drop-ends-value,allocating-route lease drop ends owned value once>> perform heap freeing strictly for what the route's wire, binding or allocation provider—including any admitted serialized owned-value runtime adapter acting strictly within its wire or allocation-provider role (xref:../../basics/resources/shared-sets.adoc#def-ssr-serialized-adapter-heap-policy-set[serialized adapter heap policy set])—allocated for that value, excluding runtime infrastructure (xref:../../../../../basics/resources/memory-providers.adoc#req-sdk-owned-frame-provider-selection[Pluggable-Wire provider selection] states what an allocation provider is; mandatory freeing of all allocations owned by a successfully destroyed value is separately required by <<destruction-by-route-class.adoc#req-ssr-ordinary-destruction-frees-allocated,destroying owning types frees all their allocations>>).
+On a serialized route whose declared heap class admits allocation, the element *MAY* have the destruction of <<req-ssr-allocating-drop-ends-value,allocating-route lease drop ends owned value once>> perform heap freeing strictly for what the route's wire, binding or allocation provider—including any admitted serialized owned-value runtime adapter acting strictly within its wire or allocation-provider role (xref:../../basics/resources/README.adoc#sec-scope-ssr-serialized-adapter-heap-policy[serialized adapter heap policies])—allocated for that value, excluding runtime infrastructure (xref:../../../../../basics/resources/memory-providers.adoc#req-sdk-owned-frame-provider-selection[Pluggable-Wire provider selection] states what an allocation provider is; mandatory freeing of all allocations owned by a successfully destroyed value is separately required by <<destruction-by-route-class.adoc#req-ssr-ordinary-destruction-frees-allocated,destroying owning types frees all their allocations>>).
 --
 
 [horizontal]
@@ -639,23 +801,30 @@ ASIL:: B
 Allocated to:: the element
 Verification:: heap-window (<<case-sd3,SD3>>)
 
+[.rule-id]
+~<<req-ssr-allocating-drop-waiting-admissible,[req&#126;ssr-allocating-drop-waiting-admissible&#126;1]>>~
+
 [[req-ssr-allocating-drop-waiting-admissible]]
 [.specitem,oft-sid="req~ssr-allocating-drop-waiting-admissible~1",oft-title="On an allocating serialized route not requiring non-waiting release, ordinary serialized ownership with a disclosed waiting cleanup path remains admissible",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Routes that declare allocation.*
-On a serialized route whose declared heap class admits allocation and that does not require non-waiting release (xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release may wait unless prohibited], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-owned[waiting-release values stay owned until destroyed], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-charged[waiting-release values stay charged until destroyed]), the element *MUST* keep ordinary serialized ownership with a disclosed waiting route-specific cleanup path separately admissible.
+On a serialized route whose declared heap class admits allocation and that does not require non-waiting release (xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release waiting permission], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-owned[waiting-release values stay owned until destroyed], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-charged[waiting-release values stay charged until destroyed]), the element *MUST* keep ordinary serialized ownership with a disclosed waiting route-specific cleanup path separately admissible.
 --
 
 [horizontal]
 ASIL:: B
 Allocated to:: the element
 Verification:: test (<<case-sd6,SD6>>)
+
+[.rule-id]
+~<<req-ssr-allocating-drop-route-path,[req&#126;ssr-allocating-drop-route-path&#126;2]>>~
 
 [[req-ssr-allocating-drop-route-path]]
 [.specitem,oft-sid="req~ssr-allocating-drop-route-path~2",oft-title="On an allocating serialized route not requiring non-waiting release, lease drop destroys the value on a path of that route under its declared policy",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Routes that declare allocation.*
-On a serialized route whose declared heap class admits allocation and that does not require non-waiting release (xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release may wait unless prohibited], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-owned[waiting-release values stay owned until destroyed], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-charged[waiting-release values stay charged until destroyed]), for ordinary serialized ownership with a disclosed waiting route-specific cleanup path, the element *MUST* destroy the value on a path of that route under the route's declared policy, as <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path,non-native path destroys after recording decisions>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-later-route-op,excluded-path destruction runs on a later operation>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path-under-policy,route-path destruction follows declared route policy>> and <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path-wait-permitted,route-path destruction may wait in allocation domain>> states—on the drop's own path where that path is an eligible context, or, where that path is native work, work caused by a native operation, work shared by a native route, or—for a peer-death or peer-restart transition, whatever the destruction would release—work shared by a route whose heap class is `none` (xref:../peers/faulty-peer-model.adoc#req-ssr-peer-failure-no-shared-work-release[peer death avoids heap release in shared work], xref:../peers/faulty-peer-model.adoc#req-ssr-peer-restart-no-shared-work-release[peer restart avoids heap release in shared work]), on an independent later eligible operation of the same route.
+On a serialized route whose declared heap class admits allocation and that does not require non-waiting release (xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release waiting permission], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-owned[waiting-release values stay owned until destroyed], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-charged[waiting-release values stay charged until destroyed]), for ordinary serialized ownership with a disclosed waiting route-specific cleanup path, the element *MUST* destroy the value on a path of that route under the route's declared policy (<<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path,non-native path destroys after recording decisions>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-later-route-op,excluded-path destruction runs on a later operation>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path-under-policy,route-path destruction follows declared route policy>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-on-route-path-wait-permitted,route-path destruction domain wait permission>>).
+As defined in <<def-ssr-serialized-drop-eligible-context,eligible and excluded drop contexts>>, destruction runs on the drop's own path in an eligible context, or on an independent later eligible operation of the same route when dropped in an excluded context.
 --
 
 [horizontal]
@@ -663,11 +832,14 @@ ASIL:: B
 Allocated to:: the element
 Verification:: test (<<case-sd6,SD6>>)
 
+[.rule-id]
+~<<req-ssr-allocating-drop-may-wait,[req&#126;ssr-allocating-drop-may-wait&#126;1]>>~
+
 [[req-ssr-allocating-drop-may-wait]]
 [.specitem,oft-sid="req~ssr-allocating-drop-may-wait~1",oft-title="On an allocating serialized route not requiring non-waiting release, lease drop destruction may wait inside the policy-named allocation domain",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Routes that declare allocation.*
-On a serialized route whose declared heap class admits allocation and that does not require non-waiting release (xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release may wait unless prohibited], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-owned[waiting-release values stay owned until destroyed], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-charged[waiting-release values stay charged until destroyed]), the element *MAY* let the destruction of <<req-ssr-allocating-drop-route-path,waiting allocating-route lease drop follows declared policy>> wait inside the allocation domain that the route's declared policy names.
+On a serialized route whose declared heap class admits allocation and that does not require non-waiting release (xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release waiting permission], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-owned[waiting-release values stay owned until destroyed], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-charged[waiting-release values stay charged until destroyed]), the element *MAY* let the destruction of <<req-ssr-allocating-drop-route-path,waiting allocating-route lease drop follows declared policy>> wait inside the allocation domain that the route's declared policy names.
 --
 
 [horizontal]
@@ -675,11 +847,14 @@ ASIL:: B
 Allocated to:: the element
 Verification:: test (<<case-sdr2,SDR2>>)
 
+[.rule-id]
+~<<req-ssr-allocating-drop-wait-reported,[req&#126;ssr-allocating-drop-wait-reported&#126;1]>>~
+
 [[req-ssr-allocating-drop-wait-reported]]
 [.specitem,oft-sid="req~ssr-allocating-drop-wait-reported~1",oft-title="On an allocating serialized route not requiring non-waiting release, the route's report states that lease drop destruction may wait",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
 --
 *Routes that declare allocation.*
-On a serialized route whose declared heap class admits allocation and that does not require non-waiting release (xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release may wait unless prohibited], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-owned[waiting-release values stay owned until destroyed], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-charged[waiting-release values stay charged until destroyed]), where destruction under <<req-ssr-allocating-drop-may-wait,waiting allocating-route lease drop may wait in domain>> can wait inside the allocation domain that the route's declared policy names, the element *MUST* state that waiting in the route's report.
+On a serialized route whose declared heap class admits allocation and that does not require non-waiting release (xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release waiting permission], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-owned[waiting-release values stay owned until destroyed], xref:../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-charged[waiting-release values stay charged until destroyed]), where destruction under <<req-ssr-allocating-drop-may-wait,allocating-route lease drop domain wait permission>> can wait inside the allocation domain that the route's declared policy names, the element *MUST* state that waiting in the route's report.
 --
 
 [horizontal]
@@ -694,12 +869,11 @@ Verification:: test (<<case-sdr2,SDR2>>)
 |===
 | Case | Method | What it shows | Items
 | [[case-sd1]]SD1 | heap-window | Setup: arm the global heap window and drop leases holding decoded values (including types with heap-free destructors) on a heap-class-none serialized route. Expect: zero heap deallocations occur during lease drop. | <<req-ssr-heap-free-drop,Heap-free lease drop frees no heap memory>>
-| [[case-sd3]]SD3 | heap-window | Setup: arm the heap-window reporter on an allocating serialized route (including an admitted serialized owned-value runtime adapter acting within its wire or allocation-provider role) and drop leases holding owned values. Expect: each owned value ends once, heap activity is confined strictly to freeing that value's own wire/binding/provider/adapter allocations under the route's declared heap class (with all such allocations freed on completion per <<destruction-by-route-class.adoc#case-dc14,DC14>>), and zero runtime infrastructure or unreported heap operations occur. | <<req-ssr-allocating-drop-ends-value,Allocating-route lease drop ends owned value once>>; <<req-ssr-allocating-drop-may-free,Allocating-route lease drop may free provider allocations>>
+| [[case-sd3]]SD3 | heap-window | Setup: arm the heap-window reporter on an allocating serialized route (including an admitted serialized owned-value runtime adapter acting within its wire or allocation-provider role) and drop leases holding owned values. Expect: each owned value ends once, heap activity is confined strictly to freeing that value's own wire/binding/provider/adapter allocations under the route's declared heap class (with all such allocations freed on completion per <<destruction-by-route-class.adoc#case-dc14,DC14>>), and zero runtime infrastructure or unreported heap operations occur. | <<req-ssr-allocating-drop-ends-value,Allocating-route lease drop ends owned value once>>; <<req-ssr-allocating-drop-may-free,Allocating-route lease drop freeing permission>>
 | [[case-sd4]]SD4 | test | Setup: on an allocating serialized route with per-instance drop counters and slot-charge probes, run four controlled fresh-value trials plus uninitialized slots—(a) an explicitly selected eligible-context immediate drop path, (b) a deferred later-eligible-route-operation path on a waiting-tolerant route (holding the later eligible operation first, then running it with a mid-destructor synchronization pause before releasing to completion), (c) a mandatory autonomous release-service path for a possibly waiting release (holding the service worker at a pre-invocation barrier, pausing mid-destructor, releasing to completion, and issuing repeated completion polls/notifications for the same value identity), and (d) voluntary deferral of an eligible-context immediately proven non-waiting release to a conforming release service (holding the service worker at a pre-invocation barrier, pausing mid-destructor, releasing to completion, and issuing repeated completion polls/notifications)—plus a separate ungated interleaving run for (c) and (d) without pre-invocation or mid-destructor barriers. Expect: in controlled trial (a) entry count reaches `1` and slot returns once upon drop; in controlled trials (b), (c) and (d) drop returns immediately with entry count `0` and slot still charged, the mid-destructor pause observes entry count `1` with slot still charged, completion yields entry count `1` and exactly one slot return, repeated completion polls/notifications never exceed `1`, and empty slots run zero destructors; in the separate ungated run for (c) and (d), every legal interleaving (including worker execution starting or completing before `drop()` returns, as noted above) passes provided destructor entry reaches `1`, never exceeds `1`, and slot return occurs strictly after release completion. | <<req-ssr-allocating-drop-ends-value,Allocating-route lease drop ends owned value once>>; <<req-ssr-allocating-drop-ends-value-at-most-once,Allocating-route lease drop ends value at most once>>
 | [[case-sd5]]SD5 | test | Setup: exercise allocating-route lease drops across direct eligible drop paths, deferred later-eligible-route-operation paths, and all three autonomous release-service paths (mandatory waiting-release handoff, mandatory excluded-context handoff, and voluntary deferral, including admitted adapter values), driving repeated completion notifications, re-polls and retry observations for the same value identity with atomic per-instance drop counters. Expect: every initialized value's drop counter never exceeds `1` (at most once) across all permitted paths and repeated completion checks. | <<req-ssr-allocating-drop-ends-value-at-most-once,Allocating-route lease drop ends value at most once>>
-| [[case-sd6]]SD6 | test | Setup: configure an allocating serialized route not requiring non-waiting release with a disclosed waiting route-specific cleanup path, and drop leases from both eligible contexts and native, native-caused or native-shared contexts while tracking slot charge; then, with no native route, no autonomous release service and no application polling, drop a lease in peer-death and separately peer-restart work shared solely with a heap-class-`none` serialized route, once with a value whose destruction releases heap storage and once with a zero-heap value, before invoking an independent later eligible operation of the allocating route (as in <<destruction-outcomes-and-external-code.adoc#case-dp3,DP3>> trial (2)). Expect: setup admits the route, each value is destroyed under the route's declared policy (on the drop path or on an independent later eligible operation of that route if dropped from native work, work caused by a native operation, work shared by a native route or the shared peer-failure work), and its slot stays charged until destruction completes; in each peer-failure trial, whatever the value would release, zero destructor entries, value endings and heap releases occur in the shared work, exactly one destruction completes on the later eligible operation, and capacity credit returns exactly once at that completion. These trials stay distinct from the non-waiting service and refusal cells of <<case-sd7,SD7>>. | <<req-ssr-allocating-drop-waiting-admissible,Waiting serialized ownership cleanup remains admissible>>; <<req-ssr-allocating-drop-route-path,Waiting allocating-route lease drop follows declared policy>>
+| [[case-sd6]]SD6 | test | Setup: configure an allocating serialized route not requiring non-waiting release with a disclosed waiting route-specific cleanup path, and drop leases from both eligible contexts and native, native-caused or native-shared contexts while tracking slot charge; then, with no native route, no autonomous release service and no application polling, drop a lease in peer-death and separately peer-restart work shared solely with a heap-class-`none` serialized route, once with a value whose destruction releases heap storage and once with a zero-heap value, before invoking an independent later eligible operation of the allocating route (as in <<destruction-outcomes-and-external-code.adoc#case-dp3,DP3>> trial (2)). Expect: setup admits the route, each value is destroyed under the route's declared policy (on the drop path or on an independent later eligible operation of that route if dropped from native work, work caused by a native operation, work shared by a native route or the shared peer-failure work), and its slot stays charged until destruction completes; in each peer-failure trial, whatever the value would release, zero destructor entries, value endings and heap releases occur in the shared work, exactly one destructor entry and one destruction completion occur on the later eligible operation, and the final destructor entry count is `1`. The return of capacity is observed separately from that count, as in <<ownership-passing-and-no-replay.adoc#case-co7,CO7>>: destruction completion is confirmed first; the slot-ledger credit is published once, coinciding with or following that confirmation, and changes the ledger by exactly one slot; a free-capacity read made immediately after the destructor returns but before publication may still show the charged balance, and a read at or after publication shows the restored balance. These trials stay distinct from the non-waiting service and refusal cells of <<case-sd7,SD7>>. | <<req-ssr-allocating-drop-waiting-admissible,Waiting serialized ownership cleanup remains admissible>>; <<req-ssr-allocating-drop-route-path,Waiting allocating-route lease drop follows declared policy>>
 | [[case-sd7]]SD7 | test | Setup: on an allocating serialized route requiring non-waiting release, test five context-and-service matrix cells separately—both *with* an isolated autonomous release service present (and, for excluded contexts, an unisolatable service) and *without* one: (1) immediately proven non-waiting drop in an eligible context running inline (plus an eligibility control on peer-death/restart work shared solely with a heap-class-`none` serialized route where the proven non-waiting drop frees zero heap storage), (2) immediately proven non-waiting drop in an eligible context voluntarily deferred (when service is present), (3) immediately proven non-waiting drop in native-shared (excluded) work, (4) with no native route present, immediately proven non-waiting heap-releasing drop in peer-death and separately peer-restart work shared solely with a heap-class-`none` serialized route, and (5) possibly waiting drop in any context. Expect: with an isolated service present, (1) runs inline (zero heap releases in the shared peer-failure control), (2) submits voluntarily without waiting, and (3), (4), and (5) submit lock-free/non-waiting/panic-free to the autonomous service with zero value endings and zero heap releases in excluded work and single destruction once completed; with an unisolatable service, (3) and (4) refuse for failed cleanup isolation; without a service, (1) stays admitted with inline execution (no gratuitous refusal for missing service), whereas (3) and (4) refuse the composition at setup by name before taking ownership for lacking an eligible ending path (<<value-ending-and-single-destruction.adoc#req-ssr-ending-path-required,no eligible ending path>>) and (5) refuses at setup for unestablished release service (<<deferred-release-admission.adoc#req-ssr-release-service-refused,service refused>>). | <<req-ssr-allocating-drop-ends-value,Allocating-route lease drop ends owned value once>>; <<req-ssr-allocating-drop-ends-value-at-most-once,Allocating-route lease drop ends value at most once>>
 | [[case-sdr1]]SDR1 | heap-window | Setup: run two separate trials on a heap-class-none serialized route: (1) a pre-entry fixture check outside the measured window (or on a separate transport) attempting to configure a type outside its wire's heap-free claim, and (2) an armed runtime heap-window trial restricted exclusively to dropping leases of an admitted instrumented type with a destructor on an entered heap-class-none ordinary serialized route that does not require non-waiting release, on a drop path outside native work, work caused by a native operation and work shared by a native route. Expect: trial (1) refuses the unadmitted type at setup before entry; trial (2) runs only the admitted type's destructor on drop with zero heap allocations or deallocations in the measured runtime window. | <<req-ssr-heap-free-drop-admitted-destructor,Heap-free lease drop destroys only admitted types>>
-| [[case-sdr2]]SDR2 | test | Setup: configure an allocating serialized route not requiring non-waiting release, drop a lease whose destruction contends on a lock inside the policy-named allocation domain, and inspect the route report. Expect: destruction is permitted to wait inside that named allocation domain without error, and the route report explicitly states that lease-drop destruction can wait. | <<req-ssr-allocating-drop-may-wait,Allocating-route lease drop may wait in domain>>; <<req-ssr-allocating-drop-wait-reported,Route report states lease-drop waiting>>
+| [[case-sdr2]]SDR2 | test | Setup: configure an allocating serialized route not requiring non-waiting release, drop a lease whose destruction contends on a lock inside the policy-named allocation domain, and inspect the route report. Expect: destruction is permitted to wait inside that named allocation domain without error, and the route report explicitly states that lease-drop destruction can wait. | <<req-ssr-allocating-drop-may-wait,Allocating-route lease drop domain wait permission>>; <<req-ssr-allocating-drop-wait-reported,Route report states lease-drop waiting>>
 |===
-

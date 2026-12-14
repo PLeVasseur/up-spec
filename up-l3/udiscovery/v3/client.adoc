@@ -23,11 +23,11 @@ Both client APIs are declared in {discovery-proto-ref} and implemented by each u
 
 == Overview
 
-In <<client-api>>, _Client_ is the Language Library stub (for example, in `up-cpp` or `up-java`) that queries the local uDiscovery service over RPC.
+In <<client-api,Client APIs diagram>>, _Client_ is the Language Library stub (for example, in `up-cpp` or `up-java`) that queries the local uDiscovery service over RPC.
 The two APIs are independent: neither requires a prior call to the other.
 Unless stated otherwise, the worked examples on this page use illustrative vendor-range service types (`0x8123` and `0x8456`, within `0x8000`–`0xFFFE` per xref:../../../basics/name_number_registry.adoc[name and number registry]) and assume caller authorization and a completed search.
 
-.Client APIs (informative example)
+.Client APIs (see <<dsn-discovery-client-apis,client API implementation>>)
 [#client-api]
 [mermaid]
 ifdef::env-github[[source,mermaid]]
@@ -43,11 +43,17 @@ Note over Client: invoke method 1 at up://vehicle/8123/1/2/1
 
 Each Language Library implements the client-side stubs declared in {discovery-proto-ref} on top of `RpcClient`.
 
+[.rule-id]
+~<<dsn-discovery-client-apis,[dsn&#126;discovery-client-apis&#126;2]>>~
+
 [[dsn-discovery-client-apis]]
 [.specitem,oft-sid="dsn~discovery-client-apis~2",oft-title="Language Library implements uDiscovery client APIs",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
 Each xref:../../../languages.adoc[uProtocol Language Library] *MUST* implement the client-side APIs of {discovery-proto-ref}.
 --
+
+[.rule-id]
+~<<dsn-discovery-client-apis-rpc-client,[dsn&#126;discovery-client-apis-rpc-client&#126;1]>>~
 
 [[dsn-discovery-client-apis-rpc-client]]
 [.specitem,oft-sid="dsn~discovery-client-apis-rpc-client~1",oft-title="Language Library implements uDiscovery client APIs using RpcClient",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
@@ -55,24 +61,49 @@ Each xref:../../../languages.adoc[uProtocol Language Library] *MUST* implement t
 Each xref:../../../languages.adoc[uProtocol Language Library] *MUST* use the {up-l2-ref} `RpcClient` to implement the client-side APIs of {discovery-proto-ref} that `+dsn~discovery-client-apis~2+` requires.
 --
 
+[[udiscovery-client-deadline-exceeded]]
+*Shared `DeadlineExceeded` outcome (`FindServices()` and `GetServiceTopics()`):*
+For either client API, the stub returns `UCode.DeadlineExceeded` when the caller accepts a correlated service `DeadlineExceeded` error response at or before the call deadline `D` (derived from `UAttributes.ttl`), or when the call is still pending strictly after `D` or a required read of its deadline clock fails (a still-pending observation at exactly `D` ends nothing).
+Enforcement sits at the uDiscovery service (for a service error response accepted at or before `D`), or at the Language Library `RpcClient` locally (for a call still pending strictly after `D` or on a failed required deadline-clock read); no response first accepted after `D` terminates the call.
+Governing owners: xref:service.adoc#dsn-discovery-recursive-async-ttl-timeout[recursive lookup timeout], xref:service.adoc#dsn-discovery-query-visibility-filtering[stage-4 completion], xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-terminal-event[terminal event], and xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-timeout-deadline-exceeded[client deadline].
+
 [[udiscovery-findservices]]
 === FindServices()
 
-`FindServices()` locates service instances matching a search `UUri` by authority, instance ID, and major version.
-The service type (`ue_type_id`, the low 16 bits of `ue_id`) is concrete (`0xFFFF` is rejected), whereas the instance (`ue_instance_id`, the high 16 bits) accepts wildcard `0xFFFF` so one query can span instances.
+`FindServices()` locates deployed service instances matching a search `UUri` across all five `UUri` fields (`authority_name`, `ue_type_id`, `ue_instance_id`, `ue_version_major`, and `resource_id`), returning full concrete service instance URIs (each with `resource_id = 0`, the default service resource ID in xref:service.adoc#_terms[Fully Qualified Service URI]) in `FindServicesResponse.uris` (`UUriBatch`).
+A `UUri` carries `ue_type_id` (service type) and `ue_instance_id` (instance) as separate 16-bit unsigned fields (where `ue_id` appears in some interfaces and examples, it is a derived 32-bit convenience value packing `ue_instance_id` in the upper 16 bits and `ue_type_id` in the lower 16 bits, not a transmitted `UUri` field; see xref:../../../basics/name_number_registry.adoc[name and number registry]).
+In `FindServices()`, `ue_type_id` is concrete (the service rejects `0xFFFF`, <<dsn-discovery-findservices-mandatory-ue-id,mandatory service type>>), while `ue_instance_id` accepts wildcard `0xFFFF` so one query can span instances.
+Every valid `resource_id` (`0x0000`–`0xFFFF`) passes stage-1 `UUri` validation and is matched literally under xref:../../../basics/uri.adoc#pattern-matching[UUri pattern matching] against deployed service instance FQURIs carrying `resource_id = 0` (so `/0` and wildcard `/FFFF` match deployed service instances, whereas any concrete non-zero `resource_id` such as `/1` matches zero service instances and returns `UCode.NotFound` at stage 4).
 Lookup scope for `recursive` and `authority_name` is governed by xref:service.adoc#lookup-scope-by-request-input[uDiscovery lookup scope rules].
 
 Keep three rejection boundaries separate:
 
 . *Client-stub local checks (before RPC send):* the stub rejects an empty `UUri` (<<dsn-discovery-findservices-error-empty-uri,empty-URI rejection>>) and rejects `recursive == true` without exact `authority_name == "*"` (<<dsn-discovery-findservices-error-invalid-argument,FindServices stub invalid-argument check>>).
 . *General Language Library checked-operation validation (before RPC send):* checked `UUri` operations enforce the `UUri` invariants of xref:../../../basics/uri.adoc[uProtocol URI], including rejecting a non-empty `UUri` whose `ue_instance_id` is `0` (xref:../../../basics/uri.adoc#dsn-uri-entity-instance-id-reject[`ue_instance_id` range check]).
-. *Service-handler outcomes (propagated by the stub):* requests reaching the uDiscovery service handler (including wildcard `ue_type_id = 0xFFFF` or an invalid `UUri` sent directly without checked client helpers) are evaluated in strict validate -> authorize -> look up -> filter order under xref:service.adoc#dsn-discovery-query-evaluation-order[query evaluation order].
+. *Service-handler outcomes (propagated by the stub when committed by `RpcClient` at or before `D`):* requests reaching the uDiscovery service handler (including wildcard `ue_type_id = 0xFFFF` or an invalid `UUri` sent directly without checked client helpers) are evaluated in strict validate -> authorize -> look up -> merge and filter order under xref:service.adoc#dsn-discovery-query-evaluation-order[query evaluation order].
+
+[.rule-id]
+~<<dsn-discovery-findservices-mandatory-ue-id,[dsn&#126;discovery-findservices-mandatory-ue-id&#126;1]>>~
 
 [[dsn-discovery-findservices-mandatory-ue-id]]
 [.specitem,oft-sid="dsn~discovery-findservices-mandatory-ue-id~1",oft-title="FindServices rejects wildcard service type 0xFFFF",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When a caller invokes `FindServices()` with a search `UUri` whose service type part of `ue_id` (the `ue_type_id`) is the wildcard `0xFFFF`, the uDiscovery service *MUST* return `UCode.InvalidArgument`.
+When a caller invokes `FindServices()` with a search `UUri` whose `ue_type_id` (the 16-bit service type field, corresponding to the low 16 bits of the derived 32-bit `ue_id`) is the wildcard `0xFFFF`, the uDiscovery service *MUST* return `UCode.InvalidArgument`.
 --
+
+[.rule-id]
+~<<dsn-discovery-findservices-instance-uri-matching,[dsn&#126;discovery-findservices-instance-uri-matching&#126;2]>>~
+
+[[dsn-discovery-findservices-instance-uri-matching]]
+[.specitem,oft-sid="dsn~discovery-findservices-instance-uri-matching~2",oft-title="FindServices matches all five UUri fields against resource-zero service instance URIs",oft-needs="impl,utest",oft-tags="uDiscovery"]
+--
+When a caller invokes `FindServices()` with a valid `UUri` whose `ue_type_id` is concrete (not `0xFFFF`), on an admitted completed lookup that succeeds with `UCode.Ok` at stage 4 under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`], xref:service.adoc#dsn-discovery-recursive-merge-precedence[`+dsn~discovery-recursive-merge-precedence~3+`], and xref:service.adoc#dsn-discovery-query-visibility-filtering[`+dsn~discovery-query-visibility-filtering~2+`] after checking every winning match for visibility under xref:service.adoc#dsn-discovery-findservices-service-visibility-policy[`+dsn~discovery-findservices-service-visibility-policy~2+`] and any applicable representability checks, where at least one visible deployed service instance's canonical FQURI (`resource_id = 0`, one per instance regardless of how many topics it exposes) matches the search `UUri` across all five fields under xref:../../../basics/uri.adoc#pattern-matching[UUri pattern matching] (`resource_id` is `0` or wildcard `0xFFFF`), the uDiscovery service *MUST* return in `FindServicesResponse.uris` (`UUriBatch`) exactly one full concrete service instance `UUri` (`resource_id = 0`) per distinct visible matching service instance.
+--
+
+A valid search `UUri` carrying a concrete non-zero `resource_id` (such as `1`) matches zero resource-zero service instance FQURIs and therefore yields `UCode.NotFound` at stage 4 under the separate xref:service.adoc#dsn-discovery-findservices-error-notfound[service not-found selector] (<<findservices-examples,example use cases>>).
+
+[.rule-id]
+~<<dsn-discovery-findservices-error-empty-uri,[dsn&#126;discovery-findservices-error-empty-uri&#126;1]>>~
 
 [[dsn-discovery-findservices-error-empty-uri]]
 [.specitem,oft-sid="dsn~discovery-findservices-error-empty-uri~1",oft-title="FindServices client stub rejects empty UUri",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
@@ -80,25 +111,36 @@ When a caller invokes `FindServices()` with a search `UUri` whose service type p
 When invoking `FindServices()`, the uProtocol Language Library client stub *MUST* return `UCode.InvalidArgument` if the passed `UUri` is empty (absent/unset or an all-default zero-valued `UUri`, as distinct from a valid local URI with empty `authority_name` or a valid URI with `ue_type_id = 0x0000`).
 --
 
+[.rule-id]
+~<<dsn-discovery-findservices-error-invalid-argument,[dsn&#126;discovery-findservices-error-invalid-argument&#126;2]>>~
+
 [[dsn-discovery-findservices-error-invalid-argument]]
 [.specitem,oft-sid="dsn~discovery-findservices-error-invalid-argument~2",oft-title="FindServices client stub rejects recursive query without wildcard authority",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
 When invoking `FindServices()`, the uProtocol Language Library client stub *MUST* return `UCode.InvalidArgument` if `recursive==true` and the `authority_name` of the passed `UUri` is not the wildcard `+*+` (the xref:../../../basics/uri.adoc#pattern-matching[authority pattern predicate] compares for equality with `+*+`).
 --
 
+[.rule-id]
+~<<dsn-discovery-findservices-error-permission-denied,[dsn&#126;discovery-findservices-error-permission-denied&#126;4]>>~
+
 [[dsn-discovery-findservices-error-permission-denied]]
-[.specitem,oft-sid="dsn~discovery-findservices-error-permission-denied~3",oft-title="FindServices client stub propagates PermissionDenied from service",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
+[.specitem,oft-sid="dsn~discovery-findservices-error-permission-denied~4",oft-title="FindServices client stub propagates committed PermissionDenied from service",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
-When invoking `FindServices()`, the uProtocol Language Library client stub *MUST* return `UCode.PermissionDenied` when the uDiscovery service rejects the request with `UCode.PermissionDenied` under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`] (invocation denial or an all-restricted completed match set).
+When invoking `FindServices()`, if the underlying {up-l2-ref} `RpcClient` commits a correlated admitted terminal `UCode.PermissionDenied` error response from the uDiscovery service under xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-terminal-event[`+dsn~communication-layer-rpc-client-terminal-event~2+`] and xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-invoke-error[`+dsn~communication-layer-rpc-client-invoke-error~2+`] (accepted at or before the call deadline `D` with no earlier terminating event, whether from invocation denial or an all-restricted completed match set under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`]), the uProtocol Language Library client stub *MUST* return `UCode.PermissionDenied`.
 --
+
+[.rule-id]
+~<<dsn-discovery-client-findservices-error-notfound,[dsn&#126;discovery-client-findservices-error-notfound&#126;3]>>~
 
 [[dsn-discovery-client-findservices-error-notfound]]
-[.specitem,oft-sid="dsn~discovery-client-findservices-error-notfound~2",oft-title="FindServices client stub propagates NotFound from service",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
+[.specitem,oft-sid="dsn~discovery-client-findservices-error-notfound~3",oft-title="FindServices client stub propagates committed NotFound from service",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
-When invoking `FindServices()`, the uProtocol Language Library client stub *MUST* return `UCode.NotFound` when the uDiscovery service returns `UCode.NotFound` after an admitted completed search under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`] finds no matching service.
+When invoking `FindServices()`, if the underlying {up-l2-ref} `RpcClient` commits a correlated admitted terminal `UCode.NotFound` error response from the uDiscovery service under xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-terminal-event[`+dsn~communication-layer-rpc-client-terminal-event~2+`] and xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-invoke-error[`+dsn~communication-layer-rpc-client-invoke-error~2+`] (accepted at or before the call deadline `D` with no earlier terminating event, after an admitted completed search under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`] finds no matching service), the uProtocol Language Library client stub *MUST* return `UCode.NotFound`.
 --
 
-.FindServices() error outcomes and enforcement boundaries (informative navigation)
+The table below summarizes how each `FindServices()` error condition maps to its `UCode`, enforcement boundary, and governing rule.
+
+.FindServices() error outcomes and enforcement boundaries
 [cols="2,1,2,2",options="header"]
 |===
 | Condition or input | Status (`UCode`) | Enforcement point | Governing owner
@@ -123,23 +165,28 @@ When invoking `FindServices()`, the uProtocol Language Library client stub *MUST
 | uDiscovery service stage 1 (propagated by stub)
 | <<dsn-discovery-findservices-mandatory-ue-id,mandatory service type>>, xref:service.adoc#dsn-discovery-findservices-error-invalid[service invalid-URI check]
 
-| Caller not permitted to invoke the API (stage 2) or all matching entries across the completed scope are restricted (stage 4)
+| Caller not permitted to invoke the API (stage 2) or all matching entries across the completed scope are restricted (stage 4), and `RpcClient` commits that service error response at or before `D`
 | `PermissionDenied`
-| uDiscovery service (propagated by stub)
+| uDiscovery service (propagated by stub when committed by `RpcClient` at or before `D`)
 | xref:service.adoc#dsn-discovery-findservices-error-permission[service permission rule], <<dsn-discovery-findservices-error-permission-denied,FindServices stub permission propagation>>
 
-| Zero matching services across the admitted completed scope (stage 4)
+| Zero matching services across the admitted completed scope (stage 4, including a valid search URI carrying a concrete non-zero `resource_id` such as `/1`), and `RpcClient` commits that service error response at or before `D`
 | `NotFound`
-| uDiscovery service (propagated by stub)
-| xref:service.adoc#dsn-discovery-findservices-error-notfound[service not-found rule], <<dsn-discovery-client-findservices-error-notfound,FindServices stub not-found propagation>>
+| uDiscovery service (propagated by stub when committed by `RpcClient` at or before `D`)
+| xref:service.adoc#dsn-discovery-findservices-error-notfound[service not-found rule], <<dsn-discovery-findservices-instance-uri-matching,instance URI matching>>, <<dsn-discovery-client-findservices-error-notfound,FindServices stub not-found propagation>>
 
-| The caller accepts a correlated service `DeadlineExceeded` error response at or before the call deadline `D` (derived from `UAttributes.ttl`), or the call is still pending strictly after `D` or when a required read of its deadline clock fails (a still-pending observation at exactly `D` ends nothing)
+| Required service-level visibility policy unavailable for any winning service instance (stage 4, even when another winning instance's policy is available and visible)
+| `Unavailable` (`DeadlineExceeded` if the query timed out)
+| uDiscovery service stage 4 (propagated by stub when committed by `RpcClient` at or before `D`)
+| xref:service.adoc#dsn-discovery-findservices-service-visibility-policy[service visibility policy], xref:service.adoc#dsn-discovery-findservices-policy-unavailable-stop[policy-unavailable termination], xref:service.adoc#dsn-discovery-findservices-policy-unavailable-status[policy-unavailable status], xref:service.adoc#dsn-discovery-query-visibility-filtering[stage-4 visibility filtering]
+
+| `FindServices()` deadline `D` exceeded or service `DeadlineExceeded` accepted at or before `D`
 | `DeadlineExceeded`
-| uDiscovery service (for a service error response accepted at or before `D`), or Language Library `RpcClient` locally (for a call still pending strictly after `D` or on a failed required deadline-clock read); no response first accepted after `D` terminates the call
-| xref:service.adoc#dsn-discovery-recursive-async-ttl-timeout[recursive lookup timeout], xref:service.adoc#dsn-discovery-query-visibility-filtering[stage-4 completion], xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-terminal-event[terminal event], xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-timeout-deadline-exceeded[client deadline]
+| Service or local `RpcClient` (<<udiscovery-client-deadline-exceeded,shared client deadline outcome>>)
+| <<udiscovery-client-deadline-exceeded,Shared client deadline outcome>>
 |===
 
-.Empty-URI check versus full stub validity at `FindServices()` (informative)
+.Empty-URI check versus full stub validity at `FindServices()`
 [cols="2,1,2,2",options="header"]
 |===
 | Input `UUri` | Empty? | Empty-URI check (`<<dsn-discovery-findservices-error-empty-uri,empty-URI rejection>>`) | Combined stub outcome (showing `recursive` effect)
@@ -165,29 +212,43 @@ When invoking `FindServices()`, the uProtocol Language Library client stub *MUST
 | With `recursive = false` (or `up://*/0/FFFF/FF/0` with `recursive = true`): passes stub local checks and queries for uSubscription (`ue_type_id = 0x0000`). `up:/0/1/4/0` with `recursive = true` is rejected by <<dsn-discovery-findservices-error-invalid-argument,FindServices stub invalid-argument check>>.
 |===
 
-.Service type, instance wildcard, and mixed-visibility behavior in `FindServices()` (informative example)
+.Service type, instance wildcard, and mixed-visibility behavior in `FindServices()`
 ====
 Assumptions: the caller is authorized to invoke `FindServices()` and the search completes before its deadline.
 
 * *Concrete type, wildcard instance:* `FindServices(uri: up://*/8123/FFFF/FF/0, recursive: false)` is valid and returns all visible matching instances of vendor service `0x8123` known to the local uDiscovery instance (`recursive: true` searches along the branch up to the root).
-* *Mixed visibility:* suppose the completed search matches two instances of `0x8123`—`up://ecu1/8123/1/2/0` (visible to the caller) and `up://ecu2/8123/1/2/0` (restricted from the caller). The handler returns `UCode.Ok` containing only `[up://ecu1/8123/1/2/0]` and omits the restricted entry. If both entries were restricted, the handler would return `UCode.PermissionDenied`.
+* *Mixed visibility (all policies available):* suppose the completed search matches two instances of `0x8123`—`up://ecu1/8123/1/2/0` (visible to the caller) and `up://ecu2/8123/1/2/0` (restricted from the caller). Both winning instances have available service-level visibility policies, so stage 4 succeeds with `UCode.Ok` containing only `[up://ecu1/8123/1/2/0]` and omits the restricted entry. If both entries were restricted, the handler would return `UCode.PermissionDenied`.
+* *Mixed available and unavailable policies:* suppose the completed search matches `up://ecu1/8123/1/2/0` (available policy, visible to the caller) and `up://ecu2/8123/1/2/0` (required service-level visibility policy unavailable). Because not every winning match is assessable, stage 4 does not succeed with `UCode.Ok` and does not disclose `[up://ecu1/8123/1/2/0]`; instead the service immediately terminates the entire lookup with `UCode.Unavailable` while query time remains or `UCode.DeadlineExceeded` on timeout (xref:service.adoc#dsn-discovery-findservices-policy-unavailable-stop[policy-unavailable termination], xref:service.adoc#dsn-discovery-findservices-policy-unavailable-status[policy-unavailable status]).
 * *Wildcard type rejected:* `FindServices(uri: up://*/FFFF/1/FF/0, recursive: false)` fails stage-1 validation at the service with `UCode.InvalidArgument`.
 * *Valid service type zero:* `FindServices(uri: up://*/0/FFFF/FF/0, recursive: false)` is valid: `0x0000` identifies uSubscription, not an omitted field.
 ====
 
 ==== Example Use Cases
 
-.FindServices() search URIs assuming caller authorization and a completed search (informative)
+.FindServices() search URIs assuming caller authorization and a completed search
 ====
+Suppose the local uDiscovery instance knows one visible local instance `up://ecu1/8123/1/2/0` exposing two topics (`up://ecu1/8123/1/2/8000` and `up://ecu1/8123/1/2/8001`), plus a second visible instance `up://ecu2/8123/1/2/0`.
+
 [#findservices-examples, cols="2,1,3", options="header", width="95%"]
 |===
 | URI | `recursive` | Result (assuming authorization and completed search)
 
-| `up:/8123/FFFF/FF/0` | `false` | Visible local instances and versions of vendor service `0x8123`.
-| `up://*/8123/FFFF/FF/0` | `false` | Visible instances and versions of vendor service `0x8123` known to the local uDiscovery instance (no parent query).
-| `up://*/8456/FFFF/FF/0` | `true` | Visible instances and versions of vendor service `0x8456` across the local uDiscovery instance and its parent nodes up to the root.
-| `up://*/8123/1/2/0` | `false` | Visible `authority_name` entries for version `2`, instance `1` of vendor service `0x8123` known locally.
+| `up:/8123/FFFF/FF/0` | `false` | `FindServicesResponse.uris` (`UUriBatch`) of visible local-authority service instance URIs (each carrying `resource_id = 0`) for vendor service `0x8123`.
+| `up://*/8123/FFFF/FF/0` | `false` | `UUriBatch` of visible service instance URIs (`resource_id = 0`) for vendor service `0x8123` known locally (no parent query): `[up://ecu1/8123/1/2/0, up://ecu2/8123/1/2/0]` — exactly one entry for `ecu1` even though that instance exposes two topics (`0x8000` and `0x8001`).
+| `up://*/8123/FFFF/FF/FFFF` | `false` | Wildcard `resource_id = 0xFFFF` matches each deployed service instance FQURI (`resource_id = 0`) and returns the exact same `UUriBatch` of service instance URIs (`[up://ecu1/8123/1/2/0, up://ecu2/8123/1/2/0]`, never topic URIs).
+| `up://*/8123/FFFF/FF/1` | `false` | Concrete non-zero `resource_id = 1` passes stage-1 `UUri` validation, matches zero deployed service instance FQURIs (which carry `resource_id = 0`), and returns `UCode.NotFound` at stage 4.
+| `up://*/8456/FFFF/FF/0` | `true` | `UUriBatch` of visible service instance URIs (`resource_id = 0`) for vendor service `0x8456` across the local uDiscovery instance and its parent nodes up to the root.
+| `up://*/8123/1/2/0` | `false` | `UUriBatch` of full concrete service instance URIs (`resource_id = 0`) for each visible locally known authority hosting version `2`, instance `1` of vendor service `0x8123` (here `[up://ecu1/8123/1/2/0, up://ecu2/8123/1/2/0]`, not bare authority names).
 |===
+====
+
+.Handler error propagation versus `RpcClient` deadline commitment (applies to `FindServices()` and `GetServiceTopics()`)
+====
+Suppose a uDiscovery handler decides `UCode.PermissionDenied` (or `UCode.NotFound`) for an invoked call whose logical `RpcClient` deadline is `D`, and no earlier terminating event has occurred:
+
+* *Accepted at `t == D`:* the underlying `RpcClient` accepts the correlated admitted error response at exact deadline equality `D` and commits it (`UCode.PermissionDenied` or `UCode.NotFound`); the stub returns that exact service error code.
+* *Reply lost in transit:* no admitted terminal response is accepted by `D`; strictly after `D` (`t > D`), `RpcClient` commits `UCode.DeadlineExceeded` and the stub returns `UCode.DeadlineExceeded`.
+* *Reply first observed strictly after `D` (`t > D`):* `RpcClient` has already committed `UCode.DeadlineExceeded` as the single immutable terminal outcome; the late service error reply does not replace it and the stub returns `UCode.DeadlineExceeded`.
 ====
 
 [[udiscovery-getservicetopics]]
@@ -212,11 +273,17 @@ Unlike `FindServices()`, `GetServiceTopics()` defines no client-stub rejection f
 Setting `authority_name` to `+*+` with `recursive == false` stays local-only and never triggers parent queries.
 A child answers a read that it recognizes as its parent's data reconciliation local-only from its upward candidates, with no parent query, whatever the `recursive` flag (xref:service.adoc#dsn-discovery-reconciliation-snapshot-branch-winners[reconciliation returns upward winners]).
 
+[.rule-id]
+~<<dsn-discovery-getservicetopics-wildcard-support,[dsn&#126;discovery-getservicetopics-wildcard-support&#126;3]>>~
+
 [[dsn-discovery-getservicetopics-wildcard-support]]
 [.specitem,oft-sid="dsn~discovery-getservicetopics-wildcard-support~3",oft-title="GetServiceTopics returns one entry per visible matching topic across all five wildcard fields",oft-needs="impl,utest",oft-tags="uDiscovery"]
 --
-When a caller invokes `GetServiceTopics()` with a valid `UUri` containing one or more wildcards across `authority_name` (`+*+` by equality), `ue_type_id` (`0xFFFF`), `ue_instance_id` (`0xFFFF`), `ue_version_major` (`0xFF`), and/or `resource_id` (`0xFFFF`), on a successful completed lookup under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`] and xref:service.adoc#dsn-discovery-recursive-merge-precedence[`+dsn~discovery-recursive-merge-precedence~2+`] the uDiscovery service *MUST* return exactly one `ServiceTopicInfo` entry (`topic`, `UServiceTopic` descriptor, and `ttl`) per distinct matching concrete topic in the admitted lookup scope that the caller is authorized to view, testing `ue_type_id` and `ue_instance_id` independently and never treating `authority_name = "*"` with `recursive == false` as recursive.
+When a caller invokes `GetServiceTopics()` with a valid `UUri` containing one or more wildcards across `authority_name` (`+*+` by equality), `ue_type_id` (`0xFFFF`), `ue_instance_id` (`0xFFFF`), `ue_version_major` (`0xFF`), and/or `resource_id` (`0xFFFF`), on a successful completed lookup under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`] and xref:service.adoc#dsn-discovery-recursive-merge-precedence[`+dsn~discovery-recursive-merge-precedence~3+`] the uDiscovery service *MUST* return exactly one `ServiceTopicInfo` entry (`topic`, `UServiceTopic` descriptor, and `ttl`) per distinct matching concrete topic in the admitted lookup scope that the caller is authorized to view, testing `ue_type_id` and `ue_instance_id` independently and never treating `authority_name = "*"` with `recursive == false` as recursive.
 --
+
+[.rule-id]
+~<<dsn-discovery-getservicetopics-error-invalid-argument,[dsn&#126;discovery-getservicetopics-error-invalid-argument&#126;2]>>~
 
 [[dsn-discovery-getservicetopics-error-invalid-argument]]
 [.specitem,oft-sid="dsn~discovery-getservicetopics-error-invalid-argument~2",oft-title="GetServiceTopics client stub rejects invalid UUri",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
@@ -224,19 +291,27 @@ When a caller invokes `GetServiceTopics()` with a valid `UUri` containing one or
 When invoking `GetServiceTopics()`, the uProtocol Language Library client stub *MUST* return `UCode.InvalidArgument` if the URI passed in is not a valid xref:../../../basics/uri.adoc[uProtocol UUri].
 --
 
+[.rule-id]
+~<<dsn-discovery-getservicetopics-error-permission-denied,[dsn&#126;discovery-getservicetopics-error-permission-denied&#126;4]>>~
+
 [[dsn-discovery-getservicetopics-error-permission-denied]]
-[.specitem,oft-sid="dsn~discovery-getservicetopics-error-permission-denied~3",oft-title="GetServiceTopics client stub propagates PermissionDenied from service",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
+[.specitem,oft-sid="dsn~discovery-getservicetopics-error-permission-denied~4",oft-title="GetServiceTopics client stub propagates committed PermissionDenied from service",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
-When invoking `GetServiceTopics()`, the uProtocol Language Library client stub *MUST* return `UCode.PermissionDenied` when the uDiscovery service rejects the request with `UCode.PermissionDenied` under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`] (invocation denial or an all-restricted completed match set).
+When invoking `GetServiceTopics()`, if the underlying {up-l2-ref} `RpcClient` commits a correlated admitted terminal `UCode.PermissionDenied` error response from the uDiscovery service under xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-terminal-event[`+dsn~communication-layer-rpc-client-terminal-event~2+`] and xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-invoke-error[`+dsn~communication-layer-rpc-client-invoke-error~2+`] (accepted at or before the call deadline `D` with no earlier terminating event, whether from invocation denial or an all-restricted completed match set under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`]), the uProtocol Language Library client stub *MUST* return `UCode.PermissionDenied`.
 --
+
+[.rule-id]
+~<<dsn-discovery-client-getservicetopics-error-notfound,[dsn&#126;discovery-client-getservicetopics-error-notfound&#126;3]>>~
 
 [[dsn-discovery-client-getservicetopics-error-notfound]]
-[.specitem,oft-sid="dsn~discovery-client-getservicetopics-error-notfound~2",oft-title="GetServiceTopics client stub propagates NotFound from service",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
+[.specitem,oft-sid="dsn~discovery-client-getservicetopics-error-notfound~3",oft-title="GetServiceTopics client stub propagates committed NotFound from service",oft-needs="impl,utest",oft-tags="LanguageLibrary,uDiscovery"]
 --
-When invoking `GetServiceTopics()`, the uProtocol Language Library client stub *MUST* return `UCode.NotFound` when the uDiscovery service returns `UCode.NotFound` after an admitted completed search under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`] finds no matching topic.
+When invoking `GetServiceTopics()`, if the underlying {up-l2-ref} `RpcClient` commits a correlated admitted terminal `UCode.NotFound` error response from the uDiscovery service under xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-terminal-event[`+dsn~communication-layer-rpc-client-terminal-event~2+`] and xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-invoke-error[`+dsn~communication-layer-rpc-client-invoke-error~2+`] (accepted at or before the call deadline `D` with no earlier terminating event, after an admitted completed search under xref:service.adoc#dsn-discovery-query-evaluation-order[`+dsn~discovery-query-evaluation-order~2+`] finds no matching topic), the uProtocol Language Library client stub *MUST* return `UCode.NotFound`.
 --
 
-.GetServiceTopics() error outcomes and enforcement boundaries (informative navigation)
+The table below summarizes how each `GetServiceTopics()` error condition maps to its `UCode`, enforcement boundary, and governing rule.
+
+.GetServiceTopics() error outcomes and enforcement boundaries
 [cols="2,1,2,2",options="header"]
 |===
 | Condition or input | Status (`UCode`) | Enforcement point | Governing owner
@@ -246,14 +321,14 @@ When invoking `GetServiceTopics()`, the uProtocol Language Library client stub *
 | Language Library client stub (local, before send) and uDiscovery service stage 1
 | <<dsn-discovery-getservicetopics-error-invalid-argument,GetServiceTopics stub invalid-URI check>>, xref:../../../basics/uri.adoc#dsn-uri-entity-instance-id-reject[`ue_instance_id` range], xref:service.adoc#dsn-discovery-getservicetopics-error-invalid[service invalid-URI check]
 
-| Caller not permitted to invoke the API (stage 2) or all matching topics across the completed scope are restricted (stage 4)
+| Caller not permitted to invoke the API (stage 2) or all matching topics across the completed scope are restricted (stage 4), and `RpcClient` commits that service error response at or before `D`
 | `PermissionDenied`
-| uDiscovery service (propagated by stub)
+| uDiscovery service (propagated by stub when committed by `RpcClient` at or before `D`)
 | xref:service.adoc#dsn-discovery-getservicetopics-error-permission[service permission rule], <<dsn-discovery-getservicetopics-error-permission-denied,GetServiceTopics stub permission propagation>>
 
-| Zero matching topics across the admitted completed scope (stage 4)
+| Zero matching topics across the admitted completed scope (stage 4), and `RpcClient` commits that service error response at or before `D`
 | `NotFound`
-| uDiscovery service (propagated by stub)
+| uDiscovery service (propagated by stub when committed by `RpcClient` at or before `D`)
 | xref:service.adoc#dsn-discovery-getservicetopics-error-notfound[service not-found rule], <<dsn-discovery-client-getservicetopics-error-notfound,GetServiceTopics stub not-found propagation>>
 
 | A visible finite-lifetime winning topic with less than one whole second of remaining validity that cannot be refreshed within the call budget (stage 4)
@@ -261,13 +336,13 @@ When invoking `GetServiceTopics()`, the uProtocol Language Library client stub *
 | uDiscovery service stage 4 (propagated by stub)
 | xref:service.adoc#dsn-discovery-query-visibility-filtering[stage-4 visibility filtering], xref:service.adoc#dsn-discovery-cached-entry-no-zero-ttl-reexport[no zero `ttl` re-export]
 
-| The caller accepts a correlated service `DeadlineExceeded` error response at or before the call deadline `D` (derived from `UAttributes.ttl`), or the call is still pending strictly after `D` or when a required read of its deadline clock fails (a still-pending observation at exactly `D` ends nothing)
+| `GetServiceTopics()` deadline `D` exceeded or service `DeadlineExceeded` accepted at or before `D`
 | `DeadlineExceeded`
-| uDiscovery service (for a service error response accepted at or before `D`), or Language Library `RpcClient` locally (for a call still pending strictly after `D` or on a failed required deadline-clock read); no response first accepted after `D` terminates the call
-| xref:service.adoc#dsn-discovery-recursive-async-ttl-timeout[recursive lookup timeout], xref:service.adoc#dsn-discovery-query-visibility-filtering[stage-4 completion], xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-terminal-event[terminal event], xref:../../../up-l2/api.adoc#dsn-communication-layer-rpc-client-timeout-deadline-exceeded[client deadline]
+| Service or local `RpcClient` (<<udiscovery-client-deadline-exceeded,shared client deadline outcome>>)
+| <<udiscovery-client-deadline-exceeded,Shared client deadline outcome>>
 |===
 
-.A concrete `GetServiceTopics()` response (informative example)
+.A concrete `GetServiceTopics()` response
 ====
 Assumptions: the caller is authorized and the local lookup completes.
 
@@ -277,7 +352,7 @@ Response `topics`: one `ServiceTopicInfo` with `topic = up:/8123/1/2/8000`, `inf
 
 ==== Example Use Cases
 
-.GetServiceTopics() URIs assuming caller authorization, a completed search and representable winners (informative)
+.GetServiceTopics() URIs assuming caller authorization, a completed search and representable winners
 ====
 [#getservicetopics-examples, cols="2,1,3", options="header", width="95%"]
 |===
