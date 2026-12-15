@@ -1,0 +1,609 @@
+= iceoryx2 port degradation and corrupted connections
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Without a binding-owned handler, iceoryx2 `0.9.3` emits only a warning through its default logger on failed data-connection setups and corrupted connections and can return no error to the caller.
+To prevent silent degradation, the iceoryx2 binding installs its own degradation handler on every port at setup and pairs callback-less event ports with a declared detection mechanism.
+On receive routes, failed subscriber data-connection setups are reported to the element as receive failures without replacing owed arrival reports.
+On send routes, failed publisher data-connection setups are counted once per failed attempt on the sending route, and corrupted retained recipient connections emit keyed `+corrupted_connection+` events without repeating partial sends or fabricating sample loss.
+
+Part of xref:README.adoc[iceoryx2 binding requirements].
+
+[[sec-iox2-degradation-and-corruption]]
+== Port degradation handling and corrupted connections
+
+.Degradation and corrupted-connection handling by port and fault kind
+[cols="2,2,4,3",options="header"]
+|===
+| Fault condition | Detection mechanism | Binding action and accounting | Rules
+
+| Port degradation on publisher or subscriber
+| Attached iceoryx2 degradation callback
+| Install a binding-owned handler on every port at setup, attach it to every offered callback, and apply the configured degradation policy through it.
+| <<req-ssr-binding-iceoryx2-degradation-handler,per-port handler>>; <<req-ssr-binding-iceoryx2-policy-through-handler,policy via handler>>; <<req-ssr-binding-iceoryx2-handler-attached,callback attached>>
+
+| Failed connection setup on a callback-less port (such as event ports)
+| Declared non-callback detection mechanism
+| Detect every failed connection setup by the declared means and deliver its failure report to the port's degradation handler.
+| <<req-ssr-binding-iceoryx2-failures-learned,non-callback detection>>; <<req-ssr-binding-iceoryx2-failure-means-declared,means declared>>; <<req-ssr-binding-iceoryx2-failure-delivered-to-handler,delivered to handler>>
+
+| Failed subscriber data-connection setup on a receive route
+| Subscriber degradation handler
+| Report the failed connection to the element as a receive failure, unconditionally (whether or not iceoryx2 returns an error); that failure report replaces no arrival report that the route's declared arrival-reporting capability owes for frames from still-connected publishers (none is owed where the route declares reporting unavailable), and notifications from the disconnected publisher are not arrival evidence.
+| <<req-ssr-binding-iceoryx2-receive-setup-failure,subscriber setup receive failure>>
+
+| Failed publisher data-connection setup on a send route
+| Publisher degradation handler
+| Count each failed setup exactly once (counting is mandatory, and a repeated observation of the same failure adds nothing) on the sending route under a counter naming the cause.
+| <<req-ssr-binding-iceoryx2-send-setup-failure,failure counted>>; <<req-ssr-binding-iceoryx2-send-setup-failure-once,counted once>>; <<req-ssr-binding-iceoryx2-send-setup-failure-on-route,on sending route>>; <<req-ssr-binding-iceoryx2-send-setup-failure-cause,cause named>>
+
+| Send finding a retained recipient connection corrupted
+| Publisher degradation handler
+| Apply configured degradation policy; emit exactly one `+corrupted_connection+` event per observed `(send, recipient, generation)` key on the sending route (changing generation on reconnect, emitting again on later sends; the element excludes it from `+receive_failed+`); keep reached recipients' results without repeating the send; count no sample loss without separate evidence.
+| <<req-ssr-binding-iceoryx2-corruption-policy,policy>>; <<req-ssr-binding-iceoryx2-corruption-event,event>>; <<req-ssr-binding-iceoryx2-corruption-event-on-sending-route,sending route>>; <<req-ssr-binding-iceoryx2-corruption-event-key,event key>>; <<req-ssr-binding-iceoryx2-connection-generation-changes,generation change>>; <<req-ssr-binding-iceoryx2-corruption-event-per-send,per-send event>>; <<req-ssr-binding-iceoryx2-corruption-not-receive-failed,element excludes receive_failed>>; <<req-ssr-binding-iceoryx2-corruption-event-once-per-key,once per key>>; <<req-ssr-binding-iceoryx2-partial-result-kept,partial result kept>>; <<req-ssr-binding-iceoryx2-partial-not-repeated,never repeated>>; <<req-ssr-binding-iceoryx2-omitted-not-lost,no fabricated loss>>
+|===
+
+.Partial send over a corrupted connection
+====
+A publisher on sending route `R_send` has three recipients: `R1` (healthy), `R2` (corrupted at connection generation `G = 3`), and `R3` (healthy).
+
+. During send operation `S1`, iceoryx2 delivers to `R1` and `R3` and invokes the degradation handler for `R2` (even twice within `S1`).
+. The binding applies its configured degradation policy to `R2`, emits exactly one `+corrupted_connection+` event keyed by `(S1, R2, 3)` on `R_send`, keeps the delivery result for `R1` and `R3`, never repeats `S1`, and records zero sample loss for `R2` unless separate observation of `R2` or its queue proves loss.
+. On the next send `S2`, `R2` is still at generation `3` and iceoryx2 again invokes the degradation handler for `R2` during `S2`, so `S2` itself observes the corruption; the binding emits a new event keyed by `(S2, R2, 3)`. An unchanged generation alone causes no event: had `S2` reached `R2` without its handler being invoked for `R2` (no observation of corruption in `S2`), this rule would emit no `+corrupted_connection+` event for `R2` in `S2`.
+. If `R2` reconnects later, its connection generation changes to a value different from `3` (for example `4`; only the change is required, not any particular arithmetic).
+====
+
+=== Handler installation and non-callback ports
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-degradation-handler,[req&#126;ssr-binding-iceoryx2-degradation-handler&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-degradation-handler]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-degradation-handler~1",oft-title="On iceoryx2, each port has a degradation handler",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* install, at setup, a degradation handler of its own for each port that it creates.
+How the configured degradation policy is applied through that handler, and how failures reach it, is stated in <<req-ssr-binding-iceoryx2-policy-through-handler,Binding applies degradation policy through its own handler>>, <<req-ssr-binding-iceoryx2-handler-attached,Binding attaches handler to every degradation callback>>, <<req-ssr-binding-iceoryx2-failures-learned,Binding detects failed connection setups without callback>>, <<req-ssr-binding-iceoryx2-failure-means-declared,Binding declares non-callback connection-failure detection means>> and <<req-ssr-binding-iceoryx2-failure-delivered-to-handler,Binding delivers failed connection setup reports to handler>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dg1,DG1>>)
+
+*Rationale.*
+With no handler of the binding's own, iceoryx2 0.9.3 logs a data connection that cannot be set up, and a corrupted one, and goes on, so the binding installs its own on each port where iceoryx2 offers one, its publishers and subscribers, to learn of both; iceoryx2 offers none on the ports of an event service, where the binding needs another means (source: the code of iceoryx2, release 0.9.3, https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/mod.rs#L133-L200[`+iceoryx2/src/port/mod.rs+`, lines 133 to 200], where the handler, its causes and its actions are defined; https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/service/port_factory/publisher.rs#L157-L175[`+iceoryx2/src/service/port_factory/publisher.rs+`, lines 157 to 175] and https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/service/port_factory/publisher.rs#L214-L220[lines 214 to 220], and https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/service/port_factory/subscriber.rs#L97-L119[`+iceoryx2/src/service/port_factory/subscriber.rs+`, lines 97 to 119], where a publisher's and a subscriber's default handler only warns and where a port is given its own).
+A connection that could not be set up is tried again only when the port next updates its connections, and a port does that only when the other side's list has changed: a subscriber when the service's publisher list has changed, a publisher when its subscriber list has changed (source: the code of iceoryx2, release 0.9.3, https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/subscriber.rs#L417-L434[`+iceoryx2/src/port/subscriber.rs+`, lines 417 to 434]; https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/publisher.rs#L254-L269[`+iceoryx2/src/port/publisher.rs+`, lines 254 to 269]; https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/details/receiver.rs#L607-L638[`+iceoryx2/src/port/details/receiver.rs+`, lines 607 to 638], where a subscriber's failed connection goes to its handler; https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/details/sender.rs#L540-L595[`+iceoryx2/src/port/details/sender.rs+`, lines 540 to 595], where a publisher's does).
+While a subscriber's connection to one publisher is missing, a notification of that publisher's send is followed by no frame in the queue, so that notification is no evidence of an arrival, while frames of the route's other publishers still arrive and keep any arrival report that the route's declared arrival-reporting capability owes them; the counted receive failure tells the application that one publisher's frames do not reach the route.
+
+A send that finds one recipient's connection corrupted still reaches its other recipients, and iceoryx2 keeps the corrupted connection (source: the code of iceoryx2, release 0.9.3, https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/details/sender.rs#L282-L318[`+iceoryx2/src/port/details/sender.rs+`, lines 282 to 318], where a corrupted connection goes to the handler, and https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/details/sender.rs#L369-L412[lines 369 to 412], where a send goes on to the other recipients).
+So repeating the send would deliver the frame twice to the recipients that it reached, and the sender does not observe the queue of the recipient that it left out.
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-policy-through-handler,[req&#126;ssr-binding-iceoryx2-policy-through-handler&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-policy-through-handler]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-policy-through-handler~1",oft-title="On iceoryx2, the binding applies its configured degradation policy through its own handler",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* apply its configured degradation policy through the <<req-ssr-binding-iceoryx2-degradation-handler,degradation handler installed for that port>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dg2,DG2>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-handler-attached,[req&#126;ssr-binding-iceoryx2-handler-attached&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-handler-attached]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-handler-attached~1",oft-title="On iceoryx2, the binding attaches its handler to each degradation callback that iceoryx2 offers",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+Where iceoryx2 offers a degradation callback for a kind of port, the iceoryx2 binding *MUST* attach to it the <<req-ssr-binding-iceoryx2-degradation-handler,degradation handler installed for that port>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dg1,DG1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-failures-learned,[req&#126;ssr-binding-iceoryx2-failures-learned&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-failures-learned]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-failures-learned~1",oft-title="On a kind of port for which iceoryx2 offers no degradation callback, the binding learns each connection that cannot be set up by a means other than a degradation callback",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a kind of port on which iceoryx2 offers no degradation callback, the iceoryx2 binding *MUST* learn, by a means other than a degradation callback, of each connection that cannot be set up.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dg3,DG3>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-failure-means-declared,[req&#126;ssr-binding-iceoryx2-failure-means-declared&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-failure-means-declared]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-failure-means-declared~1",oft-title="On a kind of port for which iceoryx2 offers no degradation callback, the binding declares the means by which it learns each connection that cannot be set up",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a kind of port on which iceoryx2 offers no degradation callback, the iceoryx2 binding *MUST* declare the means, other than a degradation callback, by which it learns of each connection that cannot be set up, as <<req-ssr-binding-iceoryx2-failures-learned,Binding detects failed connection setups without callback>> requires it to learn.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dg4,DG4>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-failure-delivered-to-handler,[req&#126;ssr-binding-iceoryx2-failure-delivered-to-handler&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-failure-delivered-to-handler]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-failure-delivered-to-handler~1",oft-title="On a kind of port for which iceoryx2 offers no degradation callback, the binding delivers the failure of each connection that cannot be set up to its handler",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a kind of port on which iceoryx2 offers no degradation callback, the iceoryx2 binding *MUST* deliver the failure of each connection that cannot be set up, of which it learns as <<req-ssr-binding-iceoryx2-failures-learned,Binding detects failed connection setups without callback>> states, to the <<req-ssr-binding-iceoryx2-degradation-handler,degradation handler installed for that port>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dg5,DG5>>)
+
+=== Subscriber and publisher setup failures
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-receive-setup-failure,[req&#126;ssr-binding-iceoryx2-receive-setup-failure&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-receive-setup-failure]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-receive-setup-failure~1",oft-title="On iceoryx2, each data connection that a receive route's subscriber could not set up is reported to the element as a receive failure",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A receive route whose data connection could not be set up.*
+The iceoryx2 binding *MUST* report to the element, as a receive failure, each data connection that a receive route's subscriber could not set up, whether or not iceoryx2 returns an error for it; this specializes xref:../interface/arrivals-failures-and-responses.adoc#req-ssr-binding-receive-failures-reported[binding reports pull-route read and connection failures], xref:../interface/arrivals-failures-and-responses.adoc#req-ssr-binding-receive-failure-report-channel[binding reports failures through receive-failure channel] and xref:../interface/arrivals-failures-and-responses.adoc#req-ssr-binding-receive-failure-not-arrival[binding never reports receive failures as arrivals], "Failed reads", which hold beside it, and the element counts the report as xref:../../route-observation/loss-counting-and-reports.adoc#req-ssr-receive-failed-counted[pull receive failures are counted in receive_failed], xref:../../route-observation/loss-counting-and-reports.adoc#req-ssr-receive-failed-counted-once[pull receive failures are counted at most once], xref:../../route-observation/loss-counting-and-reports.adoc#req-ssr-receive-failure-not-counted-elsewhere[pull receive failures use no other counter cause] and xref:../../route-observation/loss-counting-and-reports.adoc#req-ssr-receive-failure-not-reported-elsewhere[pull receive failures are reported only as such] state under "Pull bindings".
+That report replaces no arrival report: <<activation-and-arrival-reporting.adoc#req-ssr-binding-iceoryx2-arrival-reports,Receive arrivals reported within declared arrival latency>> and <<activation-and-arrival-reporting.adoc#req-ssr-binding-iceoryx2-arrival-observations,Receive thread uses queue-entry or overflow arrival evidence>> hold while the connection is missing, and a notification of the publisher whose connection is missing is no evidence of an arrival.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg6,DG6>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-send-setup-failure,[req&#126;ssr-binding-iceoryx2-send-setup-failure&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-send-setup-failure]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-send-setup-failure~1",oft-title="On iceoryx2, each failure of a send route's publisher to set up a data connection to a subscriber is counted",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send route whose data connection could not be set up.*
+The iceoryx2 binding *MUST* count each failure of a send route's publisher to set up a data connection to a subscriber.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg7,DG7>>, <<case-dg-sat,DG-Sat>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-send-setup-failure-once,[req&#126;ssr-binding-iceoryx2-send-setup-failure-once&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-send-setup-failure-once]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-send-setup-failure-once~1",oft-title="On iceoryx2, each failure of a send route's publisher to set up a data connection to a subscriber is counted at most once",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send route whose data connection could not be set up.*
+The iceoryx2 binding *MUST* count each failure of a send route's publisher to set up a data connection to a subscriber at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg8,DG8>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-send-setup-failure-on-route,[req&#126;ssr-binding-iceoryx2-send-setup-failure-on-route&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-send-setup-failure-on-route]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-send-setup-failure-on-route~1",oft-title="On iceoryx2, each failure of a send route's publisher to set up a data connection to a subscriber is counted on that route",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send route whose data connection could not be set up.*
+Each count that the iceoryx2 binding makes of a failure of a send route's publisher to set up a data connection to a subscriber *MUST* be made on that sending route.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg9,DG9>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-send-setup-failure-cause,[req&#126;ssr-binding-iceoryx2-send-setup-failure-cause&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-send-setup-failure-cause]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-send-setup-failure-cause~1",oft-title="On iceoryx2, each failure of a send route's publisher to set up a data connection to a subscriber is counted under a counter that names its cause",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send route whose data connection could not be set up.*
+Each count that the iceoryx2 binding makes of a failure of a send route's publisher to set up a data connection to a subscriber *MUST* be made under a counter that names the cause of that failure.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg10,DG10>>)
+
+=== Corrupted connections and partial sends
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-corruption-policy,[req&#126;ssr-binding-iceoryx2-corruption-policy&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-corruption-policy]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-corruption-policy~1",oft-title="On iceoryx2, a send that finds a recipient's connection corrupted applies the configured degradation policy to that connection",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+When a send operation finds its retained connection to a recipient corrupted, the iceoryx2 binding *MUST* apply the configured degradation policy to it.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg11,DG11>>)
+Refines:: xref:../../../../../../up-l1/bindings/route-events.adoc#req-binding-iceoryx2-corrupt-recipient-policy[Corrupted connection degradation policy]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-corruption-event,[req&#126;ssr-binding-iceoryx2-corruption-event&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-corruption-event]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-corruption-event~1",oft-title="On iceoryx2, a send operation that finds a recipient's connection corrupted emits a `corrupted_connection` event",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+When a send operation finds its retained connection to a recipient corrupted, the iceoryx2 binding *MUST* emit a `+corrupted_connection+` event.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg12,DG12>>, <<case-dg17,DG17>>, <<case-dg21,DG21>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-corruption-event-on-sending-route,[req&#126;ssr-binding-iceoryx2-corruption-event-on-sending-route&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-corruption-event-on-sending-route]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-corruption-event-on-sending-route~1",oft-title="On iceoryx2, the `corrupted_connection` event that a send operation's corrupted connection gives is emitted on the sending route",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+When a send operation finds its retained connection to a recipient corrupted, and the iceoryx2 binding emits the `+corrupted_connection+` event that <<req-ssr-binding-iceoryx2-corruption-event,Corrupted recipient connection emits corrupted_connection event>> requires, it *MUST* emit that event on the sending route.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg13,DG13>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-corruption-event-key,[req&#126;ssr-binding-iceoryx2-corruption-event-key&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-corruption-event-key]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-corruption-event-key~1",oft-title="On iceoryx2, a `corrupted_connection` event is keyed by the send operation, the recipient and the connection's generation",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+When a send operation finds its retained connection to a recipient corrupted, and the iceoryx2 binding emits the `+corrupted_connection+` event that <<req-ssr-binding-iceoryx2-corruption-event,Corrupted recipient connection emits corrupted_connection event>> requires, the iceoryx2 binding *MUST* key that event by the send operation, the recipient and the generation of the connection.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg14,DG14>>, <<case-dg21,DG21>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-connection-generation-changes,[req&#126;ssr-binding-iceoryx2-connection-generation-changes&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-connection-generation-changes]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-connection-generation-changes~1",oft-title="On iceoryx2, a connection's generation changes each time the connection to a recipient is set up again",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+The iceoryx2 binding *MUST* change a connection's generation each time the connection to a recipient is set up again.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dgg1,DGG1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-corruption-event-per-send,[req&#126;ssr-binding-iceoryx2-corruption-event-per-send&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-corruption-event-per-send]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-corruption-event-per-send~1",oft-title="On iceoryx2, a later send operation that finds the same connection corrupted emits another `corrupted_connection` event",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+When a later send operation finds the same retained connection to a recipient corrupted, the iceoryx2 binding *MUST* emit another `+corrupted_connection+` event, also where the connection's generation has not changed.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg14,DG14>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-corruption-not-receive-failed,[req&#126;ssr-binding-iceoryx2-corruption-not-receive-failed&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-corruption-not-receive-failed]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-corruption-not-receive-failed~1",oft-title="On iceoryx2, a `corrupted_connection` event is not counted in `receive_failed`",oft-needs="uman",oft-tags="SafetyIceoryx2"]
+--
+*Role: Attribution-only cross-reference pointer (adds no separate duty).*
+
+*A send that finds a connection corrupted.*
+Attribution-only pointer: exclusion of the `+corrupted_connection+` event (emitted under <<req-ssr-binding-iceoryx2-corruption-event,Corrupted recipient connection emits corrupted_connection event>>) from `+receive_failed+` is governed by the element's duty in xref:../../route-observation/loss-counting-and-reports.adoc#req-ssr-send-fault-not-receive-failed[sending-side connection faults are not counted as receive_failed]. This item adds no duty on the iceoryx2 binding.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: none (attribution-only pointer; duty owned by the element in xref:../../route-observation/loss-counting-and-reports.adoc#req-ssr-send-fault-not-receive-failed[sending-side connection faults are not counted as receive_failed])
+Verification:: review (<<case-dg16,DG16>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-corruption-event-once-per-key,[req&#126;ssr-binding-iceoryx2-corruption-event-once-per-key&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-corruption-event-once-per-key]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-corruption-event-once-per-key~1",oft-title="On iceoryx2, at most one `corrupted_connection` event is emitted for one key, however often the send operation observes the corruption",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+When a send operation finds its retained connection to a recipient corrupted, the iceoryx2 binding *MUST* emit at most one `+corrupted_connection+` event for one key of <<req-ssr-binding-iceoryx2-corruption-event-key,corrupted_connection event keyed by send, recipient, generation>>, <<req-ssr-binding-iceoryx2-connection-generation-changes,Connection generation changes on each recipient reconnect>> and <<req-ssr-binding-iceoryx2-corruption-event-per-send,Later corrupted send emits new corrupted_connection event>>, however often the operation observes the corruption.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg17,DG17>>, <<case-dg21,DG21>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-partial-result-kept,[req&#126;ssr-binding-iceoryx2-partial-result-kept&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-partial-result-kept]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-partial-result-kept~1",oft-title="On iceoryx2, a send operation that finds a recipient's connection corrupted keeps its result for the recipients that it reached",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+The iceoryx2 binding *MUST* keep the result of a send operation that finds a recipient's connection corrupted for the recipients that it reached.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg18,DG18>>)
+Refines:: xref:../../../../../../up-l1/bindings/route-events.adoc#req-binding-iceoryx2-partial-result-preserved[Delivery results despite connection corruption]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-partial-not-repeated,[req&#126;ssr-binding-iceoryx2-partial-not-repeated&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-partial-not-repeated]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-partial-not-repeated~1",oft-title="On iceoryx2, a send operation that reached some of its recipients is not repeated",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+The iceoryx2 binding *MUST NOT* repeat a send operation that reached some of its recipients.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg19,DG19>>, <<case-dg21,DG21>>)
+Refines:: xref:../../../../../../up-l1/bindings/route-events.adoc#req-binding-iceoryx2-partial-send-no-replay[Retransmission ban after partial delivery]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-omitted-not-lost,[req&#126;ssr-binding-iceoryx2-omitted-not-lost&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-omitted-not-lost]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-omitted-not-lost~1",oft-title="On iceoryx2, a recipient that a send left out on a corrupted connection is classified as a sample loss only where a separate observation establishes the loss",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A send that finds a connection corrupted.*
+When a send operation skips a recipient because its retained connection is corrupted, the iceoryx2 binding *MUST NOT* classify the skipped sample as lost unless a separate observation of that recipient or of its queue establishes the loss.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-dg20,DG20>>)
+Refines:: xref:../../../../../../up-l1/bindings/route-events.adoc#req-binding-iceoryx2-skipped-loss-evidence[Loss evidence for skipped recipients]
+
+[[sec-iox2-degradation-and-corruption-verification]]
+=== Verification cases
+
+*Shared fixtures for degradation and corruption checks:*
+
+* *Fixture DG-NoCallback:* On each port kind for which iceoryx2 offers no degradation callback (notifier and listener ports), inject a connection-setup failure.
+* *Fixture DG-SendSetup:* On a send route, record the sending route's setup-failure counter as baseline `C0` before any injection, chosen so that `C0` plus every increment expected by the running case stays below the counter's saturation value (`2^32 - 1` for a fault counter, per xref:../../route-observation/loss-counting-and-reports.adoc#req-ssr-fault-counter-saturates[a fault counter saturates at 2^32 − 1]); then inject a publisher data-connection setup failure to a subscriber while monitoring per-route counters. Saturated-counter behavior is not exercised by DG7–DG10; it is verified only by the separate control <<case-dg-sat,DG-Sat>>.
+* *Fixture DG-Corrupted:* On a multi-recipient send route with healthy recipients `R1` and `R3` and corrupted recipient `R2`, execute send operations while monitoring emitted events, recipient deliveries, and loss counters.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-dg1]]DG1
+| test
+a|
+* *Stimulus:* Complete setup for publisher, subscriber, notifier, and listener ports.
+* *Expected observation:* Every created port has a binding-owned degradation handler installed, attached to every degradation callback that iceoryx2 offers (publishers and subscribers).
+a|
+* <<req-ssr-binding-iceoryx2-degradation-handler,On iceoryx2, each port has a degradation handler>>
+* <<req-ssr-binding-iceoryx2-handler-attached,Binding attaches handler to every degradation callback>>
+
+| [[case-dg2]]DG2
+| test
+a|
+* *Stimulus:* Trigger connection degradation on both callback-bearing ports (publisher and subscriber) and callback-less ports (Fixture DG-NoCallback).
+* *Expected observation:* In every case, the binding applies its configured degradation policy through its installed port handler.
+a|
+* <<req-ssr-binding-iceoryx2-policy-through-handler,Binding applies degradation policy through its own handler>>
+
+| [[case-dg3]]DG3
+| test
+a|
+* *Stimulus:* Run Fixture DG-NoCallback.
+* *Expected observation:* The binding detects the failed connection setup via its declared non-callback mechanism.
+a|
+* <<req-ssr-binding-iceoryx2-failures-learned,Binding detects failed connection setups without callback>>
+
+| [[case-dg4]]DG4
+| test
+a|
+* *Stimulus:* Inspect the binding's port-degradation declaration and run Fixture DG-NoCallback.
+* *Expected observation:* The binding declares the exact non-callback mechanism it uses to detect failed connection setups on callback-less ports, matching the observed runtime detection path.
+a|
+* <<req-ssr-binding-iceoryx2-failure-means-declared,Binding declares non-callback connection-failure detection means>>
+
+| [[case-dg5]]DG5
+| test
+a|
+* *Stimulus:* Run Fixture DG-NoCallback.
+* *Expected observation:* The failure report for each detected failed connection setup is delivered to the port's installed degradation handler.
+a|
+* <<req-ssr-binding-iceoryx2-failure-delivered-to-handler,Binding delivers failed connection setup reports to handler>>
+
+| [[case-dg6]]DG6
+| fault-injection
+a|
+* *Stimulus:* On a multi-publisher receive route, inject a subscriber data-connection setup failure for publisher `P1` while publisher `P2` remains connected; let `P1` emit a notification with no queued frame and let `P2` send a frame.
+* *Expected observation:* The missing connection to `P1` is reported to the element as a receive failure (whether or not iceoryx2 returns an error), the empty notification from `P1` produces no arrival report, and where arrival-reporting capability with finite latency `L` is declared for the route, the frame from `P2` is reported within `L`; where the route declares arrival reporting unavailable, no arrival report is expected for the frame from `P2`, while the receive failure for `P1` is still reported.
+a|
+* <<req-ssr-binding-iceoryx2-receive-setup-failure,Failed subscriber data-connection setup reported as receive failure>>
+
+| [[case-dg7]]DG7
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-SendSetup (inject a publisher data-connection setup failure to a subscriber).
+* *Expected observation:* The sending route's setup-failure counter reads `C0 + 1`.
+a|
+* <<req-ssr-binding-iceoryx2-send-setup-failure,Failed publisher data-connection setup is always counted>>
+
+| [[case-dg8]]DG8
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-SendSetup (baseline `C0` with room for two increments): have the publisher fail one attempt to set up a data connection to a subscriber, observe that same failed attempt twice, and then have the publisher fail a distinct connection-setup attempt to a subscriber.
+* *Expected observation:* The sending route's setup-failure counter increments by `+1` on the first observation of the first failed attempt, by `0` on the repeated observation of that same failure, and by `+1` on the distinct failed attempt.
+a|
+* <<req-ssr-binding-iceoryx2-send-setup-failure-once,Failed publisher data-connection setup counted once>>
+
+| [[case-dg9]]DG9
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-SendSetup on a sending route alongside an unrelated route.
+* *Expected observation:* The affected sending route's setup-failure counter reads `C0 + 1`, and the unrelated route's counters equal their recorded baselines.
+a|
+* <<req-ssr-binding-iceoryx2-send-setup-failure-on-route,Failed publisher data-connection setup counted on route>>
+
+| [[case-dg10]]DG10
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-SendSetup.
+* *Expected observation:* The counter whose cause explicitly identifies the publisher data-connection setup failure reads `C0 + 1`, and no counter naming another cause changes from its baseline.
+a|
+* <<req-ssr-binding-iceoryx2-send-setup-failure-cause,Failed publisher data-connection setup counted under cause>>
+
+| [[case-dg11]]DG11
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-Corrupted.
+* *Expected observation:* The binding applies its configured degradation policy to the corrupted recipient connection.
+a|
+* <<req-ssr-binding-iceoryx2-corruption-policy,Corrupted connection applies configured degradation policy>>
+
+| [[case-dg12]]DG12
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-Corrupted.
+* *Expected observation:* The binding emits a `+corrupted_connection+` event.
+a|
+* <<req-ssr-binding-iceoryx2-corruption-event,Corrupted recipient connection emits corrupted_connection event>>
+
+| [[case-dg13]]DG13
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-Corrupted on sending route `R_send` alongside an unrelated route.
+* *Expected observation:* The `+corrupted_connection+` event is emitted strictly on `R_send`.
+a|
+* <<req-ssr-binding-iceoryx2-corruption-event-on-sending-route,corrupted_connection event emitted on the sending route>>
+
+| [[case-dg14]]DG14
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-Corrupted across two consecutive send operations `S1` and `S2` on the same unchanged connection generation `G`.
+* *Expected observation:* `S1` emits a `+corrupted_connection+` event keyed by `(S1, recipient, G)`, and `S2` emits a second distinct `+corrupted_connection+` event keyed by `(S2, recipient, G)`.
+a|
+* <<req-ssr-binding-iceoryx2-corruption-event-key,corrupted_connection event keyed by send, recipient, generation>>
+* <<req-ssr-binding-iceoryx2-corruption-event-per-send,Later corrupted send emits new corrupted_connection event>>
+
+| [[case-dg16]]DG16
+| review
+a|
+* *Artifact:* The binding's `+corrupted_connection+` emission path and the element's `+receive_failed+` accounting boundary.
+* *Accept when:* Exclusion of `+corrupted_connection+` from `+receive_failed+` remains owned by the element's sending-side fault rule with no duplicate or conflicting duty on the binding.
+a|
+* <<req-ssr-binding-iceoryx2-corruption-not-receive-failed,Cross-reference: corrupted_connection excluded from receive_failed counter>>
+
+| [[case-dg17]]DG17
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-Corrupted where a single send operation `S1` observes corruption on the same `(recipient, generation)` twice.
+* *Expected observation:* Exactly one `+corrupted_connection+` event is emitted for `(S1, recipient, generation)` in that run (combining mandatory emission under <<req-ssr-binding-iceoryx2-corruption-event,Corrupted recipient connection emits corrupted_connection event>> with the at-most-one-per-key upper bound under <<req-ssr-binding-iceoryx2-corruption-event-once-per-key,At most one corrupted_connection event per key>>, while <<case-dg14,DG14>> verifies the later-send control).
+a|
+* <<req-ssr-binding-iceoryx2-corruption-event,Corrupted recipient connection emits corrupted_connection event>>
+* <<req-ssr-binding-iceoryx2-corruption-event-once-per-key,At most one corrupted_connection event per key>>
+
+| [[case-dg18]]DG18
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-Corrupted with healthy recipients `R1` and `R3` and corrupted recipient `R2`.
+* *Expected observation:* The send operation preserves its delivery result for `R1` and `R3`.
+a|
+* <<req-ssr-binding-iceoryx2-partial-result-kept,Corrupted-connection send preserves reached recipients' results>>
+
+| [[case-dg19]]DG19
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-Corrupted with healthy recipients `R1` and `R3` and corrupted recipient `R2`.
+* *Expected observation:* `R1` and `R3` each receive the frame exactly once; the send operation is never repeated.
+a|
+* <<req-ssr-binding-iceoryx2-partial-not-repeated,Partially delivered send operation is never repeated>>
+
+| [[case-dg20]]DG20
+| fault-injection
+a|
+* *Stimulus:* Run Fixture DG-Corrupted across three independent runs:
+** *Run 1 (no separate evidence):* Exclude separate observation of *both* recipient `R2` and ``R2``'s queue.
+** *Run 2 (recipient-only evidence):* Supply a separate observation of recipient `R2` alone establishing loss (with no separate queue observation).
+** *Run 3 (queue-only evidence):* Supply a separate observation of ``R2``'s queue alone establishing loss (with no separate recipient observation).
+* *Expected observation:* In Run 1, zero sample loss is classified for `R2`. In Runs 2 and 3, classifying the skipped sample as lost is *permitted* on the strength of the respective independent observation (preserving the distinction between permission to classify loss and any separate duty to count it).
+a|
+* <<req-ssr-binding-iceoryx2-omitted-not-lost,Omitted corrupted-connection recipient needs separate loss evidence>>
+
+| [[case-dgg1]]DGG1
+| fault-injection
+a|
+* *Stimulus:* Corrupt a recipient connection and allow the binding to re-establish the connection to that recipient twice.
+* *Expected observation:* The connection generation value changes after each re-establishment.
+a|
+* <<req-ssr-binding-iceoryx2-connection-generation-changes,Connection generation changes on each recipient reconnect>>
+
+| [[case-dg21]]DG21
+| fault-injection
+a|
+* *Stimulus:* On a send route with healthy recipient `R1` and recipients `R2` and `R3` both corrupted at the same numeric connection generation `G`, execute one send operation `S1` in which iceoryx2 invokes the degradation handler for `R2` twice and for `R3` once.
+* *Expected observation:* Exactly two `+corrupted_connection+` events are emitted for `S1` on the sending route, with the distinct keys `(S1, R2, G)` and `(S1, R3, G)` (the repeated `R2` observation adds none); `R1` receives the frame exactly once; `S1` is never repeated.
+a|
+* <<req-ssr-binding-iceoryx2-corruption-event,Corrupted recipient connection emits corrupted_connection event>>
+* <<req-ssr-binding-iceoryx2-corruption-event-key,corrupted_connection event keyed by send, recipient, generation>>
+* <<req-ssr-binding-iceoryx2-corruption-event-once-per-key,At most one corrupted_connection event per key>>
+* <<req-ssr-binding-iceoryx2-partial-not-repeated,Partially delivered send operation is never repeated>>
+
+| [[case-dg-sat]]DG-Sat
+| fault-injection
+a|
+* *Control (not a pass criterion for DG7–DG10):* Run Fixture DG-SendSetup with baseline `C0` equal to the counter's saturation value and inject one failed attempt.
+* *Expected observation:* The counter stays at its saturation value as xref:../../route-observation/loss-counting-and-reports.adoc#req-ssr-fault-counter-stays-saturated[a saturated fault counter stays there] states, and the failure is still handled by the publisher degradation handler.
+a|
+* <<req-ssr-binding-iceoryx2-send-setup-failure,Failed publisher data-connection setup is always counted>>
+|===

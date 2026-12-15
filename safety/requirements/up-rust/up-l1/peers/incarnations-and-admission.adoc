@@ -1,0 +1,646 @@
+= uP-L1 peers and fault model: Peer incarnations, declared admission and stale-peer rejection
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+On bindings that can identify peers, this chapter specifies <<req-ssr-peer-identity-compared,full peer-identity comparison>>, <<req-ssr-peer-incarnation-compared,full-incarnation comparison>>, <<req-ssr-peer-classification-exclusive,exclusive compare-and-record>> (under the configuration's synchronization mechanism, without prescribing a specific primitive), <<req-ssr-peer-incarnation-rises,monotonic incarnation tracking across loss and entry reuse>> and <<req-ssr-peer-stale-rejected,stale-incarnation refusal>>.
+Where a binding declares that it cannot identify peers (xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-unavailable[identity capability unavailable]), identity-based classification does not apply and the element detects peer loss or restart by deadlines only (xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-deadlines-only[deadlines-only detection]); that absent binding capability is distinct from an unknown or undeclared identity arriving on a peer-identifying binding.
+On a route with a declared peer list, frames from undeclared sources are refused and counted before taking any peer-table entry (<<req-ssr-peer-admission,undeclared-source admission>>); peer-table capacity is derived and enforced at setup without per-peer concurrency quotas (<<sec-peer-declared-admission-and-table,table sizing and entry return>>), and returning a lost peer's entry never makes a later peer's frames appear stale or resets the lost peer's monotonic comparison floor.
+Part of xref:README.adoc[uP-L1 peers and fault model].
+
+[[sec-peer-incarnation-and-admission]]
+== Peer incarnations, declared admission and peer table
+
+[[sec-peer-stale-and-classification]]
+=== Stale-frame rejection, incarnation ordering and exclusive classification
+
+On routes whose binding can identify peers, classification compares a frame's full peer identity and full incarnation against the recorded state in one exclusive step (routes on a binding declaring xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-unavailable[no peer-identity capability] instead follow the xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-deadlines-only[deadline-only detection branch]).
+The classification path checks, in this order, the source, the peer's recorded state, and only then capacity:
+
+. *Undeclared source (checked before any history lookup or entry allocation):* on a route with a declared peer list, a frame from an undeclared source is refused and counted as undeclared before taking any peer-table entry (taking precedence even when the table is full).
+. *Recorded state of the full identity (checked before any allocation):* the identity is in exactly one of three states.
+.. *Live* (an active entry recorded at incarnation `k`): a frame carrying `< k` is stale (refused and counted), `== k` is current, and `> k` is a newer incarnation recorded in one exclusive step.
+.. *Lost* (no active entry, but a retained comparison floor `k` from a peer loss or a restart report, whether kept as bounded history or covered by a verified binding delivery-exclusion guarantee): a frame carrying `≤ k` is stale (refused and counted) even when a free entry exists, and takes no entry; a frame carrying `> k` is non-stale and needs a new entry.
+.. *Never seen* (no active entry and no retained floor): the frame is non-stale and needs a new entry.
+. *Capacity (tested only for a non-stale frame that needs a new entry):* such a frame takes a free entry and records its incarnation; where the sized table is genuinely full it is refused under the table-overflow reason, even when the identity is known from retained history.
+
+Classification refuses a frame only under one of the permitted reasons in <<req-ssr-peer-classification-refusal-reasons,classification refusal reasons>> (stale incarnation, undeclared source, or genuinely full table).
+A binding restart report ends the full incarnation `r` recorded for that peer when the report takes effect, as a loss at `r` does (<<req-ssr-peer-stale-rejected,stale-incarnation refusal>>). It counts once and fails pending, unexpired calls tied to that peer through `r` in each call's terminal decision order. A late report can end an already recorded successor. Further frames from that incarnation are stale. Only a higher incarnation can restore live traffic. Where the binding can order reports before the corresponding new frames, that ordering avoids losing the new incarnation.
+
+.Peer incarnation classification and concurrency invariants
+[cols="2,4,3",options="header"]
+|===
+| Event / condition | Required outcome | Governing rules
+
+| Stale frame (earlier than a live incarnation, or at or below a lost or restart-reported incarnation)
+| Matched by full incarnation, never treated as current, refused and counted
+| <<req-ssr-peer-stale-rejected,Stale refused>>, <<req-ssr-peer-stale-recognized-full-incarnation,full incarnation>>, <<req-ssr-peer-stale-never-current,never current>>, <<req-ssr-peer-stale-counted,counted>>
+
+| Exclusive classification step
+| Compares full identity and incarnation and records newer incarnation in one exclusive step; recorded incarnation rises monotonically across loss and entry return; imposes no per-peer concurrency quota; refuses only as stale, undeclared or genuinely full table
+| <<req-ssr-peer-incarnation-rises,Monotonic>>, <<req-ssr-peer-classification-exclusive,exclusive step>>, <<req-ssr-peer-identity-compared,identity compared>>, <<req-ssr-peer-incarnation-compared,incarnation compared>>, <<req-ssr-peer-newer-incarnation-recorded,newer recorded>>, <<req-ssr-peer-classification-no-stale-current,no stale promotion>>, <<req-ssr-peer-classification-no-moved-back,no rollback>>, <<req-ssr-peer-classification-no-cross-peer-tie,no cross-bind>>, <<req-ssr-peer-classification-unlimited,no concurrency quota>>, <<req-ssr-peer-classification-refusal-reasons,permitted refusal reasons>>
+
+| Peer restart report
+| Count each report once. End the then-recorded incarnation `r`. Later frames at or below `r` are stale. Fail still-pending, unexpired calls tied to that peer at or below `r`.
+| <<req-ssr-peer-restart-fails-calls,Fails calls through the cutoff>>, <<req-ssr-peer-restart-counted,restart counted>>, <<req-ssr-peer-stale-rejected,stale after report>>
+|===
+
+[.rule-id]
+~<<req-ssr-peer-stale-rejected,[req&#126;ssr-peer-stale-rejected&#126;4]>>~
+
+[[req-ssr-peer-stale-rejected]]
+[.specitem,oft-sid="req~ssr-peer-stale-rejected~4",oft-title="A stale frame from an earlier live incarnation, or at or below a lost or restart-reported incarnation k, is refused as stale",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Stale frames.*
+On a route whose binding can identify peers (distinct from a binding declaring xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-unavailable[no peer-identity capability], which follows xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-deadlines-only[deadline-only detection]), the element *MUST* refuse a stale frame from a peer—specifically any frame carrying an incarnation `< k` while the peer is live at incarnation `k`, or any frame carrying an incarnation `≤ k` (including equality `k`) after peer loss at incarnation `k` or after a binding restart report takes effect with full incarnation `k` then recorded for that peer—as stale.
+
+A report ends the incarnation recorded at its position in the order with peer classification, even if a newer frame was recorded just before the report. An ordinary newer frame alone does not constitute a report.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi1,PI1>>, <<case-pi3,PI3>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-stale-cutoff[Live and post-loss stale frame rejection]
+
+*Rationale.*
+Without this rule, a restarted peer could inherit frames or calls from its predecessor, and contention could turn a stale incarnation into a current one.
+
+_Mechanisms._
+Serialization of the compare-and-record step is separate from admission limits: keeping each peer's full identity and incarnation in one exclusive record serializes concurrent lookups against that entry, whereas meeting <<req-ssr-peer-classification-unlimited,the no-concurrency-quota rule>> and <<req-ssr-peer-classification-refusal-reasons,the permitted refusal-reasons rule>> additionally requires that the synchronization mechanism neither refuses a frame because of contention nor imposes a per-peer quota on how many classification requests can be waiting or in progress concurrently. Requests are admitted concurrently; each compare-and-record still runs exclusively, one after another.
+
+Comparing and storing the full incarnation width removes wrap-around windows caused by truncated tags or partial counters; freedom from full-width representation exhaustion rests on the binding's monotonic incarnation width and lifetime-range argument, while mutual exclusion rests on the mechanism review for every reachable participant (xref:../../basics/platform/atomic-width-and-selection.adoc#req-ssr-atomic-mechanism-argument[element atomic argument covers every reachable participant] and xref:../../basics/platform/atomic-width-and-selection.adoc#req-ssr-atomic-backend-mechanism-argument[backend atomic argument covers every reachable participant]).
+
+[.rule-id]
+~<<req-ssr-peer-stale-recognized-full-incarnation,[req&#126;ssr-peer-stale-recognized-full-incarnation&#126;1]>>~
+
+[[req-ssr-peer-stale-recognized-full-incarnation]]
+[.specitem,oft-sid="req~ssr-peer-stale-recognized-full-incarnation~1",oft-title="A frame from an earlier incarnation of a peer is recognized by its full incarnation",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Stale frames.*
+On a route whose binding can identify peers (distinct from a binding declaring xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-unavailable[no peer-identity capability], which follows xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-deadlines-only[deadline-only detection]), the element *MUST* recognize a frame from an earlier incarnation of a peer by the frame's full incarnation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi1,PI1>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-stale-cutoff[Live and post-loss stale frame rejection]
+
+[.rule-id]
+~<<req-ssr-peer-stale-never-current,[req&#126;ssr-peer-stale-never-current&#126;1]>>~
+
+[[req-ssr-peer-stale-never-current]]
+[.specitem,oft-sid="req~ssr-peer-stale-never-current~1",oft-title="A frame from an earlier incarnation of a peer is never treated as current",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Stale frames.*
+On a route whose binding can identify peers (distinct from a binding declaring xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-unavailable[no peer-identity capability], which follows xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-deadlines-only[deadline-only detection]), the element *MUST* never treat a frame from an earlier incarnation of a peer as current.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi2,PI2>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-stale-cutoff[Live and post-loss stale frame rejection]
+
+[.rule-id]
+~<<req-ssr-peer-stale-counted,[req&#126;ssr-peer-stale-counted&#126;2]>>~
+
+[[req-ssr-peer-stale-counted]]
+[.specitem,oft-sid="req~ssr-peer-stale-counted~2",oft-title="Each frame refused as stale is counted",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Stale frames.*
+On a route whose binding can identify peers (distinct from a binding declaring xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-unavailable[no peer-identity capability], which follows xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-deadlines-only[deadline-only detection]), the element *MUST* count each frame that it refuses as stale under <<req-ssr-peer-stale-rejected,stale-incarnation frames are refused>>, including a frame whose incarnation equals the incarnation `k` of a lost or restart-reported peer.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi1,PI1>>, <<case-pi3,PI3>>, <<case-pdt1,PDT1>>)
+
+[.rule-id]
+~<<req-ssr-peer-incarnation-rises,[req&#126;ssr-peer-incarnation-rises&#126;5]>>~
+
+[[req-ssr-peer-incarnation-rises]]
+[.specitem,oft-sid="req~ssr-peer-incarnation-rises~5",oft-title="The incarnation comparison floor that the element maintains for a peer only rises, distinguishing live (below k) and lost (at or below k) staleness across reuse",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Identity and incarnation.*
+On a route whose binding can identify peers, a peer's identity is the full stable identity that its binding gives it across restarts (xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity[binding provides restart-stable peer identities], xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-incarnation[binding assigns each peer identity an incarnation], xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-incarnation-starts-at-one[binding peer incarnations start at 1] and xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-incarnation-only-rises[binding peer incarnations are strictly monotonic]).
+The element *MUST* maintain the monotonic incarnation comparison floor for each peer's full stable identity so that it only rises—treating incarnations `< k` as stale while the peer is live at incarnation `k` (`== k` is current) and treating all incarnations `≤ k` (including equality `k`, so only `> k` is a new incarnation) as stale after peer loss at incarnation `k` or after a binding restart report takes effect with full incarnation `k` then recorded for that peer, including a just-recorded successor—never resetting or erasing that floor upon peer loss, active-entry return (<<req-ssr-peer-entry-returned,lost-peer entry return>>) or slot reuse while a frame carrying an incarnation `≤ k` can still arrive, whether by preserving sufficient bounded history or by relying on a verified binding guarantee that excludes delivery of all incarnations `≤ k` over the entire reuse interval.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, fault-injection (<<case-pi3,PI3>>, <<case-pi4,PI4>>, <<case-pdt1,PDT1>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-floor[Peer incarnation floor retention]
+
+[.rule-id]
+~<<req-ssr-peer-classification-exclusive,[req&#126;ssr-peer-classification-exclusive&#126;1]>>~
+
+[[req-ssr-peer-classification-exclusive]]
+[.specitem,oft-sid="req~ssr-peer-classification-exclusive~1",oft-title="Comparing and recording a peer's incarnation is one exclusive step",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+On a route whose binding can identify peers, the element *MUST* make its comparison of a frame's full peer identity and incarnation with the recorded ones, and its recording of a newer incarnation, one exclusive step of its configuration's mechanism.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-pi5,PI5>>, <<case-pi6,PI6>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-classification-atomic[Atomic peer classification]
+
+*Rationale.*
+_Mechanisms._
+See the mechanism rationale on <<req-ssr-peer-stale-rejected,stale-incarnation frame refusal>> for the separation between exclusive serialization of each compare-and-record, concurrent admission of classification requests (contention alone never refuses a frame or imposes a per-peer quota), truncation-wrap avoidance, and the required mechanism and range arguments (xref:../../basics/platform/atomic-width-and-selection.adoc#req-ssr-atomic-mechanism-argument[element atomic argument covers every reachable participant] and xref:../../basics/platform/atomic-width-and-selection.adoc#req-ssr-atomic-backend-mechanism-argument[backend atomic argument covers every reachable participant]).
+
+[.rule-id]
+~<<req-ssr-peer-identity-compared,[req&#126;ssr-peer-identity-compared&#126;1]>>~
+
+[[req-ssr-peer-identity-compared]]
+[.specitem,oft-sid="req~ssr-peer-identity-compared~1",oft-title="A frame's full peer identity is compared with the recorded identity",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+On a route whose binding can identify peers (distinct from a binding declaring xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-unavailable[no peer-identity capability], which follows xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-deadlines-only[deadline-only detection]), the element *MUST* compare a frame's full peer identity with the recorded identity.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi5,PI5>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-history-key[Stable identity during entry reuse]
+
+[.rule-id]
+~<<req-ssr-peer-incarnation-compared,[req&#126;ssr-peer-incarnation-compared&#126;1]>>~
+
+[[req-ssr-peer-incarnation-compared]]
+[.specitem,oft-sid="req~ssr-peer-incarnation-compared~1",oft-title="A frame's incarnation is compared with the recorded incarnation",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+On a route whose binding can identify peers (distinct from a binding declaring xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-unavailable[no peer-identity capability], which follows xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-deadlines-only[deadline-only detection]), the element *MUST* compare a frame's incarnation with the recorded incarnation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi5,PI5>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-stale-cutoff[Live and post-loss stale frame rejection]
+
+[.rule-id]
+~<<req-ssr-peer-newer-incarnation-recorded,[req&#126;ssr-peer-newer-incarnation-recorded&#126;1]>>~
+
+[[req-ssr-peer-newer-incarnation-recorded]]
+[.specitem,oft-sid="req~ssr-peer-newer-incarnation-recorded~1",oft-title="A newer incarnation of a peer is recorded",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+On a route whose binding can identify peers (distinct from a binding declaring xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-unavailable[no peer-identity capability], which follows xref:../bindings/interface/binding-scope-and-qos.adoc#req-ssr-binding-peer-identity-deadlines-only[deadline-only detection]), the element *MUST* record a newer incarnation that its comparison of a frame's full peer identity and incarnation with the recorded ones finds.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi5,PI5>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-advance[Newer peer incarnation recording]
+
+[.rule-id]
+~<<req-ssr-peer-classification-no-stale-current,[req&#126;ssr-peer-classification-no-stale-current&#126;1]>>~
+
+[[req-ssr-peer-classification-no-stale-current]]
+[.specitem,oft-sid="req~ssr-peer-classification-no-stale-current~1",oft-title="No concurrent classification, restart, loss or restart report makes a stale incarnation current",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* ensure that no classification, restart, loss or restart report concurrent with its comparison of a frame's full peer identity and incarnation with the recorded ones, and its recording of a newer incarnation, can make a stale incarnation current.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi5,PI5>>, <<case-pi2,PI2>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-stale-cutoff[Live and post-loss stale frame rejection]
+
+[.rule-id]
+~<<req-ssr-peer-classification-no-moved-back,[req&#126;ssr-peer-classification-no-moved-back&#126;1]>>~
+
+[[req-ssr-peer-classification-no-moved-back]]
+[.specitem,oft-sid="req~ssr-peer-classification-no-moved-back~1",oft-title="No concurrent classification, restart, loss or restart report moves the recorded incarnation back",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* ensure that no classification, restart, loss or restart report concurrent with its comparison of a frame's full peer identity and incarnation with the recorded ones, and its recording of a newer incarnation, can move the recorded incarnation back.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi2,PI2>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-floor[Peer incarnation floor retention]
+
+[.rule-id]
+~<<req-ssr-peer-classification-no-cross-peer-tie,[req&#126;ssr-peer-classification-no-cross-peer-tie&#126;1]>>~
+
+[[req-ssr-peer-classification-no-cross-peer-tie]]
+[.specitem,oft-sid="req~ssr-peer-classification-no-cross-peer-tie~1",oft-title="No concurrent classification, restart, loss or restart report ties one peer's frames to another peer's entry",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* ensure that no classification, restart, loss or restart report concurrent with its comparison of a frame's full peer identity and incarnation with the recorded ones, and its recording of a newer incarnation, can tie one peer's frames to another peer's entry.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi5,PI5>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-history-key[Stable identity during entry reuse]
+
+[.rule-id]
+~<<req-ssr-peer-classification-unlimited,[req&#126;ssr-peer-classification-unlimited&#126;1]>>~
+
+[[req-ssr-peer-classification-unlimited]]
+[.specitem,oft-sid="req~ssr-peer-classification-unlimited~1",oft-title="Classification imposes no per-peer quota on concurrent classification requests",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Concurrent classification.*
+In classification, the element *MUST NOT* impose a per-peer quota on how many classification requests for one peer can be waiting or in progress concurrently (each compare-and-record still runs as one exclusive step under <<req-ssr-peer-classification-exclusive,exclusive classification>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi5,PI5>>)
+
+[.rule-id]
+~<<req-ssr-peer-classification-refusal-reasons,[req&#126;ssr-peer-classification-refusal-reasons&#126;1]>>~
+
+[[req-ssr-peer-classification-refusal-reasons]]
+[.specitem,oft-sid="req~ssr-peer-classification-refusal-reasons~1",oft-title="Classification refuses a frame only as stale, as undeclared, or because the sized table is full",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Concurrent classification.*
+In classification, the element *MUST NOT* refuse a frame except as stale, as undeclared (<<req-ssr-peer-admission,undeclared-source frames fail before taking table entries>>), or because the table that the declaration sized is genuinely full.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pi7,PI7>>, <<case-pi8,PI8>>)
+
+[.rule-id]
+~<<req-ssr-peer-restart-fails-calls,[req&#126;ssr-peer-restart-fails-calls&#126;2]>>~
+
+[[req-ssr-peer-restart-fails-calls]]
+[.specitem,oft-sid="req~ssr-peer-restart-fails-calls~2",oft-title="A restart report fails pending unexpired calls through the ended incarnation",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Restart reports.*
+On a binding restart report ending the peer's then-recorded full incarnation `r`, the element *MUST* fail as a peer failure each call tied to that peer at an incarnation at or below `r` that remains pending and unexpired at the report's position in that call's serialized terminal decision order.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, fault-injection (<<case-pi3,PI3>>, <<case-pi4,PI4>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-communication-layer-rpc-peer-restart[Pending calls after peer restart] (on a binding restart report)
+
+*Rationale.*
+A newer ordinary frame alone does not signal a restart. The cutoff includes the incarnation the report ends. A terminal outcome committed before the report stands.
+
+[.rule-id]
+~<<req-ssr-peer-restart-counted,[req&#126;ssr-peer-restart-counted&#126;1]>>~
+
+[[req-ssr-peer-restart-counted]]
+[.specitem,oft-sid="req~ssr-peer-restart-counted~1",oft-title="Each restart report is counted",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Restart reports.*
+On a binding's restart report, the element *MUST* count the report.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection (<<case-pi4,PI4>>)
+
+[[sec-peer-stale-and-classification-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-pi1]]PI1
+| test
+a|
+* *Stimulus:* On a route with isolated refusal counters starting far enough below saturation (`2^32 - 1`) to absorb every expected increment, record baseline refusal counts and run three trials for peer `P`: (i) `P` live at incarnation `8`, deliver a frame of `P` at `7`; (ii) `P` lost at `8`, deliver a delayed frame of `P` at `8`; (iii) `P` lost at `8`, deliver a delayed frame of `P` at `7`. As a control, deliver a frame of `P` at `8` while `P` is live at `8`. (Saturated counting is verified separately in xref:../route-observation/loss-counting-and-reports.adoc#case-ro3[RO3] and xref:../route-observation/loss-counting-and-reports.adoc#case-ro10[RO10].)
+* *Expected:* In each of trials (i), (ii) and (iii), the frame is refused as stale, never treated as current, and increments the stale-frame counter by exactly one from that trial's baseline; equality after loss in (ii) is counted like the lower incarnations. The control frame is current and leaves the stale-frame counter unchanged.
+a|
+* <<req-ssr-peer-stale-rejected,Stale-incarnation frames are refused>> (scope: the stale frame refused.)
+* <<req-ssr-peer-stale-recognized-full-incarnation,Earlier-incarnation frames match by full incarnation>> (scope: the stale incarnation recognized.)
+* <<req-ssr-peer-stale-counted,Each frame refused as stale is counted>>
+
+| [[case-pi2]]PI2
+| test
+a|
+* *Stimulus:* Race loss/late arrival of an older incarnation against active frames of the current incarnation across concurrent threads.
+* *Expected:* Recorded incarnation never moves backward, no stale frame is treated as current, and current-incarnation traffic continues unaffected.
+a|
+* <<req-ssr-peer-stale-never-current,Earlier-incarnation frames are never treated as current>> (scope: no frame of the old incarnation treated as current.)
+* <<req-ssr-peer-classification-no-stale-current,Concurrent events never promote stale incarnations to current>> (scope: no stale incarnation made current.)
+* <<req-ssr-peer-classification-no-moved-back,Concurrent events never decrease recorded peer incarnations>> (scope: the recorded incarnation not moved back.)
+
+| [[case-pi3]]PI3
+| test
+a|
+* *Stimulus:* Start each trial with the peer live at `k` and spare peer-table capacity. Keep RPC calls open against incarnation `k`, with call deadlines beyond the trial so that no expiry, cancellation or response can complete them, and record isolated baseline restart-report and stale counters with enough remaining headroom below saturation (`2^32 - 1`) for every expected increment. Run four trials using an ordinary non-response frame of incarnation `k + 1` as the newer frame (for a correlated RPC response carrying `k + 1`, see xref:../../up-l2/api/rpc-deadlines-and-correlation.adoc#case-ct9[CT9], where the slot-tenure incarnation tie additionally rejects the response without completing the call), and observe the recorded incarnation, each old call's status and the restart-report count after every event:
+** (a) an ordinary non-response frame of incarnation `k + 1`, then a delayed response of incarnation `k` for an old call;
+** (b) a binding restart report only, then an ordinary non-response frame of incarnation `k`, delivered before any frame of a newer incarnation;
+** (c) record an ordinary non-response frame of incarnation `k + 1`, open a call tied to `k + 1` with its deadline beyond the trial, then deliver the restart report. Send a second ordinary `k + 1` frame and an otherwise matching `k + 1` response for that call through peer classification. Finally send a valid ordinary `k + 2` frame to test recovery.
+** (d) deliver the report first, then record an ordinary non-response frame of incarnation `k + 1`. Open a call against `k + 1` and send the same two `k + 1` probes, with the matching response valid and timely and other gates passing.
+* *Expected,* event by event:
+** Recording the first newer non-response frame raises the live incarnation to `k + 1` without incrementing the restart-report counter.
+** After the delayed response of `k` in (a): it is refused as stale, the stale count rises by one and the old call is not completed by it, as <<case-pi1,PI1>> and <<case-pi2,PI2>> require.
+** Each report increments the restart-report count exactly once. At that point every still-open, unexpired call tied to that peer through the then-recorded incarnation fails as a peer failure. No committed terminal result changes.
+** After the ordinary frame of `k` that follows the report in (b): it is refused as stale, is never treated as current, and the stale count rises by exactly one (<<req-ssr-peer-stale-rejected,stale-incarnation frames are refused>>, <<req-ssr-peer-stale-counted,each frame refused as stale is counted>>).
+** In (a) and (c), record whether the ordinary newer frame alone ends an old call. These items permit either an already-failed call or a still-open one before the report. The <<req-ssr-peer-restart-fails-calls,restart duty>> applies at the report itself. A correlated response carrying `k + 1` for an older call remains governed by xref:../../up-l2/api/rpc-deadlines-and-correlation.adoc#case-ct9[CT9]. Internal floor encoding is immaterial if the observable live and ended cutoffs are preserved.
+** (a) The peer remains live at `k + 1` and the restart count is unchanged. In (b) incarnation `k` is ended, old calls have failed, restart count rises once and the stale count rises once.
+** (c) The report ends `k + 1`. The old calls and the pending `k + 1` call have failed. Both `k + 1` probes are refused as stale, each adding one to the stale count, with no second call outcome. The eligible `k + 2` frame restores live classification at `k + 2`.
+** (d) The report ends `k` and the old calls have failed. The new peer remains live at `k + 1`. Neither follow-up probe is stale and the timely response completes only the new call. In (c) and (d) the final restart-report count is one above baseline.
+a|
+* <<req-ssr-peer-incarnation-rises,Element-recorded peer incarnations are strictly monotonic>>
+* <<req-ssr-peer-restart-fails-calls,Report fails pending calls through the ended incarnation>>
+* <<req-ssr-peer-stale-rejected,Stale-incarnation frames are refused>> (scope: the stale probes in (b) and (c) and the live control in (d).)
+* <<req-ssr-peer-stale-counted,Each frame refused as stale is counted>> (scope: the stale probes in (b) and (c) and the live control in (d).)
+
+| [[case-pi4]]PI4
+| fault-injection
+a|
+* *Stimulus:* Kill and restart a peer on a real binding and on a restarting test double while RPC calls from the old incarnation are in flight.
+* *Expected:* Each report increments the restart counter once and cleanly fails the peer's still-pending, unexpired calls through the incarnation recorded when it takes effect. Observe the resulting cutoff with no rollback, overwritten terminal outcome, panic or leak.
+a|
+* <<req-ssr-peer-incarnation-rises,Element-recorded peer incarnations are strictly monotonic>>
+* <<req-ssr-peer-restart-fails-calls,Report fails pending calls through the ended incarnation>>
+* <<req-ssr-peer-restart-counted,Each restart report is counted>>
+
+| [[case-pi5]]PI5
+| test
+a|
+* *Stimulus:* Classify frames of one peer and distinct peers concurrently from multiple threads (and from an MCU interrupt handler where the configuration admits one) across current, newer and older incarnations.
+* *Expected:* Full peer identity and incarnation are compared and newer incarnations recorded in one exclusive atomic step with zero misclassifications, zero cross-peer entry ties, zero stale promotions and no per-peer concurrency limit.
+a|
+* <<req-ssr-peer-classification-exclusive,Comparing and recording peer incarnation is atomic>> (scope: the exclusive step.)
+* <<req-ssr-peer-identity-compared,Frame full peer identity compares against recorded identity>> (scope: the full peer identity comparison.)
+* <<req-ssr-peer-incarnation-compared,Frame incarnation compares against recorded peer incarnation>> (scope: the incarnation comparison.)
+* <<req-ssr-peer-newer-incarnation-recorded,A newer incarnation of a peer is recorded>> (scope: the recording of a newer incarnation.)
+* <<req-ssr-peer-classification-no-stale-current,Concurrent events never promote stale incarnations to current>> (scope: no stale incarnation made current.)
+* <<req-ssr-peer-classification-no-cross-peer-tie,Concurrent events never cross-bind peers to wrong entries>> (scope: no peer's frames tied to another peer's entry.)
+* <<req-ssr-peer-classification-unlimited,Peer classification imposes no per-peer concurrency limit>>
+
+| [[case-pi6]]PI6
+| review
+a|
+* *Artifact:* Exclusive incarnation-classification implementation and synchronization proof for every supported configuration (OS threads and, where configured, MCU interrupt handlers).
+* *Accept when:* The compare-and-record step is atomic against every concurrent participant that can reach the peer table, imposing no artificial per-peer concurrency cap and preserving monotonicity and peer isolation.
+| <<req-ssr-peer-classification-exclusive,Comparing and recording peer incarnation is atomic>>
+
+| [[case-pi7]]PI7
+| test
+a|
+* *Stimulus:* Run two fixtures on a peer-identifying binding with isolated refusal counters starting far enough below saturation (`2^32 - 1`) to absorb every expected increment: (a) on an open-peer route (no closed declared peer list) whose peer table is sized at setup from declared worst-case semantic load `N`, read the table's verified number of usable entries `C` (which can exceed `N` where the table is overprovisioned), admit `C` eligible distinct peers until the table is genuinely full, then present a `(C + 1)`-th eligible peer requiring a new entry (or exercise the equivalent bounded-table classifier fixture with all `C` slots occupied by active entries); and (b) on a route with a closed declared peer list whose sized table is full of declared peers, deliver a frame from an undeclared sender after recording baseline refusal counts. (Saturated counting is verified separately in xref:../route-observation/loss-counting-and-reports.adoc#case-ro3[RO3] and xref:../route-observation/loss-counting-and-reports.adoc#case-ro10[RO10].)
+* *Expected:* In (a), the first `C` peers are admitted and classification refuses the `(C + 1)`-th peer specifically under the table-overflow reason without corrupting existing entries; in (b), the undeclared sender is refused specifically under the undeclared-source reason before taking any table entry and increments the undeclared-source counter by one while leaving table occupancy and existing entries unchanged.
+| <<req-ssr-peer-classification-refusal-reasons,Classification refuses frames as stale, undeclared, or overflow>>
+
+| [[case-pi8]]PI8
+| test
+a|
+* *Stimulus:* On a route with a declared peer list, at least one spare peer-table slot (so table overflow cannot occur), and isolated refusal counters starting far enough below saturation (`2^32 - 1`) to absorb every expected increment, record baseline table occupancy and refusal counts, then deliver frames carrying a concrete non-zero undeclared peer identity (and, unless zero is declared or reserved by the binding contract, test an all-zero identity only as a distinct undeclared value rather than equating zero with unknown).
+* *Expected:* Neither undeclared identity matches any existing peer entry (never acts as a wildcard); each frame is refused specifically under the undeclared-source reason (one of the three permitted classification refusal reasons), increments the undeclared-source counter by one, and leaves peer-table occupancy unchanged.
+| <<req-ssr-peer-classification-refusal-reasons,Classification refuses frames as stale, undeclared, or overflow>>
+|===
+
+[[sec-peer-declared-admission-and-table]]
+=== Declared peer admission, table sizing and entry return
+
+Setup derives peer-table capacity from the declared peer list and worst-case load, allocates that capacity, and refuses any declaration that exceeds element or binding capacity.
+In runtime mode on a route with a declared peer list, undeclared sources are refused and counted before consuming any table entry; returning a lost peer's entry never causes later valid frames to be misclassified as stale.
+
+.Declared peer admission, sizing and entry-return rules
+[cols="2,4,3",options="header"]
+|===
+| Phase | Required behaviour | Governing rules
+
+| Setup sizing & capacity refusal
+| Derive capacity from declared peers and load, allocate computed capacity, and refuse declarations exceeding element or binding capacity
+| <<req-ssr-peer-table-sized,Derived capacity>>, <<req-ssr-peer-table-capacity-applied,capacity allocated>>, <<req-ssr-peer-table-overflow-refused,element overflow refused>>, <<req-ssr-peer-binding-overflow-refused,binding overflow refused>>
+
+| Undeclared-source admission
+| Refuse frames from undeclared sources before allocating a table entry and count each refusal
+| <<req-ssr-peer-admission,Refused before entry>>, <<req-ssr-peer-undeclared-counted,undeclared counted>>
+
+| Lost-peer entry return
+| Return lost peer's entry cleanly without causing later frames to appear stale under concurrency
+| <<req-ssr-peer-entry-returned,Entry returned>>, <<req-ssr-peer-entry-return-safe,no false staleness>>
+|===
+
+[.rule-id]
+~<<req-ssr-peer-admission,[req&#126;ssr-peer-admission&#126;1]>>~
+
+[[req-ssr-peer-admission]]
+[.specitem,oft-sid="req~ssr-peer-admission~1",oft-title="A frame from an undeclared source is refused before it takes a peer-table entry",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+On a route with a declared list of peers, the element *MUST* refuse a frame from an undeclared source before the frame takes a peer-table entry.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection (<<case-pa1,PA1>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-undeclared-refused[Undeclared source refusal before allocation]
+
+*Rationale.*
+An undeclared source that could take a peer-table entry could fill the table, which is sized for the declared peers, and lock them out.
+Reuse that lost an entry's identity under concurrency could tie a lost peer's frames to a later peer, or have a later peer's frames refused as stale.
+
+[.rule-id]
+~<<req-ssr-peer-undeclared-counted,[req&#126;ssr-peer-undeclared-counted&#126;1]>>~
+
+[[req-ssr-peer-undeclared-counted]]
+[.specitem,oft-sid="req~ssr-peer-undeclared-counted~1",oft-title="Each frame refused from an undeclared source is counted",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+On a route with a declared list of peers, the element *MUST* count each frame from an undeclared source that it refuses before the frame takes a peer-table entry.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pdt1,PDT1>>)
+
+*Rationale.*
+An undeclared source that could take a peer-table entry could fill the table, which is sized for the declared peers, and lock them out.
+
+[.rule-id]
+~<<req-ssr-peer-table-sized,[req&#126;ssr-peer-table-sized&#126;1]>>~
+
+[[req-ssr-peer-table-sized]]
+[.specitem,oft-sid="req~ssr-peer-table-sized~1",oft-title="The peer table's capacity is computed from the declared peer list and worst-case semantic load",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* compute the peer table's capacity from the route's declared peer list and declared worst-case semantic load under xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-capacities-computed[route slots computed from worst-case semantic load], xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-queue-depth-computed[route queue depth computed from worst-case load], xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-held-messages-computed[held messages computed from worst-case semantic load], xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-call-tables-computed[call tables computed from worst-case semantic load], xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-setup-tables-computed[setup-fixed route and peer tables computed from load] and xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-computed-storage-from-load[registrations, backlogs, startup memory computed from load].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pdt1,PDT1>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-sdk-peer-list-sizing[Declared peers in table sizing]
+
+[.rule-id]
+~<<req-ssr-peer-table-capacity-applied,[req&#126;ssr-peer-table-capacity-applied&#126;1]>>~
+
+[[req-ssr-peer-table-capacity-applied]]
+[.specitem,oft-sid="req~ssr-peer-table-capacity-applied~1",oft-title="The peer table is sized to its computed capacity",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* size the peer table to the capacity computed from the route's declared peer list and declared worst-case semantic load under <<req-ssr-peer-table-sized,peer table capacity derives from peers and load>> and xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-capacities-computed[route slots computed from worst-case semantic load], xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-queue-depth-computed[route queue depth computed from worst-case load], xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-held-messages-computed[held messages computed from worst-case semantic load], xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-call-tables-computed[call tables computed from worst-case semantic load], xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-setup-tables-computed[setup-fixed route and peer tables computed from load] and xref:../../../../../basics/resources/startup-capacities.adoc#req-sdk-memory-computed-storage-from-load[registrations, backlogs, startup memory computed from load].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pdt1,PDT1>>)
+
+[.rule-id]
+~<<req-ssr-peer-table-overflow-refused,[req&#126;ssr-peer-table-overflow-refused&#126;1]>>~
+
+[[req-ssr-peer-table-overflow-refused]]
+[.specitem,oft-sid="req~ssr-peer-table-overflow-refused~1",oft-title="A peer declaration that the peer table cannot hold is refused at setup",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* refuse at setup any declaration of the route's peer list or worst-case semantic load that the peer table cannot hold.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pdt1,PDT1>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-capacity-refusal[Excess peer demand refusal]
+
+[.rule-id]
+~<<req-ssr-peer-binding-overflow-refused,[req&#126;ssr-peer-binding-overflow-refused&#126;1]>>~
+
+[[req-ssr-peer-binding-overflow-refused]]
+[.specitem,oft-sid="req~ssr-peer-binding-overflow-refused~1",oft-title="A peer declaration that the binding cannot hold is refused at setup",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* refuse at setup any declaration of the route's peer list or worst-case semantic load that the route's binding cannot hold.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pdt1,PDT1>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-capacity-refusal[Excess peer demand refusal]
+
+[.rule-id]
+~<<req-ssr-peer-entry-returned,[req&#126;ssr-peer-entry-returned&#126;1]>>~
+
+[[req-ssr-peer-entry-returned]]
+[.specitem,oft-sid="req~ssr-peer-entry-returned~1",oft-title="A lost peer's entry is returned",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* return a lost peer's entry.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-pdt1,PDT1>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-loss-capacity[Lost peer entry return]
+
+[NOTE]
+====
+*Monotonic history across active-entry return and reuse.*
+Returning a lost peer's active peer-table entry does not suspend <<req-ssr-peer-incarnation-rises,monotonic incarnation tracking>>, <<req-ssr-peer-stale-rejected,stale-frame refusal>> or <<req-ssr-peer-classification-no-moved-back,no incarnation rollback>>: a delayed frame from an incarnation at or below the lost peer's last recorded incarnation is still refused as stale and counted once, whether or not spare table capacity exists, without mutating the replacement peer's entry or allocating a fresh active entry for the stale frame.
+How the element preserves that floor—whether by keeping sufficient bounded comparison history or by relying on a verified binding guarantee that excludes delivery of older incarnations over the entire reuse interval—is not prescribed, and the element never permanently reserves the returned active slot merely as history or adds a new classification refusal reason.
+Meanwhile, <<req-ssr-peer-entry-return-safe,safe entry return>> ensures that returning and reusing the slot under concurrency never ties the lost peer's frames to a replacement peer or causes a replacement peer's valid frames to appear stale.
+====
+
+[.rule-id]
+~<<req-ssr-peer-entry-return-safe,[req&#126;ssr-peer-entry-return-safe&#126;1]>>~
+
+[[req-ssr-peer-entry-return-safe]]
+[.specitem,oft-sid="req~ssr-peer-entry-return-safe~1",oft-title="Returning a lost peer's entry never makes a later peer's frames stale",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let the return of a lost peer's entry make a later peer's frames be refused as stale, whatever frames of the lost peer are in flight at that moment.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection, miri (<<case-pa1,PA1>>, <<case-pa3,PA3>>)
+Refines:: xref:../../../../../up-l1/peer-failure.adoc#req-utransport-peer-history-key[Stable identity during entry reuse]
+
+[[sec-peer-declared-admission-and-table-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-pa1]]PA1
+| fault-injection
+a|
+* *Stimulus:* Flood undeclared stranger frames first, then admit declared peers; concurrently race a lost peer's entry return against its own last frame across two threads.
+* *Expected:* Undeclared sources consume zero table entries and are counted as refused; declared peers admit cleanly; returning the lost peer's entry leaves zero corruption and never falsely marks later frames stale.
+a|
+* <<req-ssr-peer-admission,Undeclared-source frames fail before taking table entries>>
+* <<req-ssr-peer-entry-return-safe,Returning lost peer entries never stales later frames>>
+
+| [[case-pa3]]PA3
+| miri
+a|
+* *Stimulus:* Exercise lost-peer entry return racing concurrent frame classification and slot reuse under Miri (Stacked/Tree Borrows). Use two separate fixtures: (A) *spare capacity*, a route with a closed declared peer list (declaring `P` and `Q`) whose table is sized for that list, so at least one entry stays free after `Q` is admitted; and (B) *saturation*, an open-peer route whose verified usable capacity is `C`, with `C` entries occupied including `P`. In each fixture admit `P` at incarnation `8`, then run two schedules, each of which inserts `Q` explicitly:
+** (i) *Post-loss schedule:* a barrier holds the delayed classifications of `P` at incarnation `7` (`< 8`) and incarnation `8` (`== 8`) until the loss of `P` and its entry return have linearized in the classifier's serialized order; then admission of `Q` at incarnation `1` is attempted (only after the return) and raced against those delayed classifications.
+** (ii) *Unconstrained schedule:* race the delayed classifications of `P` at `7` and `8` against the loss and entry return of `P` without a barrier, recording for each run the serialized order of each classification relative to the loss; once the return of `P` has completed, admit `Q` at incarnation `1` (in fixture (B), `Q` then takes the last free entry).
+** After both schedules, present a frame of `P` at incarnation `9` (`> 8`); in fixture (B), first while `Q` still occupies the last entry and then after freeing one entry.
+** Where a binding relies on a delivery-exclusion guarantee across reuse instead of retained history, use the binding-boundary proof and classifier test double of <<case-pdt1,PDT1>>.
+* *Expected:* Zero undefined behaviour or data races occur in every schedule; the lost entry is returned cleanly; `Q` at `1` is never marked stale or cross-bound to `P`. Event by event, in either schedule and either fixture:
+** *Loss and return of `P`:* occupancy falls by one; the floor of `P` stays `8`.
+** *Delayed `P` at `7` or `8` serialized after the loss:* refused as stale, stale count `+1` each, occupancy unchanged, no entry taken, `Q` unchanged, floor of `P` still `8`.
+** *Delayed classification serialized before the loss (schedule (ii) only):* `P` at `7` is refused as stale (stale count `+1`); `P` at `8` is current (stale count unchanged).
+** *Admission of `Q` at `1`:* `Q` is admitted with its own full identity; occupancy rises by one; in fixture (B) the table is then genuinely full.
+** *`P` at `9`:* in fixture (A), admitted into a free entry; in fixture (B), refused under the table-overflow reason while no entry is free, without corrupting `Q` or other entries, and admitted once an entry has been freed.
+| <<req-ssr-peer-entry-return-safe,Returning lost peer entries never stales later frames>>
+
+| [[case-pdt1]]PDT1
+| test
+a|
+* *Stimulus:* Use isolated refusal counters starting far enough below saturation (`2^32 - 1`) to absorb every expected increment, record baseline counters, and run checks (a) through (e) below. Checks (a) through (d), and the spare-capacity state of check (e), run on a route with a closed declared peer list; only the saturated state of check (e) runs on a separate open-peer route. (a) derive expected peer-table capacity from the peer list and worst-case load and configure a declaration within capacity; (b) configure declarations exceeding element table capacity and separately binding capacity; (c) send frames from undeclared sources; (d) with two peers admitted, report one of them lost, then admit a different peer into the freed capacity, observing occupancy before the loss, after the return and after the replacement; and (e) both with spare peer-table capacity available and with the peer table full (zero spare capacity after `Q` takes the reused slot; spare capacity on the route with a closed declared peer list, whose table is sized for that list, and saturation on an open-peer route whose verified usable capacity `C` is filled with `C` entries including `P`), admit declared peer `P` at incarnation `8`, report `P` lost and verify its active entry is returned, then admit declared peer `Q` at incarnation `1` in that reused slot (only after the return), then present delayed frames of `P` at incarnation `7` (`< 8`) and incarnation `8` (`== 8`, equality after loss at `8`) followed by a newer frame of `P` at incarnation `9` (`> 8`), in the saturated state first while `Q` occupies the last entry and then after freeing one entry (where a binding relies on a delivery-exclusion guarantee across reuse instead of retained history, verify impossibility of delayed delivery for all incarnations `≤ 8` at the binding boundary and exercise stale classification with a test double).
+* *Expected:* The allocated peer table matches the computed capacity; both excess declarations fail at setup; each undeclared-source frame is refused before taking an entry and increments the undeclared-source counter by one; in (d) occupancy reads 2, then 1, then 2, with the replacement entry carrying the new peer's full identity and none of the lost peer's; and in (e) in both capacity states `Q` at `1` remains valid and unaffected, each delayed frame of `P` at `7` and at `8` is refused as stale and increments the stale counter by exactly one without lowering the monotonic floor of `P`, mutating `Q`, changing occupancy, or taking a live active entry for `P`, and the later frame of `P` at `9` is admitted with spare capacity; in the saturated state it is refused under the table-overflow reason while no entry is free, without corrupting `Q` or other entries, and is admitted once an entry has been freed.
+a|
+* <<req-ssr-peer-incarnation-rises,Element-recorded peer incarnations are strictly monotonic>>
+* <<req-ssr-peer-stale-counted,Each frame refused as stale is counted>> (scope: delayed frames of `P` at `7` and at `8` after loss at `8`.)
+* <<req-ssr-peer-undeclared-counted,Refused frames from undeclared sources are counted>>
+* <<req-ssr-peer-table-sized,Peer table capacity derives from peers and load>>
+* <<req-ssr-peer-table-capacity-applied,Peer table allocates its computed capacity>>
+* <<req-ssr-peer-table-overflow-refused,Peer declarations exceeding table capacity fail at setup>>
+* <<req-ssr-peer-binding-overflow-refused,Peer declarations exceeding binding capacity fail at setup>>
+* <<req-ssr-peer-entry-returned,A lost peer's entry is returned>>
+|===
+
+== Shared requirement scopes
+
+Shared requirement scopes referenced by multiple items in this specification.
+
+[[sec-scope-ssr-peer-admission-and-stale]]
+=== Peer classification, stale-peer rejection and metadata admission requirements
+
+This scope covers how the element classifies each received frame against the recorded peer incarnation, rejects stale incarnations, keeps classification consistent under concurrent events, and refuses frames from undeclared sources before they take table entries.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Stale-incarnation rejection
+| <<req-ssr-peer-stale-rejected,Stale-incarnation frames are refused>>, <<req-ssr-peer-stale-recognized-full-incarnation,Earlier-incarnation frames match by full incarnation>> and <<req-ssr-peer-stale-never-current,Earlier-incarnation frames are never treated as current>>
+
+| Incarnation comparison and recording
+| <<req-ssr-peer-classification-exclusive,Comparing and recording peer incarnation is atomic>>, <<req-ssr-peer-identity-compared,Frame full peer identity compares against recorded identity>>, <<req-ssr-peer-incarnation-compared,Frame incarnation compares against recorded peer incarnation>> and <<req-ssr-peer-newer-incarnation-recorded,A newer incarnation of a peer is recorded>>
+
+| Concurrent classification
+| <<req-ssr-peer-classification-no-stale-current,Concurrent events never promote stale incarnations to current>>, <<req-ssr-peer-classification-no-moved-back,Concurrent events never decrease recorded peer incarnations>> and <<req-ssr-peer-classification-no-cross-peer-tie,Concurrent events never cross-bind peers to wrong entries>>
+
+| Classification refusals and declared-source admission
+| <<req-ssr-peer-classification-refusal-reasons,Classification refuses frames as stale, undeclared, or overflow>> and <<req-ssr-peer-admission,Undeclared-source frames fail before taking table entries>>
+|===

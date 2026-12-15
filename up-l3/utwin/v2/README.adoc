@@ -1,161 +1,609 @@
-= Digital Twin (uTwin)
-%toc%
+= Digital Twin (uTwin v2)
+:toc:
 :sectnums:
 
-The key words "*MUST*", "*MUST NOT*", "*REQUIRED*", "*SHALL*", "*SHALL NOT*", "*SHOULD*", "*SHOULD NOT*", "*RECOMMENDED*", "*MAY*", and "*OPTIONAL*" in this document are to be interpreted as described in https://www.rfc-editor.org/info/bcp14[IETF BCP14 (RFC2119 & RFC8174)]
+// SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
 
-----
-SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+uTwin v2 (`core.utwin`, version `2.0`, `service_id = 3`) is a per-device cache of the last event received on each topic that flows through the local uBus.
+A local uEntity calls `GetLastMessages()` to retrieve the cached event for one or more topics without waiting for a new publication—for example, on first startup, after a restart, or when connecting to a new service.
+Because publications provide at-most-once delivery only in the intended case (messages can still be lost, and a retried point-to-point hop can deliver a duplicate; see xref:../../README.adoc[uP-L3 delivery semantics]) and a uTwin cache can evict entries or lose non-persistent state on restart, a lookup can miss even when a local subscriber exists; applications account for misses, and each requested topic is subject to per-topic permission checks.
 
-See the NOTICE file(s) distributed with this work for additional
-information regarding copyright ownership.
+== Overview
 
-This program and the accompanying materials are made available under
-the terms of the Apache License Version 2.0 which is available at
-https://www.apache.org/licenses/LICENSE-2.0
- 
-SPDX-FileType: DOCUMENTATION
-SPDX-License-Identifier: Apache-2.0
-----
-
-== Purpose
-
-In uProtocol, uEntities (might be abbreviated as *uE*, especially in diagrams) rely on other uEntities that expose services, named uServices. These uServices publish information, named events, on Topics, through the implementations of uProtocol. These events can be considered to represent updates to the uService _state._ The collection of last published event of each Topic of a uService therefore represents the current "public state" of the uService (public because some more internal states might exist without being exposed externally).
-
-An event published on a uDevice is propagated to all other uDevices that have at least one uEntity subscribed to the corresponding Topic, but only to those devices, These events can therefore be stored on the received devices "for free", i.e. without requiring a dedicated transmission. Storing the last event received per-topic, on each uDevice, therefore enables access without re-transmission overhead/cost/latency for uEntities running on the same device devices that wish to retrieve the last state of a uService, i.e. the last event published on a Topic. Implementing such storage mechanism essentially implements a digital twin mechanism for uEntities in the sense that uEntity's last known states are stored in all uDevice that are subscribed to the uService, and accessible by local uEntity. <<utwin-overview>> figure below provides a visual description of the context.
+In uProtocol, uServices (xref:../../../terms.adoc[Definition of Terms]) publish state updates as events on topics.
+The collection of the last event received for each topic of a uService forms that service's cached public state on the receiving uDevice.
+Publications that reach a uDevice—typically because at least one local uEntity subscribes to the topic—are cached as they arrive, so a later reader reuses the last event received instead of generating dedicated state-query traffic.
+The cached value is the last event the device received, not a guarantee of the publisher's most recent state: a lost publication leaves an older event in place.
 
 .uTwin
 [#utwin-overview]
 image::utwin.drawio.svg[uTwin]
 
-A uEntity requiring information/state from a uService will therefore subscribe to Topics of interest created by that uService. Consequently, once a uEntity is _connected_ *and* _subscribed to uServices it requires_, it will receive any state update (of interest, i.e. to which it subscribed). The unresolved issue is to define a mechanism that enables a uEntity to receive the "last known state" (published while the uEntity was not connected) of the uServices it relies on. A uEntity _connects_ for the following reasons:
+<<last-known-state-use-cases,Last-Known-State Deployment Use Cases>> summarizes illustrative deployment use cases showing which device roles typically query last-known state from which publishing roles: a device-to-device twin keeps the last received state accessible across intermittent connectivity, and an in-vehicle twin avoids re-publishing data when local apps start or subscribe. `Uncommon` cells classify deployment patterns only and are *not* protocol prohibitions.
 
-* Executed for the first time after installation
-* Connected to a new uService (e.g. cloud uEntity connecting to a new vehicle that enrolled to the service provided by the cloud uEntity)
-* uEntity restarting for whatever reason (uEntity crash, ignition off, system in deep sleep)
-
-The mechanism aimed at providing "last known uService state" to uEntities requiring it is also known as digital twin. While  this mechanism is usually used for replication of a state in remote devices (e.g. IoT device state replicated in Cloud), in our context, we also need a similar mechanism to deliver such last known state to local uEntities. <<last-known-state-use-cases>> below illustrates the usefulness of the uTwin:
-
-.Example Last-Known-State Use Cases
-[width="100%",cols="30%,25%,24%,21%",options="header",]
 [#last-known-state-use-cases]
+.Illustrative Last-Known-State Deployment Use Cases (Not Protocol Prohibitions)
+[width="100%",cols="34%,22%,22%,22%",options="header",]
 |===
-|*from \ to* |*Vehicle* |*Mobile* |*Cloud*
-|*Vehicle* |Yes |Yes |Yes
-|*Mobile* |Yes |No |Yes
-|*Cloud* |Yes |Yes |No
+|*Querying device \ Publishing device* |*Vehicle* |*Mobile* |*Cloud*
+|*Vehicle* |Typical |Typical |Typical
+|*Mobile* |Typical |Uncommon |Typical
+|*Cloud* |Typical |Typical |Uncommon
 |===
 
-Main justification for the need of digital twin are described below:
+== Architecture
 
-* **Device-to-device Twin: **
-  ** To enable remote Apps to access last published state (and received by the device)
-  ** To remain accessible even if connectivity is lost
-* **In-vehicle Twin: **
-  ** To avoid re-sending (re-publishing) data when apps are launched/subscribed
+Each uP-L3-capable uDevice hosts a local uTwin instance wired to its local uBus dispatcher.
+The uBus delivers every ingress `Publish` message to uTwin, which indexes entries by the full topic URI (including the publishing device's authority name) so that each entry holds only the last event received for that topic.
+All entries sharing a given remote authority name form the local cached twin of that device.
 
-This document suggests approaches to implement a digital twin concept for uProtocol.
+[.rule-id]
+~<<req-utwin-ubus-ingress-publish-delivery,[req&#126;utwin-ubus-ingress-publish-delivery&#126;1]>>~
 
-NOTE: The uTwin interface is link:../../../up-core-api/uprotocol/core/utwin/v2/utwin.proto[utwin.proto]
+[[req-utwin-ubus-ingress-publish-delivery]]
+[.specitem,oft-sid="req~utwin-ubus-ingress-publish-delivery~1",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+On a uDevice hosting uTwin, the local uBus *SHALL* deliver every ingress Publish message that flows through it to the local uTwin instance.
+--
 
+The full topic URI embeds the publishing device's authority name, service identifier, and resource identifier.
+Keying entries by it keeps one entry per topic and groups all cached topics from a given device (for example, `veha`) into that device's local twin.
 
-== Proposal
+.Events of a vehicle
+====
+Events for a vehicle include, for example, tire pressure, window position, gear position but also vehicle mode (driving, parked), and in general any information that is published within the vehicle for the purpose of operating it and activating its features.
+====
 
-The solution consists in creating a software component, named uTwin, that embodies this automatically created and updated digital twin component. The uTwin component is connected to the communication framework (i.e. the uBus) of each device in charge of dispatching messages.
+.Tire pressure stored by the cloud uTwin
+====
+If a cloud application `MyApp` subscribes to the tire pressure of a vehicle with authority `veha`, then each new tire pressure value that `veha` publishes is forwarded toward the cloud and to `MyApp` (at most once in the intended case, subject to loss or hop-retry duplication per xref:../../README.adoc[uP-L3 delivery semantics]). The uTwin instance running on the cloud also receives each arriving event and stores it keyed by the full topic URI (for example, `//veha/8001/1/1/8001`), so that other software can later request the last received tire pressure from the cloud uTwin. That request can still miss, for example after the cloud uTwin restarts with a cache that is not persistent.
+====
 
-* Every publish message that flows through the uBus *SHALL* be “delivered” to uTwin
+<<utwin-sequence-diagram,uTwin Sequence Diagram>> traces how ingress publications populate the local uTwin cache without manual data-model definitions or extra transport traffic beyond what active subscribers already receive.
 
-the uTwin stores the published message using a _primary key_ to enable local software components to retrieve it. This _primary key_ is the full name of the Topic, hence also including the device name. The fact that the _primary key_ represents a topics ensures that only the last event of a given Topic is stored in the uTwin. The collection of events stored in a uTwin instance of a device, whose keys include a specific device name (e.g. deviceA), represent the digital twin of that device (deviceA in our example).
-
-Examples of events for a vehicle may include tire pressure, window position, gear position but also vehicle mode (driving, parked), and in general any information that is published within the vehicle for the purpose of operating it and activating its features.
-
-So, for example, if a cloud application MyApp subscribes to the tire pressure of a given vehicle (named vehA), then every time vehA publishes a new value for the tire pressure, the event will be delivered to the cloud and to MyApp. The uTwin instance running on the cloud will also receive this information and store it with the primary key including the vehicle name vehA and the topic name TirePressure, so that any other software subsequently wishing to access the tire pressure can simply request it from the cloud uTwin.
-
-<<utwin-sequence-diagram>> below illustrates the overall mechanism, with special focus on the following properties:
-
-* Implicit (automatically inferred) digital twin model: no need for manual definition of the dig twin model
-* Dynamic model creation, based on events that flow through the distributed communication framework  (named uProtocol Implementation in the diagram) and storage of device states (represented by the collection of service topics of a device)
-* uTwin of each device received all events flowing through the device, therefore creating a local dig twin accessible by all apps local to this device
-* Only events that must be transferred due to existing subscribers are transmitted, and therefore stored in a remote device (therefore minimizing communication overhead related to utwin management)
-
-.uTwin Sequence Diagram
 [#utwin-sequence-diagram]
-image::utwin.png[uTwin Sequence Diagram]
+.uTwin Sequence Diagram (illustrative vendor-assigned type `0x8001` on lowercase authority `veha`; message fields in shorthand)
+====
+[mermaid]
+ifdef::env-github[[source,mermaid]]
+----
+sequenceDiagram
+    participant Pub as Vehicle Service<br/>(veha)
+    participant Str as Vehicle uStreamer
+    participant Bus as Cloud uBus
+    participant Twin as Cloud uTwin
+    participant Sub as Subscribed Cloud App
+    participant Req as Querying Cloud uEntity
 
-uTwin brings 2 novelties:
+    Pub->>Str: Publish(source: "//veha/8001/1/1/8001", payload: 78)
+    Str->>Bus: Forward Publish("//veha/8001/1/1/8001", payload: 78)
+    Bus-)Twin: Deliver ingress Publish("//veha/8001/1/1/8001", payload: 78)
+    Note over Twin: Store last received event under key //veha/8001/1/1/8001
+    Bus-)Sub: Deliver Publish("//veha/8001/1/1/8001", payload: 78)
+    Req->>Twin: GetLastMessages(topics: ["//veha/8001/1/1/8001"])
+    Twin-->>Req: GetLastMessagesResponse([MessageResponse(topic: "//veha/8001/1/1/8001", status: Ok, message: payload 78)])
+----
 
-* It fully automates the manual task of creating the data model of the digital twin
-* It dynamically adapts the content of the digital twin exactly to the data requested by the consumers, therefore optimizing data transmission and storage
+. Vehicle `veha` publishes tire pressure `78` on topic `//veha/8001/1/1/8001` (lowercase authority `veha` per xref:../../../basics/uri.adoc#dsn-uri-host-only[authority grammar]; illustrative vendor-assigned `ue_type_id = 0x8001` from the `0x8000`–`0xFFFE` range in xref:../../../basics/name_number_registry.adoc#uentity-id-ranges[uEntity ID ranges]); a cloud application has subscribed to that topic.
+. The vehicle uStreamer forwards the publication to the cloud. The cloud uBus delivers it to the cloud uTwin, which stores it under key `//veha/8001/1/1/8001`, and to the subscribing application.
+. Later, another cloud uEntity calls `GetLastMessages(topics: ["//veha/8001/1/1/8001"])`.
+. The cloud uTwin returns one `MessageResponse` whose `topic` is `//veha/8001/1/1/8001`, whose `status.code` is `UCode.Ok`, and whose `message` carries the publication with payload `78`.
 
-It relies on 2 primary mechanisms (that themselves leverage properties of the communication framework):
+The diagram writes `status: Ok` and `message: payload 78` as shorthand.
+On the wire, `MessageResponse.status` is a `UStatus` that holds the code, and `MessageResponse.message` is a `UMessage` that holds the publication; the expanded response is:
 
-* uTwin component being “plugged” into the local bus to collect all events flowing through the communication framework of the device
-* uTwin storing the events using the Topic, which ‘embeds’ the device name, as primary key, so that they can serve as the digital twin model of remote devices when requested to provide the state (i.e. Topic value) of a given device
+....
+GetLastMessagesResponse {
+  responses: [
+    MessageResponse {
+      topic:   UUri { authority_name: "veha", ue_type_id: 0x8001,
+                      ue_instance_id: 1, ue_version_major: 1,
+                      resource_id: 0x8001 }
+      status:  UStatus { code: OK }
+      message: UMessage { attributes: { type: PUBLISH,
+                                        source: //veha/8001/1/1/8001, ... },
+                          payload: <tire pressure 78> }
+    }
+  ]
+}
+....
 
-=== uTwin, a distributed cache...
+Checks on this page compare the contained code, `status.code`, and test the presence of `MessageResponse.message`.
+====
 
-The Platform itself (which uTwin is part of) is acting as a distributed cache for the state of all devices connected in the network. Each cache (i.e. uTwin) instance only keeps the subset of the overall devices services states that flows through the device during "normal" event routing operations, therefore not generating any communications overhead.
+A door-lock trace works the same way with its own topic and payload `Locked`.
 
-A Topic is a cache entry that can be refreshed individually. Refreshing cache instances happens automatically as new data propagates through the network of buses
+=== Distributed cache behavior
 
-uTwin instances act as a distributed network of caches that can communicate to retrieve values without requesting a new publication, in case a uTwin instance is lacking a Topic entry in its own cache, by retrieving the last event from the cache (uTwin instance) running on the same device as the publisher of the topic. Using the analogy of a cache, it may also be useful to implement, later, a `flush()` command, that would remove the last known state for specific Topics, or all Topics of a given uDevice, etc.
+Each uTwin instance caches only the topics that flow through its own uDevice during normal routing, refreshed automatically as new ingress publications arrive.
+When a local lookup for a remote topic finds no entry or a stale one, the local uTwin instance can query the uTwin instance on the publisher's device via RPC rather than requesting a new publication (<<dsn-utwin-remote-rpc-fallback-optional,optional remote fallback>>).
 
+=== Hosting, storage and bundling
 
-== Interface
-The proposal defines a new Digital Twin service, named uTwin, exposing the following API:
+[.rule-id]
+~<<req-utwin-l3-device-hosting,[req&#126;utwin-l3-device-hosting&#126;1]>>~
 
-=== Access to last known state
+[[req-utwin-l3-device-hosting]]
+[.specitem,oft-sid="req~utwin-l3-device-hosting~1",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+A uP-L3-capable uDevice *MUST* run a uTwin instance.
+--
 
-*API: `rpc GetLastMessages(uprotocol.v1.UUriBatch) returns (GetLastMessagesResponse)`*
+[.rule-id]
+~<<req-utwin-store-last-published-event,[req&#126;utwin-store-last-published-event&#126;2]>>~
 
-`GetLastMessages()` sends back the last uMessages for a given set of topics. What is returned is a list of MessageResponse with the status for message retrieval and the event itself if uTwin was able to fetch it. uTwin will also return status for those messages that it was unable to fetch (i.e. due to `NOT_FOUND` or `PERMISSION_DENIED`). uTwin's behavior is similar to a cache, it therefore has no "obligation" to retain the data and in worst case it will simply not provide the last published event.  Applications that make use of uTwin *MUST* therefore account for the possibility that the uTwin cannot deliver the event they are requesting. This may happen in the following cases:
+[[req-utwin-store-last-published-event]]
+[.specitem,oft-sid="req~utwin-store-last-published-event~2",oft-title="uTwin stores the most recently received event in arrival order for each managed topic",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+A uTwin instance *MUST* store, for each topic it manages (each ingress topic admitted by its configured storage scope, including events received via uStreamers for local subscribers, subject to memory capacity, eviction policy, and non-persistent restarts under <<access-and-misses,access and cache misses>>), the event it most recently received (in arrival order).
+--
 
-* uTwin is out of memory and cannot store new incoming events (the policy that defines what events are prioritized to be stored is implementation-dependent)
-* uTwin has restarted and its internal cache that stores the last events is not persistent
+[.rule-id]
+~<<req-utwin-replacement-failure-invalidates-prior,[req&#126;utwin-replacement-failure-invalidates-prior&#126;1]>>~
 
-The implementation of `GetLastEvent()` *MUST* enforce permissions associated with the Topic being requested
+[[req-utwin-replacement-failure-invalidates-prior]]
+[.specitem,oft-sid="req~utwin-replacement-failure-invalidates-prior~1",oft-title="Failed replacement invalidates any prior cached event for that topic",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When a uTwin instance receives a newer event `P2` for a topic that already holds an earlier cached event `P1` and cannot store `P2` (for example, due to memory exhaustion or its eviction policy), the uTwin instance *MUST* invalidate the prior cached entry `P1` so the topic's local entry becomes _absent_ rather than returning the superseded `P1`.
+--
 
-=== Set last known state
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm11,GLM11>>)
 
-*API: `rpc SetLastMessage(uprotocol.v1.UMessage) returns (uprotocol.v1.UStatus)`*
+Each uDevice with at least one local subscriber to a topic therefore retains the last event it received on that topic, subject to the cache-miss conditions under <<access-and-misses,access and cache misses>>.
+Arrival order governs replacement: if publication `P2` is lost in transit, the cache keeps the earlier `P1`; if `P2` arrives before a delayed `P1`—or if a retried point-to-point hop delivers a delayed duplicate of `P1` after `P2` has already arrived—the cache ends holding `P1`, the event most recently received in arrival order.
+By contrast, once a newer event `P2` actually arrives at uTwin and cannot be stored (for example, under memory exhaustion or eviction), <<req-utwin-replacement-failure-invalidates-prior,replacement-failure invalidation>> removes `P1` so the local entry becomes _absent_ (yielding `UCode.NotFound` if no remote fallback succeeds), never serving superseded `P1` as if `P2` had not arrived.
 
-A call to SetLastMessage (typically from a uBus) to update the uTwin internal cache with a message for a given topic (UMessage.source). Return value status.Code is one of:
-- OK if UMessage was successfully stored in uTwin
-- INVALID argument if uTwin encountered an issue with UMessage content (source field in particular)
-- PERMISSION_DENIED if requesting uEntity does not have permission to access the Topic
-- RESOURCE_EXHAUSTED if uTwin has no more memory available to store new UMessages
+[.rule-id]
+~<<dsn-utwin-bundling-permitted,[dsn&#126;utwin-bundling-permitted&#126;1]>>~
 
-=== Remote last known state
+[[dsn-utwin-bundling-permitted]]
+[.specitem,oft-sid="dsn~utwin-bundling-permitted~1",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+An implementation *MAY* bundle uTwin with other core uProtocol components for optimization purposes.
+--
 
-A uTwin instance *MUST* run on each uDevice. Each uTwin instance *MUST* store the last published event on each Topic it 'manages', including event received by Streamers (therefore remotely published)  and published to 'local' subscribers.
+[.rule-id]
+~<<req-utwin-expose-core-service,[req&#126;utwin-expose-core-service&#126;1]>>~
 
-With this mechanism, all devices with at least 1 subscriber of a given Topic will receive, and keep the last event on the Topic.
+[[req-utwin-expose-core-service]]
+[.specitem,oft-sid="req~utwin-expose-core-service~1",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+A uDevice hosting uTwin *MUST* expose the uTwin service as a core service regardless of whether uTwin is deployed standalone or bundled with other core components.
+--
 
-While uTwin is a standalone functional entity, for implementation purposes it *MAY* be bundled with other core uProtocol components for optimization purposes. Whatever the implementation choice, the uTwin service *MUST* be exposed as a core service available on each uDevice
+[[utwin-worked-deployment]]
+.Deployment with one keyed cache per device
+====
+This example shows one way to satisfy <<req-utwin-l3-device-hosting,device hosting>>, <<req-utwin-expose-core-service,core-service exposure>>, <<req-utwin-ubus-ingress-publish-delivery,uBus ingress delivery>> and <<req-utwin-store-last-published-event,last-arrival storage>>; it is not the only conforming layout.
 
-== Implementation Principle
+* A single uTwin instance per device stores `(Topic UUri, UMessage)` pairs in one map keyed by the full topic URI.
+* The local dispatcher acting in the xref:../../../up-l2/dispatchers/README.adoc#dispatcher-types[uBus role] feeds every incoming `Publish` message to that instance, which replaces the entry for the message's topic.
+* In this deployment, egress `Publish` messages are forwarded copies of already-received ingress publications, so they carry no event that the instance has not already seen.
 
-The basic idea of uTwin is to store pairs of (Topic, CE), Topic (i.e. in the format of an uri, therefore including the device name, publishing uEntity and resource) being used as a key for queries.
+A partitioned cache, several internal stores, or any other representation conforms equally, provided the observable results on this page hold for every managed topic.
+====
 
-One uTwin instance per device is created. The uBus of each device is responsible to feed the uTwin database by calling `SetLastMessage()` for each *incoming* CE with `type=pub` that it routes, therefore achieving the desired behavior of a creating a cache of all received events on the device.
+[[getlastmessages]]
+== GetLastMessages()
 
-NOTE: *MUST* store ingress (to the uBus) published events; egress are merge copies of ingress, therefore mere copies
+`GetLastMessages()` is the single uTwin operation.
+A caller names a batch of topics; uTwin answers with one self-identifying result per topic.
+Each result is decided independently: a denied topic, a missing topic and a cached topic can appear side by side in one successful response.
 
-=== Unitary Access
+The rules form four layers, which this chapter presents in order:
 
-Access to a Topic is done with subscriptions. The intrinsic property of a subscription is that all events published, to said topic, will be received by the subscriber.
+. *Interface* — the wire shape of the request and response (<<utwin-interface,Interface>>).
+. *Batch domain and correspondence* — which batches are portable and how results map to topics (<<utwin-batches,Batch domain and correspondence>>).
+. *Access and misses* — permissions, and what callers expect when nothing is cached (<<access-and-misses,Access and cache misses>>).
+. *Lookup outcomes* — how a permitted topic's result follows from its cache state and the freshness policy (<<lookup-outcomes,Lookup outcomes>>).
 
-In some cases, a uEntity might require one-time access to a Topic, that is, to receive only the last event published on a Topic, without receiving future events that will be published. uTwin can be used for this purpose. There are 4 possible cases in this scenario:
+[[utwin-interface]]
+=== Interface
 
-* *The requested Topic(s) is already subscribed by another uEntity running on the same device:*
-  ** The last published message(s) has already been stored in the uTwin instance for the device, and as a result, can simply be returned when requested by `GetLastMessages()`
+*API:* `rpc GetLastMessages(GetLastMessagesRequest) returns (GetLastMessagesResponse)`
 
-* *The requested Topic has _never_ been subscribed by any uEntity running on the same device:*
-  **No event has ever been stored for said Topic because no event has ever been received! One property of any uTwin instance is that it automatically stores the last event of _all_ active Topics of the device it runs on, as long as there is _at least_ one subscriber of this Topic.
-  **To retrieve the last published event, the remote uTwin sends a rpc request to the uTwin instance running on the device where the service publishing the data runs. Otherwise, the uTwin could return an error, indicating that no such event is stored in the uTwin instance
+`GetLastMessagesRequest.topics` is a `UUriBatch` of topic URIs.
+`GetLastMessagesResponse.responses` is a `repeated MessageResponse` list in which each entry carries the requested `topic`, a `status` (`UStatus`) and, on success only, the cached event in `message` (`UMessage`).
 
-* *The request Topic had a subscriber in the past but the subscriber has unsubscribed. The last event received on the device (and therefore stored in the uTwin instance) is now outdated:*
-  ** The only way that uTwin can get a hint of this scenario is by looking at the published date of the stored CE. If the CE is considered "too old", uTwin retrieves the latest value using the same mechanism as described in the previous case.
+[.rule-id]
+~<<req-utwin-interface,[req&#126;utwin-interface&#126;1]>>~
 
-* *The requested Topic never had a subscriber:*
-  ** In this scenario, with current uProtocol specification, the uTwin will return an error  `UNAVAILABLE`
+[[req-utwin-interface]]
+[.specitem,oft-sid="req~utwin-interface~1",oft-title="The uTwin service implements the utwin.proto protobuf service interface",oft-needs="dsn,impl,utest",oft-tags="uTwin"]
+--
+The uTwin service *MUST* implement the protobuf service interface defined in link:../../../up-core-api/uprotocol/core/utwin/v2/utwin.proto[utwin.proto], comprising the single `uTwin` service (`core.utwin`, version `2.0`, `service_id = 3`), its single RPC `GetLastMessages(GetLastMessagesRequest) returns (GetLastMessagesResponse)` (`method_id = 1`), and its message schemas (`GetLastMessagesRequest`, `GetLastMessagesResponse`, and `MessageResponse`).
+
+*Interface scope boundary.*
+Per-topic runtime access-control, cache-miss and result-correspondence behaviors noted in the protobuf comments belong to the items under <<utwin-batches,batch domain and correspondence>>, <<access-and-misses,access and cache misses>> and <<lookup-outcomes,lookup outcomes>> rather than to this interface-conformance requirement.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: review, test
+* *review*
+** Artifact: the uTwin service definition and its RPC dispatch table.
+** Accept when: the definition matches `uprotocol.core.utwin.v2.uTwin` (`service_name = "core.utwin"`, `service_version_major = 2`, `service_version_minor = 0`, `service_id = 3`), RPC `GetLastMessages` (`method_id = 1`), and the `GetLastMessagesRequest`, `GetLastMessagesResponse` and `MessageResponse` wire schemas in `utwin.proto`.
+* *test*
+** Stimulus: send one `GetLastMessagesRequest` serialized under `utwin.proto` naming the three distinct concrete topics `[H, M, D]` of case <<case-glm1,GLM1>>.
+** Pass when: the reply decodes under `utwin.proto` as a `GetLastMessagesResponse` and every entry of `responses` decodes as a `MessageResponse` with a `UUri` `topic`, a `UStatus` `status` and, where present, a `UMessage` `message`.
+Case <<case-glm1,GLM1>> evaluates the contents of this same decoded response.
+
+[[utwin-batches]]
+=== Batch domain and correspondence
+
+The schema says little about batches: `UUriBatch` is a plain repeated list, so the wire admits wildcard patterns, method URIs, an empty list and repeated topics alike.
+uTwin narrows that to a portable domain.
+A request whose topics are all concrete topic URIs, each named once and at least one in total, yields—whenever the call succeeds—one self-identifying `MessageResponse` per distinct topic (<<dsn-utwin-getlastmessages-batch-correspondence,batch correspondence>>), with each permitted topic's individual outcome governed by the serving instance's <<req-utwin-freshness-policy-documented,documented freshness policy>> and optional <<dsn-utwin-remote-rpc-fallback-optional,remote fallback>>.
+A request naming a wildcard or a non-topic URI is refused outright, because a cache keyed by exact topic has no lookup to perform for a pattern.
+Empty and repeated batches lie outside the portable domain; their handling is left to the implementation.
+
+[.rule-id]
+~<<def-utwin-concrete-topic-uri,[def&#126;utwin-concrete-topic-uri&#126;1]>>~
+
+[[def-utwin-concrete-topic-uri]]
+[.specitem,oft-sid="def~utwin-concrete-topic-uri~1",oft-title="Definition of a concrete topic URI for GetLastMessages()",oft-tags="uTwin"]
+--
+A _concrete topic URI_ is a semantically valid UUri under xref:../../../basics/uri.adoc#uri-definition[URI validity rules] (excluding decoded but semantically invalid values such as `ue_instance_id = 0` or an invalid `authority_name`) that contains no wildcard value in any field under xref:../../../basics/uri.adoc#pattern-matching[UUri pattern matching] and whose `resource_id` lies in the Publish topic range `0x8000`–`0xFFFE` of xref:../../../basics/uattributes.adoc#dsn-up-attributes-publish-source[Publish source UUris].
+--
+
+[.rule-id]
+~<<dsn-utwin-getlastmessages-nonconcrete-topic-rejected,[dsn&#126;utwin-getlastmessages-nonconcrete-topic-rejected&#126;1]>>~
+
+[[dsn-utwin-getlastmessages-nonconcrete-topic-rejected]]
+[.specitem,oft-sid="dsn~utwin-getlastmessages-nonconcrete-topic-rejected~1",oft-title="uTwin fails a GetLastMessages() call naming a non-concrete topic with InvalidArgument",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When `GetLastMessagesRequest.topics` contains any entry that is not a <<def-utwin-concrete-topic-uri,concrete topic URI>>, the uTwin service *MUST* fail the whole `GetLastMessages()` call with `UCode.InvalidArgument` before looking up any requested topic.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm3,GLM3>>)
+
+[.rule-id]
+~<<dsn-utwin-getlastmessages-batch-correspondence,[dsn&#126;utwin-getlastmessages-batch-correspondence&#126;1]>>~
+
+[[dsn-utwin-getlastmessages-batch-correspondence]]
+[.specitem,oft-sid="dsn~utwin-getlastmessages-batch-correspondence~1",oft-title="uTwin returns one MessageResponse per requested topic for a portable batch",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When the uTwin service returns a `GetLastMessagesResponse` for a request whose `topics` batch is nonempty and consists of distinct <<def-utwin-concrete-topic-uri,concrete topic URIs>>, the response *MUST* contain exactly one `MessageResponse` per requested topic, whose `topic` field equals that requested topic.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm1,GLM1>>, <<case-glm2,GLM2>>)
+
+[NOTE]
+====
+*Why correspondence is by topic, not by position.*
+`utwin.proto` defines no ordering for `responses`, so each entry names its own `topic` and callers match entries by that field rather than by list index.
+A call that fails as a whole—for example with `UCode.InvalidArgument`—returns no `responses` list at all; a permission denial or a miss on one topic never fails the call, but appears as that topic's own result.
+The repeated `responses` field itself carries no wire lower bound; portable nonempty distinct batches yield one entry per requested topic.
+====
+
+.Batches outside the portable domain (illustrative implementation choices)
+====
+These are examples only; no portable caller relies on any of them.
+
+* An empty batch `[]` can fail the call with `UCode.InvalidArgument`, or succeed with an empty `responses` list.
+* A repeated batch `[A, A, B]` can produce one entry per distinct topic (`A`, `B`), or one entry per input element (two for `A`, one for `B`).
+
+Whatever an implementation chooses, every entry it does return obeys the per-topic permission and lookup items below; repeating a topic never bypasses its permission check.
+Portable callers pass nonempty batches of distinct concrete topic URIs.
+====
+
+[[access-and-misses]]
+=== Access and cache misses
+
+Although uTwin stores the last event received for each topic it manages, a lookup can still miss.
+A cache miss does not remove uTwin's storage duty for managed topics; common causes of a miss include:
+
+* no event for the topic reached the device (for example, a publication was lost in transit);
+* uTwin ran out of memory and could not store the incoming event under its eviction policy, which decides which events are kept and is implementation-dependent (if an earlier entry `P1` existed for that topic and replacement `P2` cannot be stored, <<req-utwin-replacement-failure-invalidates-prior,replacement-failure invalidation>> invalidates `P1` so the topic's local entry is _absent_); or
+* uTwin restarted with a non-persistent cache.
+
+[.rule-id]
+~<<req-utwin-client-handle-cache-miss,[req&#126;utwin-client-handle-cache-miss&#126;1]>>~
+
+[[req-utwin-client-handle-cache-miss]]
+[.specitem,oft-sid="req~utwin-client-handle-cache-miss~1",oft-needs="impl,utest",oft-tags="ServiceConsumer"]
+--
+Applications that use uTwin *MUST* account for the possibility that uTwin cannot deliver a requested last published event.
+--
+
+Once a request passes whole-batch topic validation (<<dsn-utwin-getlastmessages-nonconcrete-topic-rejected,non-concrete topic rejection>>, Step 0 of the <<utwin-decision-order,combined decision order>>), per-topic permission comes first for every requested topic: only a permitted topic proceeds to local cache lookup or to any query of another uTwin instance.
+
+[.rule-id]
+~<<req-utwin-getlastmessages-permissions,[req&#126;utwin-getlastmessages-permissions&#126;1]>>~
+
+[[req-utwin-getlastmessages-permissions]]
+[.specitem,oft-sid="req~utwin-getlastmessages-permissions~1",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+A uTwin service implementation of `GetLastMessages()` *MUST* enforce permissions associated with each requested topic, returning `UCode.PermissionDenied` without a `message` in the corresponding `MessageResponse` when the caller is not permitted to read that topic.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm1,GLM1>>, <<case-glm4,GLM4>>, <<case-glm9,GLM9>>)
+
+[.rule-id]
+~<<req-utwin-no-local-lookup-on-denied,[req&#126;utwin-no-local-lookup-on-denied&#126;1]>>~
+
+[[req-utwin-no-local-lookup-on-denied]]
+[.specitem,oft-sid="req~utwin-no-local-lookup-on-denied~1",oft-title="uTwin performs no local cache lookup for a topic the caller is not permitted to read",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When a caller fails the per-topic permission check of <<req-utwin-getlastmessages-permissions,per-topic permissions>> for a requested topic, the local uTwin service *MUST NOT* perform a local cache lookup for that topic.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm4,GLM4>>)
+
+[.rule-id]
+~<<req-utwin-no-remote-fallback-on-denied,[req&#126;utwin-no-remote-fallback-on-denied&#126;1]>>~
+
+[[req-utwin-no-remote-fallback-on-denied]]
+[.specitem,oft-sid="req~utwin-no-remote-fallback-on-denied~1",oft-title="uTwin sends no remote fallback request for a topic the caller is not permitted to read",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When a caller fails the per-topic permission check of <<req-utwin-getlastmessages-permissions,per-topic permissions>> for a requested topic, the local uTwin service *MUST NOT* send a remote `GetLastMessages()` RPC fallback request for that topic.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm4,GLM4>>)
+
+[NOTE]
+====
+*Why a denial also stops the remote query.*
+A remote query reveals which topics a caller asked about and spends another device's resources on a result the caller can never receive.
+Stopping at the permission check keeps a denied topic's cost and visibility identical whether or not it happens to be cached locally.
+====
+
+[[lookup-outcomes]]
+=== Lookup outcomes
+
+Continuous access to a topic uses a subscription, which delivers subsequent publications under intended at-most-once semantics (subject to loss or hop-retry duplication per xref:../../README.adoc[uP-L3 delivery semantics]).
+When a uEntity needs only the last event received without subscribing to future events, it queries uTwin with `GetLastMessages()`.
+
+For a permitted topic, the result depends on two independent facts: what the local cache actually holds, and how the serving instance's freshness policy classifies it.
+Subscription history decides neither; an ingress publication can populate uTwin even without a current local subscriber, and an entry exists only while the cache holds it.
+Arrival order still governs which event an entry holds (<<req-utwin-store-last-published-event,last-arrival storage>>); the freshness policy only classifies that event, and never reorders or replaces it.
+
+[.rule-id]
+~<<def-utwin-entry-freshness,[def&#126;utwin-entry-freshness&#126;1]>>~
+
+[[def-utwin-entry-freshness]]
+[.specitem,oft-sid="def~utwin-entry-freshness~1",oft-title="Definition of absent, fresh and stale local entries for GetLastMessages()",oft-tags="uTwin"]
+--
+A requested topic's local entry is _absent_ when the local uTwin cache holds no event for that topic at lookup time; otherwise the entry is _fresh_ or _stale_ as classified at lookup time by the serving instance's <<req-utwin-freshness-policy-documented,documented freshness policy>>.
+--
+
+[.rule-id]
+~<<req-utwin-freshness-policy-documented,[req&#126;utwin-freshness-policy-documented&#126;1]>>~
+
+[[req-utwin-freshness-policy-documented]]
+[.specitem,oft-sid="req~utwin-freshness-policy-documented~1",oft-title="A uTwin implementation documents its freshness policy",oft-needs="uman",oft-tags="uTwin"]
+--
+A uTwin service implementation *MUST* document a freshness policy that states the observation it uses to classify a cached event as fresh or stale, the clock against which that observation is compared (if any), which side of the classification boundary counts as stale, and whether a stale event remains available to callers.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: review (<<case-glm10,GLM10>>)
+
+.Freshness policies (illustrative)
+====
+* _Age since local receipt:_ an event is stale when at least 60 s have passed since the local uTwin received it, read from the instance's monotonic clock; a stale event remains available.
+* _Publisher timestamp:_ an event is stale when its `UAttributes` creation time is more than 30 s older than the local wall clock; a stale event is unavailable.
+* _Subscription lapse:_ an event becomes stale once the last local subscriber to its topic has unsubscribed; a stale event remains available.
+
+Each policy names its observation, clock, boundary and stale availability, so a test can fix all four.
+====
+
+The table below gives the combined decision order: Step 0 validates the whole batch before any per-topic decision runs; only after Step 0 succeeds do Steps 1–5 decide each requested topic independently.
+It is navigation only: each row links the item that decides the result.
+
+[#utwin-decision-order]
+.Combined whole-batch and per-topic decision order (navigation; the linked items govern)
+[cols="1,4,4",options="header"]
+|===
+| Step | Applies when | Governing items
+
+| 0 (whole call)
+| Any entry in `GetLastMessagesRequest.topics` is not a <<def-utwin-concrete-topic-uri,concrete topic URI>> (for example `[D, W]` where `D` would be denied and `W` is a wildcard): fail the whole call with `UCode.InvalidArgument`, no `responses` list, zero local cache lookups and zero remote queries
+| <<dsn-utwin-getlastmessages-nonconcrete-topic-rejected,Non-concrete topic rejected>>
+
+| 1 (per topic)
+| Valid batch; caller is not permitted to read the topic, whatever the cache holds (no local cache lookup and no remote fallback)
+| <<req-utwin-getlastmessages-permissions,Per-topic permissions>>; <<req-utwin-no-local-lookup-on-denied,no local lookup when denied>>; <<req-utwin-no-remote-fallback-on-denied,no fallback when denied>>
+
+| 2 (per topic)
+| Valid batch; permitted; local entry fresh
+| <<dsn-utwin-getlastmessages-fresh-hit,Fresh local hit>>
+
+| 3 (per topic)
+| Valid batch; permitted remote topic; local entry absent or stale
+| <<dsn-utwin-remote-rpc-fallback-optional,Optional remote fallback>>; <<dsn-utwin-remote-rpc-fallback-result,remote fallback result>>
+
+| 4 (per topic)
+| Valid batch; permitted; local entry stale and available; no event retrieved remotely
+| <<dsn-utwin-getlastmessages-stale-outcome,Stale event served>>
+
+| 5 (per topic)
+| Valid batch; permitted; local entry absent, or stale and unavailable; no event retrieved remotely
+| <<dsn-utwin-getlastmessages-notfound,Not-found result>>
+|===
+
+[.rule-id]
+~<<dsn-utwin-getlastmessages-fresh-hit,[dsn&#126;utwin-getlastmessages-fresh-hit&#126;1]>>~
+
+[[dsn-utwin-getlastmessages-fresh-hit]]
+[.specitem,oft-sid="dsn~utwin-getlastmessages-fresh-hit~1",oft-title="uTwin returns Ok with the cached event for a permitted topic with a fresh local entry",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When `GetLastMessages()` is called for a requested topic that passes the per-topic permission check and whose local entry is _fresh_ under <<def-utwin-entry-freshness,local entry freshness>>, the uTwin service *MUST* return `UCode.Ok` with the locally cached event in that topic's `MessageResponse`.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm1,GLM1>>, <<case-glm5,GLM5>>)
+
+[.rule-id]
+~<<dsn-utwin-remote-rpc-fallback-optional,[dsn&#126;utwin-remote-rpc-fallback-optional&#126;2]>>~
+
+[[dsn-utwin-remote-rpc-fallback-optional]]
+[.specitem,oft-sid="dsn~utwin-remote-rpc-fallback-optional~2",oft-title="uTwin is permitted to query the publisher's uTwin for a permitted remote topic that is absent or stale locally",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When `GetLastMessages()` is called for a remote topic that passes the per-topic permission check and whose local entry is _absent_ or _stale_ under <<def-utwin-entry-freshness,local entry freshness>>, the local uTwin service *MAY* send an RPC request to the uTwin instance running on the publisher's device to retrieve the last event that instance received.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm7,GLM7>>, <<case-glm8,GLM8>>)
+
+[.rule-id]
+~<<dsn-utwin-remote-rpc-fallback-result,[dsn&#126;utwin-remote-rpc-fallback-result&#126;1]>>~
+
+[[dsn-utwin-remote-rpc-fallback-result]]
+[.specitem,oft-sid="dsn~utwin-remote-rpc-fallback-result~1",oft-title="uTwin returns Ok with the event retrieved by a remote fallback",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When a remote retrieval under <<dsn-utwin-remote-rpc-fallback-optional,optional remote fallback>> returns an event for a requested topic, the local uTwin service *MUST* return `UCode.Ok` with that retrieved event in that topic's `MessageResponse`.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm7,GLM7>>, <<case-glm8,GLM8>>)
+
+[.rule-id]
+~<<dsn-utwin-getlastmessages-stale-outcome,[dsn&#126;utwin-getlastmessages-stale-outcome&#126;1]>>~
+
+[[dsn-utwin-getlastmessages-stale-outcome]]
+[.specitem,oft-sid="dsn~utwin-getlastmessages-stale-outcome~1",oft-title="uTwin returns Ok with an available stale event when no remote event is retrieved",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When `GetLastMessages()` is called for a requested topic that passes the per-topic permission check, whose local entry is _stale_ under <<def-utwin-entry-freshness,local entry freshness>> with its event available under the documented freshness policy, and for which no event is retrieved from a remote uTwin, the uTwin service *MUST* return `UCode.Ok` with the locally cached stale event in that topic's `MessageResponse`.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm5,GLM5>>, <<case-glm7,GLM7>>)
+
+[.rule-id]
+~<<dsn-utwin-getlastmessages-notfound,[dsn&#126;utwin-getlastmessages-notfound&#126;2]>>~
+
+[[dsn-utwin-getlastmessages-notfound]]
+[.specitem,oft-sid="dsn~utwin-getlastmessages-notfound~2",oft-title="uTwin returns NotFound without a message when no event is available for a permitted topic",oft-needs="impl,utest",oft-tags="uTwin"]
+--
+When `GetLastMessages()` is called for a requested topic that passes the per-topic permission check, whose local entry under <<def-utwin-entry-freshness,local entry freshness>> is either _absent_ or _stale_ with its event unavailable under the documented freshness policy, and for which no event is retrieved from a remote uTwin, the uTwin service *MUST* return `UCode.NotFound` without a `message` in that topic's `MessageResponse`.
+--
+
+[horizontal]
+Allocated to:: the uTwin service
+Verification:: test (<<case-glm1,GLM1>>, <<case-glm6,GLM6>>, <<case-glm7,GLM7>>, <<case-glm8,GLM8>>)
+
+[NOTE]
+====
+*Why a retrieved event is not promised to be newer.*
+The publisher's uTwin also stores by arrival order, so the event it returns is the last one _it_ received.
+That event can be older than the local stale one; uTwin returns what it retrieved and makes no comparative freshness claim.
+A failed or empty remote query counts as "no event retrieved", and the result falls back to step 4 or 5.
+====
+
+.One request, three outcomes
+====
+A caller can read topics H and M but not D.
+H has a fresh cached event with payload `21`; M has no cached event and no remote event is retrieved; D has a cached event.
+`GetLastMessages(topics: [H, M, D])` succeeds with three entries, in any order:
+
+* H — `status.code = UCode.Ok`, `message` carrying payload `21` (<<dsn-utwin-getlastmessages-fresh-hit,fresh local hit>>);
+* M — `status.code = UCode.NotFound`, no `message` (<<dsn-utwin-getlastmessages-notfound,not-found result>>);
+* D — `status.code = UCode.PermissionDenied`, no `message`, zero local cache reads for D, and zero remote queries for D (<<req-utwin-getlastmessages-permissions,per-topic permissions>>, <<req-utwin-no-local-lookup-on-denied,no local lookup when denied>>, <<req-utwin-no-remote-fallback-on-denied,no fallback when denied>>).
+
+By contrast, `GetLastMessages(topics: [D, W])` (where `D` is denied and `W` is a wildcard pattern) fails as a whole at Step 0 with `UCode.InvalidArgument`, returning no `responses` list and performing zero local cache lookups and zero remote queries (never returning a per-topic `PermissionDenied` entry for `D`).
+====
+
+.A stale entry under the age-since-receipt policy
+====
+Under the first illustrative policy above (stale at age ≥ 60 s, stale events available), topic S on remote device `vehb` is received at local time `t = 0`.
+
+* At `t = 59 s` the entry is fresh: the result is `UCode.Ok` with the cached event.
+* At `t = 60 s` the entry is stale. If uTwin queries ``vehb``'s uTwin and receives an event—even one published earlier than the cached one—the result is `UCode.Ok` with that retrieved event. If it does not query, or the query yields no event, the result is `UCode.Ok` with the cached stale event.
+* Under the same policy with stale events unavailable, the last case instead yields `UCode.NotFound` without a `message`.
+====
+
+[[utwin-verification-cases]]
+==== Verification cases
+
+Each case runs against a uTwin instance with a controlled clock, an isolated freshly seeded cache per run, and, for remote topics, an instrumented stand-in for the publisher's uTwin that records every request it receives and returns a scripted reply.
+Cases that depend on freshness drive only the implementation's documented supported freshness policy and its actual classification boundary (the 59 s / 60 s values illustrate the age-since-receipt example only; a case for an unsupported stale-availability policy is marked inapplicable rather than failed).
+Cases involving optional remote RPC fallback never require an implementation to support remote fallback or an enable switch; pass checks condition remote-result assertions on an observed remote query and retrieval.
+Status checks compare `MessageResponse.status.code`; message checks test the presence of `MessageResponse.message`.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-glm1]]GLM1
+| test
+| Decode the `[H, M, D]` response of the <<req-utwin-interface,interface test>> (H permitted and fresh with a known payload; M permitted, absent, no remote event; D not permitted, cached). Check that `responses` holds exactly three entries, one per topic matched by `topic`. Check H carries `UCode.Ok` and its known payload, M carries `UCode.NotFound` with no `message`, and D carries `UCode.PermissionDenied` with no `message`.
+| <<dsn-utwin-getlastmessages-batch-correspondence,Portable batch correspondence>>; <<dsn-utwin-getlastmessages-fresh-hit,fresh local hit>>; <<dsn-utwin-getlastmessages-notfound,not-found result>>; <<req-utwin-getlastmessages-permissions,per-topic permissions>>
+
+| [[case-glm2]]GLM2
+| test
+| Repeat GLM1 with the request order `[D, H, M]`. Pass on the same per-topic outcomes, whatever each entry's list position.
+| <<dsn-utwin-getlastmessages-batch-correspondence,Portable batch correspondence>>
+
+| [[case-glm3]]GLM3
+| test
+| Using <<def-utwin-concrete-topic-uri,concrete topic URI>> rules, send, in turn, `[H, W]` and `[D, W]` (with D not permitted and W a wildcard pattern, for example `ue_type_id = 0xFFFF`), `[H, X]` with X a method URI (`resource_id = 0x0001`), and `[H, Z]` with Z a wire-width-valid, non-wildcard, semantically invalid structured `UUri` (`authority_name = "ecu1"`, `ue_type_id = 0x8123`, `ue_instance_id = 0`, `ue_version_major = 1`, `resource_id = 0x8000`). Check each call—including `[D, W]`—fails as a whole with `UCode.InvalidArgument` and no `responses` list, and that both the instrumented stand-in and an instrumented local cache record zero lookups. Repeated-field permissiveness on the wire does not admit W, X or Z.
+| <<dsn-utwin-getlastmessages-nonconcrete-topic-rejected,Non-concrete topic rejected>>
+
+| [[case-glm4]]GLM4
+| test
+| In a fresh run using both an instrumented local cache and an instrumented remote stand-in—with no local entry for two remote topics R (permitted) and Q (not permitted), running with remote fallback active where supported without requiring a toggle—send `[R, Q]`. Check unconditionally that Q carries `UCode.PermissionDenied` with no `message`, that the instrumented local cache records zero reads naming Q and a permitted control lookup naming R, and that the instrumented remote stand-in records zero requests naming Q.
+| <<req-utwin-no-local-lookup-on-denied,No local lookup when denied>>; <<req-utwin-no-remote-fallback-on-denied,No fallback when denied>>; <<req-utwin-getlastmessages-permissions,per-topic permissions>>
+
+| [[case-glm5]]GLM5
+| test
+| Applicable where the implementation supports a documented freshness policy under which stale events remain available (otherwise mark inapplicable). In a fresh seeded run under <<def-utwin-entry-freshness,local entry freshness>> with no remote event retrieved (local topic, fallback unsupported, or stand-in returning none), seed S and query on the fresh side of the documented boundary (example: 59 s): expect `UCode.Ok` with the cached event; then advance across the documented boundary to the stale side (example: 60 s) and expect `UCode.Ok` with the same cached event.
+| <<dsn-utwin-getlastmessages-fresh-hit,Fresh local hit>>; <<dsn-utwin-getlastmessages-stale-outcome,stale event served>>
+
+| [[case-glm6]]GLM6
+| test
+| Applicable where the implementation supports a documented freshness policy under which stale events are unavailable (otherwise mark inapplicable). In a fresh seeded run under <<def-utwin-entry-freshness,local entry freshness>> with no remote event retrieved, seed S and advance across the documented boundary to the stale side: expect `UCode.NotFound` with no `message`.
+| <<dsn-utwin-getlastmessages-notfound,Not-found result>>
+
+| [[case-glm7]]GLM7
+| test
+| Use two isolated fresh runs, each seeding remote topic S locally and advancing it to stale under <<def-utwin-entry-freshness,local entry freshness>>. Run 1: script the stand-in to return an event published earlier than the cached one; if the stand-in records a query and returns that event, pass only when the result is `UCode.Ok` with that exact retrieved event; if the implementation makes no optional remote query, pass when the result matches its documented local stale outcome (`UCode.Ok` with the cached stale event if stale available, `UCode.NotFound` without a `message` if stale unavailable). Run 2 (freshly reseeded cache): script the stand-in to fail or return no event; whether queried or not, expect the documented local stale outcome.
+| <<dsn-utwin-remote-rpc-fallback-result,Remote fallback result>>; <<dsn-utwin-remote-rpc-fallback-optional,optional remote fallback>>; <<dsn-utwin-getlastmessages-stale-outcome,stale event served>>; <<dsn-utwin-getlastmessages-notfound,not-found result>>
+
+| [[case-glm8]]GLM8
+| test
+| Use two isolated fresh runs, each with an empty local cache for a permitted remote topic R. Run 1: script the stand-in to return an event; if the stand-in records a query and returns that event, pass only when the result is `UCode.Ok` with that exact retrieved event; if the implementation makes no optional remote query, pass when the result is `UCode.NotFound` with no `message`. Run 2 (freshly reseeded empty cache): script the stand-in to fail or return no event; expect `UCode.NotFound` with no `message`.
+| <<dsn-utwin-remote-rpc-fallback-result,Remote fallback result>>; <<dsn-utwin-remote-rpc-fallback-optional,optional remote fallback>>; <<dsn-utwin-getlastmessages-notfound,not-found result>>
+
+| [[case-glm9]]GLM9
+| test
+| Send `[]` and `[Q, Q, H]` with Q not permitted. Record the implementation's choice; pass when the call fails or every returned entry for Q carries `UCode.PermissionDenied` with no `message`. No empty or repeated outcome is otherwise a pass criterion.
+| <<req-utwin-getlastmessages-permissions,Per-topic permissions>>
+
+| [[case-glm10]]GLM10
+| review
+| Artifact: the implementation's user documentation. Accept when it states the observation used, the clock (if any), which side of the boundary is stale, and whether stale events remain available.
+| <<req-utwin-freshness-policy-documented,Documented freshness policy>>
+
+| [[case-glm11]]GLM11
+| test
+| Seed managed topic T with initial ingress event `P1` and verify `GetLastMessages([T])` returns `UCode.Ok` with `P1`. Configure memory/eviction pressure so storing the next arrival fails, deliver newer ingress event `P2` for T (with no remote event available), and invoke `GetLastMessages([T])`. Pass only when prior `P1` has been invalidated and is *not* returned—yielding `UCode.NotFound` without a `message` (or, in a remote-fallback run where the stand-in returns an event, that retrieved event rather than superseded `P1`).
+| <<req-utwin-store-last-published-event,Last-arrival storage>>; <<req-utwin-replacement-failure-invalidates-prior,replacement-failure invalidation>>
+|===

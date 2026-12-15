@@ -1,0 +1,1049 @@
+= SOME/IP: Forward entry lifecycle, storage and transitions
+:toc: preamble
+:toclevels: 3
+:sectnums:
+:plantuml-server-url: http://www.plantuml.com/plantuml
+:github-plantuml-url: https://github.com/plantuml/plantuml-server/raw/master/dist
+
+// SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+The translator uses a forward entry to match a stock SOME/IP server's answer to a uProtocol client's request during or after transfer as a SOME/IP `REQUEST`.
+The key combines the correlation scope and the wire RequestID.
+An active entry holds the request's `id`, source, sink, priority and TTL for reconstruction, plus the transmitted Message ID and Interface Version for checking answers.
+Only the <<dsn-up-transport-someip-forward-lifecycle,forward lifecycle rules>> permit transitions, subject to the <<entry-lifecycle-rules.adoc#someip-entry,common lifecycle rules>>.
+This page also houses <<sec-someip-forward-timeout-and-tcp-loss,FW11 timeout response construction>> and the <<someip-connection-loss-reading-guide,forward TCP connection-loss policy>>.
+
+Part of xref:README.adoc[SOME/IP].
+
+[[sec-someip-forward-entry-lifecycle]]
+== Forward entry transitions
+
+[[_transport_layer_translation]]
+anchor:_the_two_entry_lifecycles[]A forward entry moves through one of two tracks once activated: an _unclaimed_ entry waits for a passing answer (FW5) or expires unanswered (FW11, which generates one `DeadlineExceeded` response), whereas a _claimed_ entry holds the winning answer until uProtocol delivery accepts it (FW7), fails indeterminately (FW9), or the original deadline passes (FW10, which generates nothing).
+For TCP connection loss on open forward entries, see <<someip-connection-loss-reading-guide,forward TCP connection-loss policy>> below.
+
+[NOTE]
+====
+Forward expiry splits cleanly on claim state: FW11 applies only to an _unclaimed_ open entry or an _unclaimed_ active transfer with known request exposure; once any valid answer claims the entry—even while the originating request transfer is still pending—expiry takes FW10 alone and never generates a timeout response.
+====
+
+*Worked examples (request created at `1000 ms`, `ttl = 500 ms`, fixed deadline `1500 ms`):*
+
+. *Normal request and answer:* a valid outbound `RpcRequest` enters transfer, SOME/IP delivery accepts it (FW2 transitions the entry to _open_ and `send` returns success), a matching `RESPONSE` arrives at or before `1500 ms` (`+t_current <= t_deadline+`) and passes all checks (FW5 transitions the entry to _claimed_ and offers the reconstructed `RpcResponse`), and uProtocol delivery accepts it at `1500 ms` (FW7 transitions the entry to _released_).
+. *Answer claims before request acceptance settles:* the translator starts the request transfer and activates the forward entry inside the transfer before exposure (<<entry-lifecycle-rules.adoc#dsn-up-transport-someip-entry-early-activation-permitted,earlier entry activation is permitted>>). Before the transfer callback settles, the matching `RESPONSE` arrives at `1400 ms` and claims the entry under FW5. When the request transfer then reports acceptance, the entry is already _claimed_, so FW13 leaves the entry _claimed_ (not returning it to _open_) and settles the candidate while `send` still returns success.
+. *Pending request with retained early answer expiring under FW10 alone:* the translator activates the forward entry while the request transfer is still pending. At `1450 ms`, a valid `RESPONSE` claims the entry under FW5, and uProtocol delivery refuses the response offer for lack of capacity so FW8 keeps the entry _claimed_ and retains the answer. At `1501 ms` (`t_current > 1500 ms`), the request transfer is still pending, yet the entry is _claimed_: **only FW10 fires** (the entry transitions to _released_ once, `_answer not delivered_` is counted once, no `DeadlineExceeded` response is generated, and any in-flight offer is neither awaited nor cancelled). When the request transfer settles at `1520 ms`, FW13 leaves the released entry unchanged, settles the candidate, records no count, and returns the request transfer's own result from `send`.
+. *Wrong-version FW6 vs. post-expiry FW12:* for an unclaimed entry with unknown exposure, a `RESPONSE` with matching RequestID but wrong Interface Version arriving at `1500 ms` (`t_current == t_deadline`) selects the matchable entry and exits under FW6 (_mismatched_, entry unchanged). By contrast, a `RESPONSE` arriving at `1501 ms` (`t_current > t_deadline`) finds no matchable entry and exits under FW12 (_unmatched_, entry unchanged).
+. *Cycle reuse with refusal after an earlier claim:* Suppose a deployment declares the <<uuids.adoc#dsn-up-transport-someip-cycle-residual,cycle reuse boundary>>. When the session cycle returns to a released key, the translator assigns it to a new request, begins the request transfer, and activates the entry inside the transfer before exposure.
+Before `1500 ms`, a delayed answer to the earlier request passes every FW5 check and claims the new entry.
+The translator offers the reconstructed response, but uProtocol delivery refuses it for lack of capacity. FW8 keeps the answer for another offer.
+While the entry is still claimed, the new request's transfer reports a refusal before exposure. That attempt could not have caused the answer.
+Under FW13 the translator settles the candidate and returns the transfer's own result from `send`. The late result leaves the claim intact and triggers no offer or count.
+The translator keeps offering the retained answer under FW8 as documented until FW7, FW9 or FW10.
+
+Each row reports the count for that transition. A single answer can produce several <<caller-results-and-notifications.adoc#someip-counts,counted events>>.
+For example, FW5 adds no count for claiming an entry. For an otherwise valid `RESPONSE` with code `0x40`, the translator counts one <<message-type-and-status.adoc#dsn-up-transport-someip-unlisted-code-counted,unlisted return code>> and sets `commstatus` to `Unknown`.
+If the claimed entry then expires, FW10 adds one _answer not delivered_ count.
+
+[.rule-id]
+~<<dsn-up-transport-someip-forward-lifecycle,[dsn&#126;up-transport-someip-forward-lifecycle&#126;2]>>~
+
+[#dsn-up-transport-someip-forward-lifecycle]
+[.specitem,oft-sid="dsn~up-transport-someip-forward-lifecycle~2",oft-title="Forward entry follows only listed transitions",oft-covers="req~up-transport-someip-hand-over-outcomes~3,req~up-transport-someip-hand-over-refused-state-restored~1,req~up-transport-someip-hand-over-accepted-state-advances~1,req~up-transport-someip-hand-over-indeterminate-state-advances~1,req~up-transport-someip-hand-over-indeterminate-no-repeat~1,req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+The translator *MUST NOT* make any state transition on a forward entry other than the transitions specified by rows FW1 through FW13 below (mapped informatively in the <<someip-forward,forward entry transition map>>), with the entry states, labels and rules of the common model (<<entry-lifecycle-rules.adoc#dsn-up-transport-someip-entry-lifecycles,correlation cache keeps its size bound>>).
+The key is the scope and the RequestID (keying is governed by <<reverse-entry-lifecycle.adoc#dsn-up-transport-someip-forward-entry-key,forward entry keyed by wire RequestID>>).
+What fields an active forward entry holds and its lifetime are governed by <<dsn-up-transport-someip-fw-entry-holds-id,forward entry holds the request id>>, <<dsn-up-transport-someip-fw-entry-holds-source,forward entry holds the request source>>, <<dsn-up-transport-someip-fw-entry-holds-sink,forward entry holds the request sink>>, <<dsn-up-transport-someip-fw-entry-holds-priority,forward entry holds the request priority>>, <<dsn-up-transport-someip-fw-entry-holds-ttl,forward entry holds the request TTL>>, <<dsn-up-transport-someip-fw-entry-holds-message-id,forward entry holds the Message ID>>, <<dsn-up-transport-someip-fw-entry-holds-interface-version,forward entry holds the Interface Version>> and <<dsn-up-transport-someip-fw-entry-lifetime,forward entry kept until its deadline>>.
+The normative duties for rows FW1 through FW13 are stated by these items, row by row:
+
+* Row FW1: <<dsn-up-transport-someip-fw1-no-entry,creates no entry>> and <<dsn-up-transport-someip-fw1-no-cache,uses no cache>>
+* Row FW2: <<dsn-up-transport-someip-fw2-entry-open,opens the forward entry>> and <<dsn-up-transport-someip-fw2-send-success,send returns success>>
+* Row FW3: <<dsn-up-transport-someip-fw3-entry-withdrawn,withdraws the forward entry>>, <<dsn-up-transport-someip-fw3-no-release,makes no release>>, <<dsn-up-transport-someip-fw3-no-exclude-reqid,does not exclude the RequestID>>, <<dsn-up-transport-someip-fw3-no-timeout,generates no timeout>>, <<dsn-up-transport-someip-fw3-send-returns-result,send returns the refusal>> and <<dsn-up-transport-someip-fw3-caller-retry-permitted,permits a caller retry>>
+* Row FW4: <<dsn-up-transport-someip-fw4-entry-open,keeps the entry open>>, <<dsn-up-transport-someip-fw4-nothing-counted,counts nothing>>, <<dsn-up-transport-someip-fw4-key-held,keeps the key held>>, <<dsn-up-transport-someip-fw4-send-returns-result,send returns the indeterminate result>> and <<dsn-up-transport-someip-fw4-caller-retry-permitted,permits a caller retry>>
+* Row FW5: <<dsn-up-transport-someip-fw5-entry-claimed,first valid answer claims entry>>, <<dsn-up-transport-someip-fw5-response-offered,offers the reconstructed response>>, <<dsn-up-transport-someip-fw5-response-source,response source>>, <<dsn-up-transport-someip-fw5-response-sink,response sink>>, <<dsn-up-transport-someip-fw5-response-reqid,response reqid>>, <<dsn-up-transport-someip-fw5-response-priority,response priority>> and <<dsn-up-transport-someip-fw5-response-ttl,response TTL>>
+* Row FW6: <<dsn-up-transport-someip-fw6-entry-unchanged,leaves the entry unchanged>>, <<dsn-up-transport-someip-fw6-answer-ignored,ignores a failed answer>>, <<dsn-up-transport-someip-fw6-mismatched-counted,counts a mismatched answer>> and <<dsn-up-transport-someip-fw6-answer-refused-counted,counts a refused answer>>
+* Row FW7: <<dsn-up-transport-someip-fw7-entry-released,releases the delivered entry>>
+* Row FW8: <<dsn-up-transport-someip-fw8-entry-remains-claimed,keeps the entry claimed>>, <<dsn-up-transport-someip-fw8-answer-retained,retains the accepted answer>>, <<dsn-up-transport-someip-fw8-reoffer-until-terminal,re-offers until a terminal outcome>>, <<dsn-up-transport-someip-fw8-unproven-leg-failure-fw9,treats unproven leg failure as FW9>> and <<dsn-up-transport-someip-fw8-no-peer-resend,asks no peer to resend>>
+* Row FW9: <<dsn-up-transport-someip-fw9-entry-released,releases the entry>>, <<dsn-up-transport-someip-fw9-not-offered-again,does not offer again>> and <<dsn-up-transport-someip-fw9-counted,counts the indeterminate offer>>
+* Row FW10: <<dsn-up-transport-someip-fw10-entry-released,releases the entry at deadline>>, <<dsn-up-transport-someip-fw10-no-await-offer,does not await the offer>>, <<dsn-up-transport-someip-fw10-no-cancel-offer,does not cancel the offer>>, <<dsn-up-transport-someip-fw10-nothing-generated,generates no response>>, <<dsn-up-transport-someip-fw10-counted,counts the expiry>> and <<dsn-up-transport-someip-fw10-counted-at-most-once,counts the expiry at most once>>
+* Row FW11: <<dsn-up-transport-someip-fw11-entry-released,releases the expired entry>>, <<dsn-up-transport-someip-fw11-entry-not-reopened,never reopens the entry>>, <<dsn-up-transport-someip-fw11-timeout-built,builds a timeout response>>, <<dsn-up-transport-someip-fw11-timeout-status,timeout carries DeadlineExceeded>>, <<dsn-up-transport-someip-fw11-timeout-offered,offers the timeout response>>, <<dsn-up-transport-someip-fw11-timeout-not-retried,does not retry the timeout>> and <<dsn-up-transport-someip-fw11-failed-offer-counted,counts a failed timeout offer>>
+* Row FW12: <<dsn-up-transport-someip-fw12-entry-unchanged,leaves entries unchanged>>, <<dsn-up-transport-someip-fw12-answer-ignored,ignores an unmatched answer>> and <<dsn-up-transport-someip-fw12-counted,counts an unmatched answer>>
+* Row FW13: <<dsn-up-transport-someip-fw13-entry-unchanged,leaves the entry unchanged>>, <<dsn-up-transport-someip-fw13-no-second-release,makes no second release>>, <<dsn-up-transport-someip-fw13-candidate-settled,settles the late candidate>>, <<dsn-up-transport-someip-fw13-no-further-offer,makes no further offer>>, <<dsn-up-transport-someip-fw13-not-counted,does not count a late result>> and <<dsn-up-transport-someip-fw13-send-returns-result,send returns the late result>>
+--
+
+The table below summarizes the forward entry transitions specified by the normative row items in this chapter.
+
+.Map: forward entry transitions (FW1–FW13)
+[[someip-forward]]
+[cols="1,2,4,2,6,3,3",options="header"]
+|===
+| Row | Entry | Event | Entry afterwards | What the translator does | Counted | `send` returns
+
+| FW1
+| None
+| A request is refused before the transfer, by one of rows 1 to 7 of <<caller-results-and-notifications.adoc#someip-results,caller result rules>>
+| None
+| Nothing is translated, cached or exposed. No candidate is used.
+| Nothing
+| That row's result
+
+| FW2
+| In transfer (not yet claimed or released)
+| SOME/IP delivery accepts the `REQUEST`
+| Open
+| The candidate is used. The entry is active from here at the latest. If an answer claimed the entry or a deadline released it before acceptance settled, row FW13 leaves the entry unchanged and settles the candidate while `send` still returns success.
+| Nothing
+| Success
+
+| FW3
+| In transfer (not yet claimed or released)
+| The transfer fails, and is a refusal before exposure
+| None
+| No entry remains; one that was already active is withdrawn, which is no release. The key is neither held nor excluded because this attempt never exposed a request under that key; whether the candidate counts as used is as session rule 4 states. No timeout is generated. If an answer already claimed the entry or a deadline released it before the refusal settled, row FW13 applies instead (leaving the entry unchanged, settling the candidate, and returning the transfer's result from `send`).
+| Nothing
+| The transfer's result. The caller can call again.
+
+| FW4
+| In transfer (not yet claimed or released)
+| The transfer fails, and is indeterminate
+| Open
+| As in FW2: the request might be on the wire, so its entry is open and its key is held. If an answer already claimed the entry or a deadline released it before the indeterminate outcome settled, row FW13 applies instead (leaving the entry unchanged, settling the candidate, and returning the transfer's result from `send`).
+| Nothing
+| The transfer's result, which is no statement that nothing was sent. The caller can call again: that is a new attempt with its own key and entry, and the server can then execute twice. Where the caller sends the same UMessage again, both entries carry its `id`, and each can end in a response or in a generated timeout with that one `reqid`; nothing here removes the duplicate.
+
+| FW5
+| Matchable: open, or active and unclaimed in transfer, at or before its deadline (`+t_current <= t_deadline+`, <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-entry-lifecycles,matchable entries>>)
+| A `RESPONSE` or an `ERROR` on the key passes every check: an equal Message ID and Interface Version, a valid pair of the joint table, and the slot rules
+| Claimed
+| The first such answer wins. The reconstructed response sets `source = cached_request.sink`, `sink = cached_request.source`, `reqid = cached_request.id`, copies `priority` and `ttl` from the entry, assigns a fresh `id` and creation time, and is offered to uProtocol delivery.
+| No count for the claim. Where the claiming answer carries a return code in `0x0B` to `0x1F` or `0x40` to `0xFF`, one <<message-type-and-status.adoc#dsn-up-transport-someip-unlisted-code-counted,_unlisted return code_>>
+| Nothing
+
+| FW6
+| Matchable: open, or active and unclaimed in transfer, at or before its deadline (`+t_current <= t_deadline+`, <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-entry-lifecycles,matchable entries>>)
+| An answer on the key fails a check
+| Unchanged
+| It is ignored.
+| _Mismatched_ where the Message ID or the Interface Version differs; otherwise _answer refused_
+| Nothing
+
+| FW7
+| Claimed
+| uProtocol delivery accepts the reconstructed response
+| Released
+| Nothing further.
+| Nothing
+| Nothing
+
+| FW8
+| Claimed
+| uProtocol delivery refuses the reconstructed response before exposure, whatever the cause: no recipient, no capacity, or a failure of the translator's own transport leg that the leg's contract states to transfer nothing
+| Claimed
+| The translator keeps the accepted answer and offers it again, as its documentation states, until FW7, FW9 or FW10. No party is asked to send again. A leg's failure whose contract states no such thing is FW9, whatever its result code.
+| Nothing: an offer that is refused and made again is no terminal outcome
+| Nothing
+
+| FW9
+| Claimed
+| A transport leg's transfer of it is indeterminate
+| Released
+| The answer might have been delivered. It is not offered again.
+| _Answer transfer uncertain_
+| Nothing
+
+| FW10
+| Claimed (whether request transfer has settled or is still pending)
+| The entry expires (`t_current > t_deadline`)
+| Released
+| Nothing is generated. An offer that is still under way is neither awaited nor cancelled. The requester's own expiry applies.
+| _Answer not delivered_, once, however many offers FW8 refused
+| Nothing
+
+| FW11
+| Unclaimed: open, or active in transfer with known request exposure (<<entry-lifecycle-rules.adoc#dsn-up-transport-someip-in-handover-expiry-exposure-gated,expiry of an unsent entry awaits exposure>>; claimed entries follow FW10)
+| The entry expires (`t_current > t_deadline`)
+| Released
+| The translator builds an RpcResponse with `DeadlineExceeded` for the entry's request (<<sec-someip-forward-timeout-and-tcp-loss,FW11 timeout response construction>>) and offers it to uProtocol delivery once. Accepted or not, the entry stays released: nothing is retried, and nothing reopens. No wire code is involved, and no receipt by the requester is promised.
+| _Generated timeout offer failed_, only where the one offer fails
+| Nothing
+
+| FW12
+| Claimed, released or none, or not matchable
+| An answer arrives on a key that has no matchable entry, also one that arrives after the deadline while the outcome of a transfer whose exposure is unknown is pending
+| Unchanged
+| It is ignored: a duplicate, an answer after the expiry and before the key is used again, an answer on a key that was never used, or an answer on a key that is only prepared.
+| _Unmatched_
+| Nothing
+
+| FW13
+| Claimed or released
+| A late result: the outcome of the request's transfer is decided after the entry was claimed or released, or an offer of the answer that was under way when FW10 released the entry ends
+| Unchanged
+| Nothing changes in the entry: no transition, no second release, no further offer and no count follow from it. A late outcome of the request's transfer still settles its candidate (<<uuids.adoc#uuid-mapping,UUID mapping>>, session rule 6).
+| Nothing
+| For the request's transfer, its own result
+|===
+
+=== Stored forward entry fields and lifetime
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw-entry-holds-id,[dsn&#126;up-transport-someip-fw-entry-holds-id&#126;1]>>~
+
+[#dsn-up-transport-someip-fw-entry-holds-id]
+[.specitem,oft-sid="dsn~up-transport-someip-fw-entry-holds-id~1",oft-title="Forward entry holds the request id",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+For each active forward entry, the translator *MUST* hold the request's `id` in the entry (the <<someip-forward,forward entry transition map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw-entry-holds-source,[dsn&#126;up-transport-someip-fw-entry-holds-source&#126;1]>>~
+
+[#dsn-up-transport-someip-fw-entry-holds-source]
+[.specitem,oft-sid="dsn~up-transport-someip-fw-entry-holds-source~1",oft-title="Forward entry holds the request source",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+For each active forward entry, the translator *MUST* hold the request's source in the entry (the <<someip-forward,forward entry transition map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw-entry-holds-sink,[dsn&#126;up-transport-someip-fw-entry-holds-sink&#126;1]>>~
+
+[#dsn-up-transport-someip-fw-entry-holds-sink]
+[.specitem,oft-sid="dsn~up-transport-someip-fw-entry-holds-sink~1",oft-title="Forward entry holds the request sink",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+For each active forward entry, the translator *MUST* hold the request's sink in the entry (the <<someip-forward,forward entry transition map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw-entry-holds-priority,[dsn&#126;up-transport-someip-fw-entry-holds-priority&#126;1]>>~
+
+[#dsn-up-transport-someip-fw-entry-holds-priority]
+[.specitem,oft-sid="dsn~up-transport-someip-fw-entry-holds-priority~1",oft-title="Forward entry holds the request priority",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+For each active forward entry, the translator *MUST* hold the request's priority in the entry (the <<someip-forward,forward entry transition map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw-entry-holds-ttl,[dsn&#126;up-transport-someip-fw-entry-holds-ttl&#126;1]>>~
+
+[#dsn-up-transport-someip-fw-entry-holds-ttl]
+[.specitem,oft-sid="dsn~up-transport-someip-fw-entry-holds-ttl~1",oft-title="Forward entry holds the request TTL",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+For each active forward entry, the translator *MUST* hold the request's TTL in the entry (the <<someip-forward,forward entry transition map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw-entry-holds-message-id,[dsn&#126;up-transport-someip-fw-entry-holds-message-id&#126;1]>>~
+
+[#dsn-up-transport-someip-fw-entry-holds-message-id]
+[.specitem,oft-sid="dsn~up-transport-someip-fw-entry-holds-message-id~1",oft-title="Forward entry holds the Message ID",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+For each active forward entry, the translator *MUST* hold the transmitted Message ID in the entry (the <<someip-forward,forward entry transition map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw-entry-holds-interface-version,[dsn&#126;up-transport-someip-fw-entry-holds-interface-version&#126;1]>>~
+
+[#dsn-up-transport-someip-fw-entry-holds-interface-version]
+[.specitem,oft-sid="dsn~up-transport-someip-fw-entry-holds-interface-version~1",oft-title="Forward entry holds the Interface Version",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+For each active forward entry, the translator *MUST* hold the transmitted Interface Version in the entry (the <<someip-forward,forward entry transition map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw-entry-lifetime,[dsn&#126;up-transport-someip-fw-entry-lifetime&#126;1]>>~
+
+[#dsn-up-transport-someip-fw-entry-lifetime]
+[.specitem,oft-sid="dsn~up-transport-someip-fw-entry-lifetime~1",oft-title="Forward entry kept until its deadline",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+For each active forward entry that is not earlier withdrawn or released, the translator *MUST* keep the entry until the request's TTL expires (the <<someip-forward,forward entry transition map>>).
+--
+
+=== Request submission and transfer outcomes (FW1–FW4)
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw1-no-entry,[dsn&#126;up-transport-someip-fw1-no-entry&#126;1]>>~
+
+[#dsn-up-transport-someip-fw1-no-entry]
+[.specitem,oft-sid="dsn~up-transport-someip-fw1-no-entry~1",oft-title="Row FW1 creates no entry",oft-covers="req~up-transport-someip-hand-over-outcomes~3",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW1 of the <<someip-forward,forward entry transition map>>, when a forward request is refused before the transfer by one of rows 1 to 7 of <<caller-results-and-notifications.adoc#someip-results,caller result rules>>, the translator *MUST NOT* create a forward entry (the returned result is governed by <<caller-results-and-notifications.adoc#someip-results,caller result rules>> and candidate non-use by <<uuids.adoc#dsn-up-transport-someip-candidate-refused-unused,refused request leaves its candidate unused>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw1-no-cache,[dsn&#126;up-transport-someip-fw1-no-cache&#126;1]>>~
+
+[#dsn-up-transport-someip-fw1-no-cache]
+[.specitem,oft-sid="dsn~up-transport-someip-fw1-no-cache~1",oft-title="Row FW1 uses no cache",oft-covers="req~up-transport-someip-hand-over-outcomes~3",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW1 of the <<someip-forward,forward entry transition map>>, when a forward request is refused before the transfer by one of rows 1 to 7 of <<caller-results-and-notifications.adoc#someip-results,caller result rules>>, the translator *MUST NOT* cache a forward entry.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw2-entry-open,[dsn&#126;up-transport-someip-fw2-entry-open&#126;1]>>~
+
+[#dsn-up-transport-someip-fw2-entry-open]
+[.specitem,oft-sid="dsn~up-transport-someip-fw2-entry-open~1",oft-title="Row FW2 opens the forward entry",oft-covers="req~up-transport-someip-hand-over-accepted-state-advances~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW2 of the <<someip-forward,forward entry transition map>>, when SOME/IP delivery accepts a forward `REQUEST` in transfer and the entry has not already been claimed or released (otherwise row FW13 preserves the entry's state while `send` still returns success), the translator *MUST* transition the forward entry to _open_ (its activation no later than that point is stated in <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-entry-active-at-handover,entry active once the request is sent>>, with its candidate used under <<uuids.adoc#dsn-up-transport-someip-candidate-used,when a candidate counts as used>> and nothing counted under <<caller-results-and-notifications.adoc#dsn-up-transport-someip-accepted-offer-not-counted,accepted offer is not counted>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw2-send-success,[dsn&#126;up-transport-someip-fw2-send-success&#126;1]>>~
+
+[#dsn-up-transport-someip-fw2-send-success]
+[.specitem,oft-sid="dsn~up-transport-someip-fw2-send-success~1",oft-title="Row FW2 send returns success",oft-covers="req~up-transport-someip-hand-over-accepted-state-advances~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW2 of the <<someip-forward,forward entry transition map>>, when SOME/IP delivery accepts a forward `REQUEST` in transfer, the translator *MUST* return success from `send`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw3-entry-withdrawn,[dsn&#126;up-transport-someip-fw3-entry-withdrawn&#126;1]>>~
+
+[#dsn-up-transport-someip-fw3-entry-withdrawn]
+[.specitem,oft-sid="dsn~up-transport-someip-fw3-entry-withdrawn~1",oft-title="Row FW3 withdraws the forward entry",oft-covers="req~up-transport-someip-hand-over-refused-state-restored~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW3 of the <<someip-forward,forward entry transition map>>, when a forward ``REQUEST``'s transfer fails as a refusal before exposure (unless a claim came first, "Order" in <<entry-lifecycle-rules.adoc#someip-entry,entry lifecycle rules>>), the translator *MUST* withdraw any forward entry that was already active so that no forward entry remains (whether the candidate counts as used follows session rule 4).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw3-no-release,[dsn&#126;up-transport-someip-fw3-no-release&#126;1]>>~
+
+[#dsn-up-transport-someip-fw3-no-release]
+[.specitem,oft-sid="dsn~up-transport-someip-fw3-no-release~1",oft-title="Row FW3 makes no release",oft-covers="req~up-transport-someip-hand-over-refused-state-restored~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW3 of the <<someip-forward,forward entry transition map>>, when withdrawing a forward entry on a refusal before exposure (unless a claim came first, "Order" in <<entry-lifecycle-rules.adoc#someip-entry,entry lifecycle rules>>), the translator *MUST NOT* release the entry (so the key is not held; that its RequestID is not excluded is stated in <<dsn-up-transport-someip-fw3-no-exclude-reqid,row FW3 does not exclude the RequestID>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw3-no-exclude-reqid,[dsn&#126;up-transport-someip-fw3-no-exclude-reqid&#126;1]>>~
+
+[#dsn-up-transport-someip-fw3-no-exclude-reqid]
+[.specitem,oft-sid="dsn~up-transport-someip-fw3-no-exclude-reqid~1",oft-title="Row FW3 does not exclude the RequestID",oft-covers="req~up-transport-someip-hand-over-refused-state-restored~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW3 of the <<someip-forward,forward entry transition map>>, when withdrawing a forward entry on a refusal before exposure (unless a claim came first, "Order" in <<entry-lifecycle-rules.adoc#someip-entry,entry lifecycle rules>>), the translator *MUST NOT* exclude the entry's RequestID (so the key is not excluded).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw3-no-timeout,[dsn&#126;up-transport-someip-fw3-no-timeout&#126;1]>>~
+
+[#dsn-up-transport-someip-fw3-no-timeout]
+[.specitem,oft-sid="dsn~up-transport-someip-fw3-no-timeout~1",oft-title="Row FW3 generates no timeout",oft-covers="req~up-transport-someip-hand-over-refused-state-restored~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW3 of the <<someip-forward,forward entry transition map>>, when a forward ``REQUEST``'s transfer fails as a refusal before exposure (unless a claim came first, "Order" in <<entry-lifecycle-rules.adoc#someip-entry,entry lifecycle rules>>), the translator *MUST NOT* generate a timeout response.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw3-send-returns-result,[dsn&#126;up-transport-someip-fw3-send-returns-result&#126;1]>>~
+
+[#dsn-up-transport-someip-fw3-send-returns-result]
+[.specitem,oft-sid="dsn~up-transport-someip-fw3-send-returns-result~1",oft-title="Row FW3 send returns the refusal",oft-covers="req~up-transport-someip-hand-over-refused-state-restored~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW3 of the <<someip-forward,forward entry transition map>>, when a forward ``REQUEST``'s transfer fails as a refusal before exposure, the translator *MUST* return the transfer's result from `send` (the caller's further call of `send` is permitted as <<dsn-up-transport-someip-fw3-caller-retry-permitted,Row FW3 permits a caller retry>> states).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw3-caller-retry-permitted,[dsn&#126;up-transport-someip-fw3-caller-retry-permitted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw3-caller-retry-permitted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw3-caller-retry-permitted~1",oft-title="Row FW3 permits a caller retry",oft-covers="req~up-transport-someip-hand-over-refused-state-restored~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW3 of the <<someip-forward,forward entry transition map>>, after the translator has returned from `send` the result of a forward ``REQUEST``'s transfer that failed as a refusal before exposure, the caller *MAY* call `send` again.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw4-entry-open,[dsn&#126;up-transport-someip-fw4-entry-open&#126;1]>>~
+
+[#dsn-up-transport-someip-fw4-entry-open]
+[.specitem,oft-sid="dsn~up-transport-someip-fw4-entry-open~1",oft-title="Row FW4 keeps the entry open",oft-covers="req~up-transport-someip-hand-over-indeterminate-state-advances~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW4 of the <<someip-forward,forward entry transition map>>, when a forward ``REQUEST``'s transfer fails indeterminately (and the entry was not already claimed or released — whether after an earlier answer or by expiry, <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-late-handover-expires-at-once,late send outcome gets no fresh lifetime>> and <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-in-handover-expiry-exposure-gated,expiry of an unsent entry awaits exposure>>), the translator *MUST* transition the forward entry to _open_ (that nothing is counted for that failure is stated in <<dsn-up-transport-someip-fw4-nothing-counted,row FW4 counts nothing>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw4-nothing-counted,[dsn&#126;up-transport-someip-fw4-nothing-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw4-nothing-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw4-nothing-counted~1",oft-title="Row FW4 counts nothing",oft-covers="req~up-transport-someip-hand-over-indeterminate-state-advances~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW4 of the <<someip-forward,forward entry transition map>>, when a forward ``REQUEST``'s transfer fails indeterminately, the translator *MUST NOT* count that failure under <<caller-results-and-notifications.adoc#someip-counts,counted events>>, because the failure is returned to the caller.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw4-key-held,[dsn&#126;up-transport-someip-fw4-key-held&#126;1]>>~
+
+[#dsn-up-transport-someip-fw4-key-held]
+[.specitem,oft-sid="dsn~up-transport-someip-fw4-key-held~1",oft-title="Row FW4 keeps the key held",oft-covers="req~up-transport-someip-hand-over-indeterminate-state-advances~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW4 of the <<someip-forward,forward entry transition map>>, when a forward ``REQUEST``'s transfer fails indeterminately (and the entry was not already claimed or released — whether after an earlier answer or by expiry, <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-late-handover-expires-at-once,late send outcome gets no fresh lifetime>> and <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-in-handover-expiry-exposure-gated,expiry of an unsent entry awaits exposure>>), the translator *MUST* keep the forward entry's RequestID held.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw4-send-returns-result,[dsn&#126;up-transport-someip-fw4-send-returns-result&#126;1]>>~
+
+[#dsn-up-transport-someip-fw4-send-returns-result]
+[.specitem,oft-sid="dsn~up-transport-someip-fw4-send-returns-result~1",oft-title="Row FW4 send returns the indeterminate result",oft-covers="req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW4 of the <<someip-forward,forward entry transition map>>, when a forward ``REQUEST``'s transfer fails indeterminately, the translator *MUST* return the transfer's result from `send` (which is no statement that nothing was sent; the caller's further call of `send`, as a new attempt with its own key and entry, is permitted as <<dsn-up-transport-someip-fw4-caller-retry-permitted,Row FW4 permits a caller retry>> states).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw4-caller-retry-permitted,[dsn&#126;up-transport-someip-fw4-caller-retry-permitted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw4-caller-retry-permitted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw4-caller-retry-permitted~1",oft-title="Row FW4 permits a caller retry",oft-covers="req~up-transport-someip-hand-over-indeterminate-reports-failure~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW4 of the <<someip-forward,forward entry transition map>>, after the translator has returned from `send` the result of a forward ``REQUEST``'s transfer that failed indeterminately, the caller *MAY* call `send` again, as a new attempt with its own key and entry.
+--
+
+=== Answer matching and delivery outcomes (FW5–FW10)
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw5-entry-claimed,[dsn&#126;up-transport-someip-fw5-entry-claimed&#126;1]>>~
+
+[#dsn-up-transport-someip-fw5-entry-claimed]
+[.specitem,oft-sid="dsn~up-transport-someip-fw5-entry-claimed~1",oft-title="Row FW5 first valid answer claims entry",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW5 of the <<someip-forward,forward entry transition map>>, when a `RESPONSE` or an `ERROR` on the key of a matchable forward entry (open, or active and unclaimed in transfer, at or before its deadline `+t_current <= t_deadline+`, <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-entry-lifecycles,matchable entries>> and <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-forward-entry-deadline-ttl,forward entry deadline>>) passes every check (an equal Message ID and Interface Version, a valid pair of the joint table, and the slot rules), the translator *MUST* transition the entry to _claimed_ for the first such answer.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw5-response-offered,[dsn&#126;up-transport-someip-fw5-response-offered&#126;1]>>~
+
+[#dsn-up-transport-someip-fw5-response-offered]
+[.specitem,oft-sid="dsn~up-transport-someip-fw5-response-offered~1",oft-title="Row FW5 offers the reconstructed response",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW5 of the <<someip-forward,forward entry transition map>>, when the first valid answer claims a matchable forward entry, the translator *MUST* offer the reconstructed `RpcResponse` to uProtocol delivery.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw5-response-source,[dsn&#126;up-transport-someip-fw5-response-source&#126;1]>>~
+
+[#dsn-up-transport-someip-fw5-response-source]
+[.specitem,oft-sid="dsn~up-transport-someip-fw5-response-source~1",oft-title="Row FW5 response source",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW5 of the <<someip-forward,forward entry transition map>>, for each reconstructed `RpcResponse` produced when the first valid answer claims a matchable forward entry, the translator *MUST* set its source to the cached request's sink stored in the entry (`response.source = cached_request.sink`; <<stock-profile-and-identifiers.adoc#common-umessage-attributes,directional field table>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw5-response-sink,[dsn&#126;up-transport-someip-fw5-response-sink&#126;1]>>~
+
+[#dsn-up-transport-someip-fw5-response-sink]
+[.specitem,oft-sid="dsn~up-transport-someip-fw5-response-sink~1",oft-title="Row FW5 response sink",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW5 of the <<someip-forward,forward entry transition map>>, for each reconstructed `RpcResponse` produced when the first valid answer claims a matchable forward entry, the translator *MUST* set its sink to the cached request's source stored in the entry (`response.sink = cached_request.source`; <<stock-profile-and-identifiers.adoc#common-umessage-attributes,directional field table>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw5-response-reqid,[dsn&#126;up-transport-someip-fw5-response-reqid&#126;1]>>~
+
+[#dsn-up-transport-someip-fw5-response-reqid]
+[.specitem,oft-sid="dsn~up-transport-someip-fw5-response-reqid~1",oft-title="Row FW5 response reqid",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW5 of the <<someip-forward,forward entry transition map>>, for each reconstructed `RpcResponse` produced when the first valid answer claims a matchable forward entry, the translator *MUST* set its `reqid` to the cached request's `id` stored in the entry (`response.reqid = cached_request.id`; <<stock-profile-and-identifiers.adoc#common-umessage-attributes,directional field table>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw5-response-priority,[dsn&#126;up-transport-someip-fw5-response-priority&#126;1]>>~
+
+[#dsn-up-transport-someip-fw5-response-priority]
+[.specitem,oft-sid="dsn~up-transport-someip-fw5-response-priority~1",oft-title="Row FW5 response priority",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW5 of the <<someip-forward,forward entry transition map>>, for each reconstructed `RpcResponse` produced when the first valid answer claims a matchable forward entry, the translator *MUST* copy its priority from the cached request stored in the entry (<<stock-profile-and-identifiers.adoc#common-umessage-attributes,directional field table>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw5-response-ttl,[dsn&#126;up-transport-someip-fw5-response-ttl&#126;1]>>~
+
+[#dsn-up-transport-someip-fw5-response-ttl]
+[.specitem,oft-sid="dsn~up-transport-someip-fw5-response-ttl~1",oft-title="Row FW5 response TTL",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW5 of the <<someip-forward,forward entry transition map>>, for each reconstructed `RpcResponse` produced when the first valid answer claims a matchable forward entry, the translator *MUST* copy its TTL from the cached request stored in the entry, measured from the reconstructed response's fresh `id` and creation time (<<stock-profile-and-identifiers.adoc#common-umessage-attributes,directional field table>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw6-entry-unchanged,[dsn&#126;up-transport-someip-fw6-entry-unchanged&#126;1]>>~
+
+[#dsn-up-transport-someip-fw6-entry-unchanged]
+[.specitem,oft-sid="dsn~up-transport-someip-fw6-entry-unchanged~1",oft-title="Row FW6 leaves the entry unchanged",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW6 of the <<someip-forward,forward entry transition map>>, when an answer on the key of a matchable forward entry (open, or active and unclaimed in transfer, at or before its deadline `+t_current <= t_deadline+`, <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-entry-lifecycles,matchable entries>> and <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-forward-entry-deadline-ttl,forward entry deadline>>) fails a check, the translator *MUST* leave the forward entry unchanged.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw6-answer-ignored,[dsn&#126;up-transport-someip-fw6-answer-ignored&#126;1]>>~
+
+[#dsn-up-transport-someip-fw6-answer-ignored]
+[.specitem,oft-sid="dsn~up-transport-someip-fw6-answer-ignored~1",oft-title="Row FW6 ignores a failed answer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW6 of the <<someip-forward,forward entry transition map>>, when an answer on the key of a matchable forward entry fails a check, the translator *MUST* ignore the answer (offering no reconstructed response).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw6-mismatched-counted,[dsn&#126;up-transport-someip-fw6-mismatched-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw6-mismatched-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw6-mismatched-counted~1",oft-title="Row FW6 counts a mismatched answer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW6 of the <<someip-forward,forward entry transition map>>, when an answer on the key of a matchable forward entry fails because its Message ID or Interface Version differs from the entry, the translator *MUST* count it as _mismatched_ (<<caller-results-and-notifications.adoc#someip-counts,counted events>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw6-answer-refused-counted,[dsn&#126;up-transport-someip-fw6-answer-refused-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw6-answer-refused-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw6-answer-refused-counted~1",oft-title="Row FW6 counts a refused answer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW6 of the <<someip-forward,forward entry transition map>>, when an answer on the key of a matchable forward entry has a Message ID and Interface Version matching the entry (no Message ID or Interface Version mismatch) but fails another check, the translator *MUST* count it as _answer refused_ (<<caller-results-and-notifications.adoc#someip-counts,counted events>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw7-entry-released,[dsn&#126;up-transport-someip-fw7-entry-released&#126;1]>>~
+
+[#dsn-up-transport-someip-fw7-entry-released]
+[.specitem,oft-sid="dsn~up-transport-someip-fw7-entry-released~1",oft-title="Row FW7 releases the delivered entry",oft-covers="req~up-transport-someip-hand-over-accepted-state-advances~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW7 of the <<someip-forward,forward entry transition map>>, when uProtocol delivery accepts the reconstructed response for a claimed forward entry, the translator *MUST* transition the forward entry to _released_ (nothing is counted under <<caller-results-and-notifications.adoc#dsn-up-transport-someip-accepted-offer-not-counted,accepted offer is not counted>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw8-entry-remains-claimed,[dsn&#126;up-transport-someip-fw8-entry-remains-claimed&#126;1]>>~
+
+[#dsn-up-transport-someip-fw8-entry-remains-claimed]
+[.specitem,oft-sid="dsn~up-transport-someip-fw8-entry-remains-claimed~1",oft-title="Row FW8 keeps the entry claimed",oft-covers="req~up-transport-someip-hand-over-refused-state-restored~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW8 of the <<someip-forward,forward entry transition map>>, when uProtocol delivery refuses the reconstructed response for a claimed forward entry before exposure (for no recipient, no capacity, or a failure of the translator's own transport leg whose contract states that it transfers nothing), the translator *MUST* keep the entry _claimed_ (non-counting at refusal is governed by <<caller-results-and-notifications.adoc#dsn-up-transport-someip-retried-answer-offer-not-counted-at-refusal,refused retained-answer offer is not counted>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw8-answer-retained,[dsn&#126;up-transport-someip-fw8-answer-retained&#126;1]>>~
+
+[#dsn-up-transport-someip-fw8-answer-retained]
+[.specitem,oft-sid="dsn~up-transport-someip-fw8-answer-retained~1",oft-title="Row FW8 retains the accepted answer",oft-covers="req~up-transport-someip-hand-over-refused-state-restored~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW8 of the <<someip-forward,forward entry transition map>>, when uProtocol delivery refuses the reconstructed response for a claimed forward entry before exposure (for no recipient, no capacity, or a failure of the translator's own transport leg whose contract states that it transfers nothing), the translator *MUST* retain the accepted answer.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw8-reoffer-until-terminal,[dsn&#126;up-transport-someip-fw8-reoffer-until-terminal&#126;1]>>~
+
+[#dsn-up-transport-someip-fw8-reoffer-until-terminal]
+[.specitem,oft-sid="dsn~up-transport-someip-fw8-reoffer-until-terminal~1",oft-title="Row FW8 re-offers until a terminal outcome",oft-covers="req~up-transport-someip-hand-over-refused-state-restored~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW8 of the <<someip-forward,forward entry transition map>>, while a claimed forward entry retains an accepted answer after a refusal before exposure, the translator *MUST* offer the reconstructed response to uProtocol delivery again, as its documentation states, until row FW7, FW9 or FW10 occurs.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw8-unproven-leg-failure-fw9,[dsn&#126;up-transport-someip-fw8-unproven-leg-failure-fw9&#126;1]>>~
+
+[#dsn-up-transport-someip-fw8-unproven-leg-failure-fw9]
+[.specitem,oft-sid="dsn~up-transport-someip-fw8-unproven-leg-failure-fw9~1",oft-title="Row FW8 treats unproven leg failure as FW9",oft-covers="req~up-transport-someip-hand-over-indeterminate-state-advances~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW8 of the <<someip-forward,forward entry transition map>>, when an offer of a reconstructed response for a claimed forward entry fails on a transport leg whose contract states no refusal-before-exposure guarantee, the translator *MUST* treat that failure as row FW9 (indeterminate), whatever its result code.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw8-no-peer-resend,[dsn&#126;up-transport-someip-fw8-no-peer-resend&#126;1]>>~
+
+[#dsn-up-transport-someip-fw8-no-peer-resend]
+[.specitem,oft-sid="dsn~up-transport-someip-fw8-no-peer-resend~1",oft-title="Row FW8 asks no peer to resend",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW8 of the <<someip-forward,forward entry transition map>>, when re-offering a retained accepted answer for a claimed forward entry, the translator *MUST NOT* ask any party to send the answer again.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw9-entry-released,[dsn&#126;up-transport-someip-fw9-entry-released&#126;1]>>~
+
+[#dsn-up-transport-someip-fw9-entry-released]
+[.specitem,oft-sid="dsn~up-transport-someip-fw9-entry-released~1",oft-title="Row FW9 releases the entry",oft-covers="req~up-transport-someip-hand-over-indeterminate-state-advances~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW9 of the <<someip-forward,forward entry transition map>>, when a transport leg's transfer of the reconstructed response for a claimed forward entry is indeterminate, the translator *MUST* transition the entry to _released_.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw9-not-offered-again,[dsn&#126;up-transport-someip-fw9-not-offered-again&#126;1]>>~
+
+[#dsn-up-transport-someip-fw9-not-offered-again]
+[.specitem,oft-sid="dsn~up-transport-someip-fw9-not-offered-again~1",oft-title="Row FW9 does not offer again",oft-covers="req~up-transport-someip-hand-over-indeterminate-no-repeat~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW9 of the <<someip-forward,forward entry transition map>>, when a transport leg's transfer of the reconstructed response for a claimed forward entry is indeterminate, the translator *MUST NOT* offer the answer again.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw9-counted,[dsn&#126;up-transport-someip-fw9-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw9-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw9-counted~1",oft-title="Row FW9 counts the indeterminate offer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW9 of the <<someip-forward,forward entry transition map>>, when a transport leg's transfer of the reconstructed response for a claimed forward entry is indeterminate, the translator *MUST* count it as _answer transfer uncertain_ (<<caller-results-and-notifications.adoc#someip-counts,counted events>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw10-entry-released,[dsn&#126;up-transport-someip-fw10-entry-released&#126;1]>>~
+
+[#dsn-up-transport-someip-fw10-entry-released]
+[.specitem,oft-sid="dsn~up-transport-someip-fw10-entry-released~1",oft-title="Row FW10 releases the entry at deadline",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW10 of the <<someip-forward,forward entry transition map>>, when a claimed forward entry expires (`t_current > t_deadline`; an offer accepted at `t_current == t_deadline` still finishes under FW7), the translator *MUST* transition the entry to _released_ upon expiry (the requester's own expiry applies).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw10-no-await-offer,[dsn&#126;up-transport-someip-fw10-no-await-offer&#126;1]>>~
+
+[#dsn-up-transport-someip-fw10-no-await-offer]
+[.specitem,oft-sid="dsn~up-transport-someip-fw10-no-await-offer~1",oft-title="Row FW10 does not await the offer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW10 of the <<someip-forward,forward entry transition map>>, when a claimed forward entry expires while an answer offer is still under way, the translator *MUST NOT* await that offer before releasing the entry.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw10-no-cancel-offer,[dsn&#126;up-transport-someip-fw10-no-cancel-offer&#126;1]>>~
+
+[#dsn-up-transport-someip-fw10-no-cancel-offer]
+[.specitem,oft-sid="dsn~up-transport-someip-fw10-no-cancel-offer~1",oft-title="Row FW10 does not cancel the offer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW10 of the <<someip-forward,forward entry transition map>>, when a claimed forward entry expires while an answer offer is still under way, the translator *MUST NOT* cancel that offer.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw10-nothing-generated,[dsn&#126;up-transport-someip-fw10-nothing-generated&#126;1]>>~
+
+[#dsn-up-transport-someip-fw10-nothing-generated]
+[.specitem,oft-sid="dsn~up-transport-someip-fw10-nothing-generated~1",oft-title="Row FW10 generates no response",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW10 of the <<someip-forward,forward entry transition map>>, when a claimed forward entry expires, the translator *MUST NOT* generate any timeout or other response.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw10-counted,[dsn&#126;up-transport-someip-fw10-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw10-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw10-counted~1",oft-title="Row FW10 counts the expiry",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW10 of the <<someip-forward,forward entry transition map>>, when a claimed forward entry expires, the translator *MUST* count it at least once as _answer not delivered_ (<<caller-results-and-notifications.adoc#someip-counts,counted events>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw10-counted-at-most-once,[dsn&#126;up-transport-someip-fw10-counted-at-most-once&#126;1]>>~
+
+[#dsn-up-transport-someip-fw10-counted-at-most-once]
+[.specitem,oft-sid="dsn~up-transport-someip-fw10-counted-at-most-once~1",oft-title="Row FW10 counts the expiry at most once",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW10 of the <<someip-forward,forward entry transition map>>, when a claimed forward entry expires, the translator *MUST* count it at most once as _answer not delivered_ (<<caller-results-and-notifications.adoc#someip-counts,counted events>>), however many offers row FW8 refused.
+--
+
+=== Expiry, unmatched answers and late results (FW11–FW13)
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw11-entry-released,[dsn&#126;up-transport-someip-fw11-entry-released&#126;2]>>~
+
+[#dsn-up-transport-someip-fw11-entry-released]
+[.specitem,oft-sid="dsn~up-transport-someip-fw11-entry-released~2",oft-title="Row FW11 releases the expired entry",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW11 of the <<someip-forward,forward entry transition map>>, when an _unclaimed_ open forward entry—or an _unclaimed_ forward entry active in transfer where the translator knows that its request has been exposed (<<entry-lifecycle-rules.adoc#dsn-up-transport-someip-in-handover-expiry-exposure-gated,expiry of an unsent entry awaits exposure>>; a claimed entry follows <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-claim-first-entry-unaltered,claim first entry unaltered>> and row FW10)—expires (`t_current > t_deadline`), the translator *MUST* transition the entry to _released_.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw11-entry-not-reopened,[dsn&#126;up-transport-someip-fw11-entry-not-reopened&#126;1]>>~
+
+[#dsn-up-transport-someip-fw11-entry-not-reopened]
+[.specitem,oft-sid="dsn~up-transport-someip-fw11-entry-not-reopened~1",oft-title="Row FW11 never reopens the entry",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW11 of the <<someip-forward,forward entry transition map>>, once an expired forward entry has been transitioned to _released_, the translator *MUST NOT* reopen it regardless of whether the generated timeout offer is accepted or fails.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw11-timeout-built,[dsn&#126;up-transport-someip-fw11-timeout-built&#126;2]>>~
+
+[#dsn-up-transport-someip-fw11-timeout-built]
+[.specitem,oft-sid="dsn~up-transport-someip-fw11-timeout-built~2",oft-title="Row FW11 builds a timeout response",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW11 of the <<someip-forward,forward entry transition map>>, when an _unclaimed_ open forward entry—or an _unclaimed_ forward entry active in transfer where the translator knows that its request has been exposed (<<entry-lifecycle-rules.adoc#dsn-up-transport-someip-in-handover-expiry-exposure-gated,expiry of an unsent entry awaits exposure>>; a claimed entry follows <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-claim-first-entry-unaltered,claim first entry unaltered>> and row FW10)—expires (`t_current > t_deadline`), the translator *MUST* build an `RpcResponse` for the entry's request (whose guard and fields are governed by <<sec-someip-forward-timeout-and-tcp-loss,FW11 timeout response construction>> and <<dsn-up-transport-someip-generated-timeout-response,generated DeadlineExceeded response>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw11-timeout-status,[dsn&#126;up-transport-someip-fw11-timeout-status&#126;2]>>~
+
+[#dsn-up-transport-someip-fw11-timeout-status]
+[.specitem,oft-sid="dsn~up-transport-someip-fw11-timeout-status~2",oft-title="Row FW11 timeout carries DeadlineExceeded",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW11 of the <<someip-forward,forward entry transition map>>, for each generated timeout `RpcResponse` built when an _unclaimed_ open forward entry—or an _unclaimed_ forward entry active in transfer where the translator knows that its request has been exposed (<<entry-lifecycle-rules.adoc#dsn-up-transport-someip-in-handover-expiry-exposure-gated,expiry of an unsent entry awaits exposure>>; a claimed entry follows <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-claim-first-entry-unaltered,claim first entry unaltered>> and row FW10)—expires (`t_current > t_deadline`), the translator *MUST* set its commstatus to `DeadlineExceeded`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw11-timeout-offered,[dsn&#126;up-transport-someip-fw11-timeout-offered&#126;2]>>~
+
+[#dsn-up-transport-someip-fw11-timeout-offered]
+[.specitem,oft-sid="dsn~up-transport-someip-fw11-timeout-offered~2",oft-title="Row FW11 offers the timeout response",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW11 of the <<someip-forward,forward entry transition map>>, when an _unclaimed_ open forward entry—or an _unclaimed_ forward entry active in transfer where the translator knows that its request has been exposed (<<entry-lifecycle-rules.adoc#dsn-up-transport-someip-in-handover-expiry-exposure-gated,expiry of an unsent entry awaits exposure>>; a claimed entry follows <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-claim-first-entry-unaltered,claim first entry unaltered>> and row FW10)—expires (`t_current > t_deadline`), the translator *MUST* offer the generated timeout `RpcResponse` for the entry's request (built under <<dsn-up-transport-someip-fw11-timeout-built,row FW11 builds a timeout response>> and <<dsn-up-transport-someip-fw11-timeout-status,row FW11 timeout carries DeadlineExceeded>>) to uProtocol delivery (no wire code is involved, and no receipt by the requester is promised).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw11-timeout-not-retried,[dsn&#126;up-transport-someip-fw11-timeout-not-retried&#126;1]>>~
+
+[#dsn-up-transport-someip-fw11-timeout-not-retried]
+[.specitem,oft-sid="dsn~up-transport-someip-fw11-timeout-not-retried~1",oft-title="Row FW11 does not retry the timeout",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW11 of the <<someip-forward,forward entry transition map>>, once the translator has offered the generated `DeadlineExceeded` response for an expired forward entry to uProtocol delivery, the translator *MUST NOT* retry that offer.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw11-failed-offer-counted,[dsn&#126;up-transport-someip-fw11-failed-offer-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw11-failed-offer-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw11-failed-offer-counted~1",oft-title="Row FW11 counts a failed timeout offer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW11 of the <<someip-forward,forward entry transition map>>, where the one offer of the generated `DeadlineExceeded` response fails, the translator *MUST* count it as _generated timeout offer failed_ (<<caller-results-and-notifications.adoc#someip-counts,counted events>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw12-entry-unchanged,[dsn&#126;up-transport-someip-fw12-entry-unchanged&#126;1]>>~
+
+[#dsn-up-transport-someip-fw12-entry-unchanged]
+[.specitem,oft-sid="dsn~up-transport-someip-fw12-entry-unchanged~1",oft-title="Row FW12 leaves entries unchanged",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW12 of the <<someip-forward,forward entry transition map>>, when an answer arrives on a key that has no matchable forward entry (claimed, released, none, or not matchable, including after the deadline while the outcome of a transfer whose exposure is unknown is pending), the translator *MUST* leave any existing entry unchanged.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw12-answer-ignored,[dsn&#126;up-transport-someip-fw12-answer-ignored&#126;1]>>~
+
+[#dsn-up-transport-someip-fw12-answer-ignored]
+[.specitem,oft-sid="dsn~up-transport-someip-fw12-answer-ignored~1",oft-title="Row FW12 ignores an unmatched answer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW12 of the <<someip-forward,forward entry transition map>>, when an answer arrives on a key that has no matchable forward entry (a duplicate, an answer after the expiry and before the key is used again, an answer on a key that was never used, or an answer on a key that is only prepared), the translator *MUST* ignore the answer.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw12-counted,[dsn&#126;up-transport-someip-fw12-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw12-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw12-counted~1",oft-title="Row FW12 counts an unmatched answer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW12 of the <<someip-forward,forward entry transition map>>, when an answer arrives on a key that has no matchable forward entry, the translator *MUST* count it as _unmatched_ (<<caller-results-and-notifications.adoc#someip-counts,counted events>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw13-entry-unchanged,[dsn&#126;up-transport-someip-fw13-entry-unchanged&#126;1]>>~
+
+[#dsn-up-transport-someip-fw13-entry-unchanged]
+[.specitem,oft-sid="dsn~up-transport-someip-fw13-entry-unchanged~1",oft-title="Row FW13 leaves the entry unchanged",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW13 of the <<someip-forward,forward entry transition map>>, when a late result arrives for a claimed or released forward entry (either the outcome of the request's transfer decided after the entry was claimed or released, or the end of an answer offer that was under way when row FW10 released the entry), the translator *MUST* leave the entry unchanged, making no transition (that the entry gets no second release is stated in <<dsn-up-transport-someip-fw13-no-second-release,row FW13 makes no second release>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw13-no-second-release,[dsn&#126;up-transport-someip-fw13-no-second-release&#126;1]>>~
+
+[#dsn-up-transport-someip-fw13-no-second-release]
+[.specitem,oft-sid="dsn~up-transport-someip-fw13-no-second-release~1",oft-title="Row FW13 makes no second release",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW13 of the <<someip-forward,forward entry transition map>>, when a late result arrives for a claimed or released forward entry (either the outcome of the request's transfer decided after the entry was claimed or released, or the end of an answer offer that was under way when row FW10 released the entry), the translator *MUST NOT* release the entry a second time.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw13-candidate-settled,[dsn&#126;up-transport-someip-fw13-candidate-settled&#126;1]>>~
+
+[#dsn-up-transport-someip-fw13-candidate-settled]
+[.specitem,oft-sid="dsn~up-transport-someip-fw13-candidate-settled~1",oft-title="Row FW13 settles the late candidate",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW13 of the <<someip-forward,forward entry transition map>>, when a late outcome of the request's transfer arrives after the forward entry was claimed or released, the translator *MUST* still settle its candidate as session rule 6 of <<uuids.adoc#uuid-mapping,UUID mapping>> states.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw13-no-further-offer,[dsn&#126;up-transport-someip-fw13-no-further-offer&#126;1]>>~
+
+[#dsn-up-transport-someip-fw13-no-further-offer]
+[.specitem,oft-sid="dsn~up-transport-someip-fw13-no-further-offer~1",oft-title="Row FW13 makes no further offer",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW13 of the <<someip-forward,forward entry transition map>>, when a late result arrives for a claimed or released forward entry (either the outcome of the request's transfer decided after the entry was claimed or released, or the end of an answer offer that was under way when row FW10 released the entry), the translator *MUST NOT* make any additional offer of the answer as a consequence of that late result (leaving any retry independently owed by a claimed entry under row FW8 intact).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw13-not-counted,[dsn&#126;up-transport-someip-fw13-not-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-fw13-not-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-fw13-not-counted~1",oft-title="Row FW13 does not count a late result",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW13 of the <<someip-forward,forward entry transition map>>, when a late result arrives for a claimed or released forward entry, the translator *MUST NOT* record any count from it.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-fw13-send-returns-result,[dsn&#126;up-transport-someip-fw13-send-returns-result&#126;1]>>~
+
+[#dsn-up-transport-someip-fw13-send-returns-result]
+[.specitem,oft-sid="dsn~up-transport-someip-fw13-send-returns-result~1",oft-title="Row FW13 send returns the late result",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Forward: a uProtocol client's request to a stock server.*
+Under row FW13 of the <<someip-forward,forward entry transition map>>, where the late result is the outcome of the request's transfer, the translator *MUST* return that transfer's own result from `send`.
+--
+
+[[sec-someip-forward-timeout-and-tcp-loss]]
+=== Forward timeout response construction (FW11)
+
+Row FW11 constructs the `DeadlineExceeded` response described below only when an _unclaimed_ open forward entry—or an _unclaimed_ forward entry active in transfer with known request exposure (<<entry-lifecycle-rules.adoc#dsn-up-transport-someip-in-handover-expiry-exposure-gated,expiry of an unsent entry awaits exposure>>)—expires (`t_current > t_deadline`).
+A claimed forward entry takes <<dsn-up-transport-someip-fw10-nothing-generated,row FW10>> (which forbids generating any response), a pending transfer with unknown exposure awaits its outcome under <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-in-handover-deadline-at-outcome,in transfer deadline at outcome>>, and reverse expiry is <<reverse-entry-lifecycle.adoc#dsn-up-transport-someip-rv10-entry-released,RV10>>.
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-timeout-response,[dsn&#126;up-transport-someip-generated-timeout-response&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-timeout-response]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-timeout-response~1",oft-title="Generated DeadlineExceeded response",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The generated timeout is an ordinary response.*
+The `DeadlineExceeded` response of row FW11 is a uProtocol message that the translator produces, so the published rules for an RpcResponse apply to it, and this chapter adds none (xref:../../../basics/uattributes.adoc#response-attributes[RPC Response Message Attributes]).
+When generating a timeout RpcResponse under <<someip-forward,row FW11>>, the translator *MUST* set its `commstatus` to `DeadlineExceeded` as specified in <<dsn-up-transport-someip-fw11-timeout-status,FW11 timeout status>>.
+No rule of this chapter gives it a payload or forbids one: as for every message, the payload and `payloadEncodingId` are both present or both absent (xref:../../../basics/uattributes.adoc#common-attributes[UAttributes]).
+The form of a generated SOME/IP reply (<<inbound-admission.adoc#someip-generated,generated reply format>>) is a different construction, and does not carry over to it.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-timeout-response-own-id,[dsn&#126;up-transport-someip-timeout-response-own-id&#126;1]>>~
+
+[#dsn-up-transport-someip-timeout-response-own-id]
+[.specitem,oft-sid="dsn~up-transport-someip-timeout-response-own-id~1",oft-title="Timeout response own ID",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The generated timeout is an ordinary response.*
+When generating a `DeadlineExceeded` RpcResponse under <<someip-forward,row FW11>>, the translator *MUST* assign it a fresh `id` of its own.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-timeout-response-id-creation-time,[dsn&#126;up-transport-someip-timeout-response-id-creation-time&#126;1]>>~
+
+[#dsn-up-transport-someip-timeout-response-id-creation-time]
+[.specitem,oft-sid="dsn~up-transport-someip-timeout-response-id-creation-time~1",oft-title="Timeout response ID creation time",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The generated timeout is an ordinary response.*
+When generating a `DeadlineExceeded` RpcResponse under <<someip-forward,row FW11>>, the translator *MUST* set the timestamp of its `id` to the response's creation time.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-timeout-response-source,[dsn&#126;up-transport-someip-timeout-response-source&#126;1]>>~
+
+[#dsn-up-transport-someip-timeout-response-source]
+[.specitem,oft-sid="dsn~up-transport-someip-timeout-response-source~1",oft-title="Timeout response source",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The generated timeout is an ordinary response.*
+When generating a `DeadlineExceeded` RpcResponse under <<someip-forward,row FW11>>, the translator *MUST* set its `source` to the invoked method (the cached request's `sink`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-timeout-response-sink,[dsn&#126;up-transport-someip-timeout-response-sink&#126;1]>>~
+
+[#dsn-up-transport-someip-timeout-response-sink]
+[.specitem,oft-sid="dsn~up-transport-someip-timeout-response-sink~1",oft-title="Timeout response sink",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The generated timeout is an ordinary response.*
+When generating a `DeadlineExceeded` RpcResponse under <<someip-forward,row FW11>>, the translator *MUST* set its `sink` to the requester's reply-to address (the cached request's `source`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-timeout-response-reqid,[dsn&#126;up-transport-someip-timeout-response-reqid&#126;1]>>~
+
+[#dsn-up-transport-someip-timeout-response-reqid]
+[.specitem,oft-sid="dsn~up-transport-someip-timeout-response-reqid~1",oft-title="Timeout response reqid",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The generated timeout is an ordinary response.*
+When generating a `DeadlineExceeded` RpcResponse under <<someip-forward,row FW11>>, the translator *MUST* set its `reqid` to the cached request's `id`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-timeout-response-priority,[dsn&#126;up-transport-someip-timeout-response-priority&#126;1]>>~
+
+[#dsn-up-transport-someip-timeout-response-priority]
+[.specitem,oft-sid="dsn~up-transport-someip-timeout-response-priority~1",oft-title="Timeout response priority",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The generated timeout is an ordinary response.*
+When generating a `DeadlineExceeded` RpcResponse under <<someip-forward,row FW11>>, the translator *MUST* set its `priority` to the cached request's `priority`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-timeout-response-ttl,[dsn&#126;up-transport-someip-timeout-response-ttl&#126;1]>>~
+
+[#dsn-up-transport-someip-timeout-response-ttl]
+[.specitem,oft-sid="dsn~up-transport-someip-timeout-response-ttl~1",oft-title="Timeout response TTL",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The generated timeout is an ordinary response.*
+When generating a `DeadlineExceeded` RpcResponse under <<someip-forward,row FW11>>, the translator *MUST* set its `ttl` to the cached request's `ttl`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-timeout-response-ttl-origin,[dsn&#126;up-transport-someip-timeout-response-ttl-origin&#126;1]>>~
+
+[#dsn-up-transport-someip-timeout-response-ttl-origin]
+[.specitem,oft-sid="dsn~up-transport-someip-timeout-response-ttl-origin~1",oft-title="Timeout response TTL origin",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The generated timeout is an ordinary response.*
+When generating a `DeadlineExceeded` RpcResponse under <<someip-forward,row FW11>>, the translator *MUST* measure its TTL from its own creation time (so pull delivery judges it like any other deliverable message under row 8 of <<service-translation-send.adoc#someip-call-allocation,SOME/IP call allocation>>).
+--
+
+=== Forward TCP connection-loss policy
+
+[[someip-connection-loss-reading-guide]]
+.Map: TCP connection-loss outcomes by correlation boundary
+[cols="2,4,4,3",options="header"]
+|===
+| Correlation boundary | Can an answer still claim the open entry? | What ends the entry if no answer claims it | Items
+
+| `association`
+| No. Once the entry's transport association has ended, no answer can claim it, and the entry stays open until its original deadline has passed (`t_current > t_deadline`).
+| Row FW11 once the original deadline has passed (`t_current > t_deadline`).
+| <<dsn-up-transport-someip-connection-loss-policy,Connection loss policy>>, <<dsn-up-transport-someip-association-loss-stays-open,association loss stays open>>, <<dsn-up-transport-someip-association-loss-ends-fw11,association loss ends by FW11>>
+
+| `bound D` and `cycle`
+| Yes, but only by an answer that the selected composition exposes at or before the entry's original deadline (`+t_current <= t_deadline+`), on any connection of the scope, and that passes the row FW5 checks. No stack is obliged to expose such an answer.
+| Row FW11 once the original deadline has passed (`t_current > t_deadline`), including where the stack treats the request as timed out and discards a late answer.
+| <<dsn-up-transport-someip-reconnection-claim-permitted,Reconnection claim permitted>>, <<dsn-up-transport-someip-reconnection-unclaimed-ends-fw11,unclaimed entry ends by FW11>>
+|===
+
+Under every boundary the deadline is the original one: nothing here reconnects automatically or extends it. Row FW5 is in <<someip-forward,the forward lifecycle map>>.
+
+[.rule-id]
+~<<dsn-up-transport-someip-connection-loss-policy,[dsn&#126;up-transport-someip-connection-loss-policy&#126;1]>>~
+
+[#dsn-up-transport-someip-connection-loss-policy]
+[.specitem,oft-sid="dsn~up-transport-someip-connection-loss-policy~1",oft-title="Connection loss policy",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Connection loss.*
+Under the `association` boundary, once the transport association of an open correlation entry has ended, the translator *MUST NOT* allow that entry to be claimed.
+The profile requires outstanding requests to be handled as timeouts when a TCP connection is lost; that duty lies on the SOME/IP side (the translator's stack meets it as its documentation says, and the correlation rules neither replace nor suspend it), and what this chapter adds is the policy for the translator's own entries.
+Under every boundary, row FW11 once the original deadline has passed (`t_current > t_deadline`) is how the timeout appears on the uProtocol side, so keeping a correlation scope and its keys across a reconnection is no departure from the profile's rule.
+Nothing in this clause reconnects automatically or extends a deadline.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-association-loss-stays-open,[dsn&#126;up-transport-someip-association-loss-stays-open&#126;1]>>~
+
+[#dsn-up-transport-someip-association-loss-stays-open]
+[.specitem,oft-sid="dsn~up-transport-someip-association-loss-stays-open~1",oft-title="Association loss stays open",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Connection loss.*
+Under the `association` boundary, once the transport association of an open correlation entry has ended, the translator *MUST* keep that entry open until its original deadline has passed (`t_current > t_deadline`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-association-loss-ends-fw11,[dsn&#126;up-transport-someip-association-loss-ends-fw11&#126;1]>>~
+
+[#dsn-up-transport-someip-association-loss-ends-fw11]
+[.specitem,oft-sid="dsn~up-transport-someip-association-loss-ends-fw11~1",oft-title="Association loss ends fw11",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Connection loss.*
+Under the `association` boundary, when the original deadline of an open correlation entry whose transport association has ended has passed (`t_current > t_deadline`), the translator *MUST* end that entry by <<someip-forward,row FW11>>.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-reconnection-claim-permitted,[dsn&#126;up-transport-someip-reconnection-claim-permitted&#126;1]>>~
+
+[#dsn-up-transport-someip-reconnection-claim-permitted]
+[.specitem,oft-sid="dsn~up-transport-someip-reconnection-claim-permitted~1",oft-title="Reconnection claim permitted",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Connection loss.*
+Under `bound D` and `cycle`, after a TCP connection loss, the translator *MUST* allow an open correlation entry to be claimed by any answer that the selected composition exposes to the translator at or before the entry's original deadline (`+t_current <= t_deadline+`; for example, an answer at `1500 ms` for a `1500 ms` deadline), on whichever connection of the scope it arrives, when that answer passes the checks of <<someip-forward,row FW5>>.
+Keeping the entry obliges no stack to expose such an answer.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-reconnection-unclaimed-ends-fw11,[dsn&#126;up-transport-someip-reconnection-unclaimed-ends-fw11&#126;1]>>~
+
+[#dsn-up-transport-someip-reconnection-unclaimed-ends-fw11]
+[.specitem,oft-sid="dsn~up-transport-someip-reconnection-unclaimed-ends-fw11~1",oft-title="Reconnection unclaimed ends fw11",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Connection loss.*
+Under `bound D` and `cycle`, after a TCP connection loss, where no answer claims an open correlation entry at or before its original deadline (`+t_current <= t_deadline+`, including where the stack handles the request as timed out and discards any late answer), the translator *MUST* end that entry by <<someip-forward,row FW11>> once its original deadline has passed (`t_current > t_deadline`; for example, at `1501 ms` for a `1500 ms` deadline).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-integration-timeout-omission-declared,[dsn&#126;up-transport-someip-integration-timeout-omission-declared&#126;1]>>~
+
+[#dsn-up-transport-someip-integration-timeout-omission-declared]
+[.specitem,oft-sid="dsn~up-transport-someip-integration-timeout-omission-declared~1",oft-title="Integration timeout omission declared",oft-needs="uman",oft-tags="SomeIpTranslator"]
+--
+*Connection loss.*
+Where an integration's SOME/IP side replaces or omits the stock profile's TCP connection-loss timeout handling, that integration *MUST* state so in its declaration.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-integration-timeout-no-profile-claim,[dsn&#126;up-transport-someip-integration-timeout-no-profile-claim&#126;1]>>~
+
+[#dsn-up-transport-someip-integration-timeout-no-profile-claim]
+[.specitem,oft-sid="dsn~up-transport-someip-integration-timeout-no-profile-claim~1",oft-title="Integration timeout no profile claim",oft-needs="uman",oft-tags="SomeIpTranslator"]
+--
+*Connection loss.*
+Where an integration's SOME/IP side replaces or omits the stock profile's TCP connection-loss timeout handling, that integration *MUST NOT* claim conformance to the stock SOME/IP profile on that point.
+--
+
+

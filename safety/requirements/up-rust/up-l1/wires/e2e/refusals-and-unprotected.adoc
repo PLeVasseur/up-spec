@@ -1,0 +1,1046 @@
+= E2E refusal reporting and unprotected frames
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+A frame refused by the E2E wire carried the E2E wire's encoding into the wire and failed an E2E check, whereas an *unprotected* frame on a protected route reaches the missing-header gate with either no payload or a payload naming a different encoding identifier.
+By contrast, a present zero-length payload carrying the E2E wire's own encoding identifier is *not* counted as `unprotected`: on a serialized E2E route it reaches the E2E wire and fails the header check (counting in the E2E counter), while on a protected-native route its zero outer extent fails preflight as `native shape` before any wire receives the payload.
+This chapter specifies the gate precedence, fixed-size wire-error reporting, heap-free single-count accounting in the E2E counter versus the dedicated `unprotected` counter across RPC responses, RPC requests, and topic/notification routes, and immediate single transfer of refused frame owners.
+
+Part of xref:README.adoc[up-rust SEooC requirements: up-l1/wires/e2e].
+
+== End-to-end protection wire
+
+[[sec-e2e-refusals-and-unprotected]]
+=== End-to-end refusal reporting, counting and unprotected frames
+
+Before any frame reaches the missing-header gate on a protected route, earlier admission checks have already run.
+On an invoking binding, check 1 of metadata admission decodes the frame's metadata using the route's selected wire (xref:../../bindings/storage/metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-decodes[selected wire decodes metadata in stated format]); that metadata decode belongs to metadata admission and precedes sender-membership, TTL, and payload checks.
+The table below gives an illustrative decision trace once metadata admission and peer admission (plus current-tenure call correlation for responses) have succeeded; every normative rule resides in the linked requirements.
+
+.Illustrative decision trace at the missing-header gate on a protected route
+[cols="3,4,3",options="header"]
+|===
+| First failing condition (illustrative trace) | Trace outcome | Governing rules
+
+| Pre-substitution sender membership fails (even with expired TTL or absent payload)
+| Refuses the frame and counts `undeclared-source` once on the route; stops before TTL and payload checks, leaving `unprotected` unchanged and delivering no payload to any wire.
+| <<sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-refused,Unmatched source refused>>; <<sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-counted-once,counted once>>; <<sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-no-ttl-check,skips TTL>>; <<sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-not-unprotected,not counted as unprotected>>
+
+| Earlier admission and membership pass; a TTL or clock check refuses the frame
+| Counts that time cause only; skips the E2E header and payload checks, leaves `unprotected` unchanged, and submits no payload to any wire.
+| xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-before-payload-checks[Expiry before payload checks]; xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-zero-before-payload-checks[zero-TTL RPC before payload]; xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-clock-before-payload-checks[clock check before payload]; xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-refused-no-e2e-header-check[no E2E header check]; xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-refused-no-other-count[no second count]
+
+| Payload check reached; payload is absent or names a different encoding identifier (response, request, or topic/notification)
+| Refuses as `+unprotected+` and counts once in the route's dedicated `+unprotected+` counter (not E2E, encoding-mismatch, or `missing_payload`); no wire receives the payload for decoding or verification (earlier metadata decode on an invoking binding precedes this gate).
+| <<req-ssr-e2e-unprotected-response,Unprotected response>> / <<req-ssr-e2e-unprotected-response-before-wire,before payload>> / <<req-ssr-e2e-unprotected-response-own-counter,own counter>>; <<req-ssr-e2e-unprotected-request,unprotected request>> / <<req-ssr-e2e-unprotected-request-before-wire,before payload>> / <<req-ssr-e2e-unprotected-request-own-counter,own counter>>; <<req-ssr-e2e-unprotected-topic,unprotected topic/notification>> / <<req-ssr-e2e-unprotected-topic-before-wire,before payload>> / <<req-ssr-e2e-unprotected-topic-own-counter,own counter>>
+
+| Payload check reached; payload is present but zero-length with the E2E encoding (serialized route)
+| Not classified as `+unprotected+`; the payload reaches the E2E wire, fails the header check, and counts once in the route's E2E counter.
+| <<req-ssr-e2e-e2e-counter-once,E2E counter once>>; <<req-ssr-e2e-unprotected-response,response predicate>>; <<req-ssr-e2e-unprotected-request,request predicate>>; <<req-ssr-e2e-unprotected-topic,topic/notification predicate>>
+
+| Payload check reached; payload is present but zero-length with the E2E encoding (protected-native route)
+| Not classified as `+unprotected+`; fails protected-native preflight on the inadmissible zero outer extent, counts once under `native shape` (not E2E and not `+unprotected+`), and skips the E2E wire's CRC read.
+| xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-outer-extent[Outer extent checked]; xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-refusal-counted[counted under route cause]; xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-refusal-not-in-e2e-counter[not E2E counter]; xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-refusal-not-unprotected[not unprotected]; xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-refusal-no-e2e[skips E2E CRC read]
+|===
+
+[NOTE]
+====
+*Worked example — metadata admission vs. payload boundary, and absent vs. present-empty payloads.*
+Consider three independent single-frame trials on an invoking binding configured with an E2E-protected topic route (where metadata admission calls the selected wire once to decode `UAttributes` metadata before sender membership and TTL); each trial starts from fresh zeroed route counters on the stated composition (trials 1 and 2 run identically on either a serialized E2E or a protected-native route; trial 3 runs once on a serialized E2E topic route and once on a protected-native topic route):
+
+1. *Expired frame with no payload:* Check 1 decodes metadata (`1` metadata decode). Sender membership passes. TTL check fails (`expired`). Processing stops: `expired` increments by `1` (to `1`), `unprotected` stays `0`, and payload decode/verification calls are `0`.
+2. *Non-expired frame with no payload (or payload naming another wire's encoding):* Starting from zeroed counters, check 1 decodes metadata (`1` metadata decode). Sender membership and TTL pass. The missing-header gate refuses the frame as `+unprotected+`: `unprotected` increments by `1` (to `1`), E2E / encoding-mismatch / `missing_payload` counters stay `0`, and payload decode/verification calls to any wire are `0`.
+3. *Non-expired frame with a present `0`-byte payload tagged with the E2E encoding:* Starting from zeroed counters, check 1 decodes metadata (`1` metadata decode); the frame is *not* unprotected. On a serialized E2E topic route, the `0`-byte payload enters the E2E wire, fails header length validation (`corrupt`), and increments the E2E counter by `1` (`unprotected` stays `0`). On a protected-native topic route, outer-extent preflight rejects `P = 0` as `native shape` with `0` payload decode/verification/CRC calls to the E2E wire, incrementing `native shape` by `1` (`unprotected` and E2E stay `0`).
+====
+
+.E2E refusal and unprotected-frame accounting summary (index to governing rules)
+[cols="2,3,2,3",options="header"]
+|===
+| Failure class | Wire error & counter | Payload boundary & delivery rule | Governing rules
+
+| E2E wire refusal
+| Exactly one fixed-size wire error variant carrying the wire's exact refusal name; counted exactly once without heap in the route's E2E counter (not in `+refused+`), covering receive routes, client response decode, and response arrival.
+| Decided inside E2E wire (excludes native-composition preflight rejections)
+| <<req-ssr-e2e-refusal-counted,Wire error>>; <<req-ssr-e2e-refusal-error-fixed-size,fixed-size>>; <<req-ssr-e2e-refusal-error-single-variant,single variant>>; <<req-ssr-e2e-refusal-wire-name,wire name>>; <<req-ssr-e2e-e2e-counter-once,E2E counter>> / <<req-ssr-e2e-e2e-counter-client-decode,client decode>> / <<req-ssr-e2e-e2e-counter-response-arrival,response arrival>> / <<req-ssr-e2e-e2e-counter-at-most-once,at most once>> / <<req-ssr-e2e-e2e-counter-heap-free,heap-free>> / <<req-ssr-e2e-e2e-counter-not-refused-counter,not refused counter>>
+
+| Unprotected frame on any protected route (response, request, topic or notification) that reaches the missing-header check
+| Exactly one fixed-size `+unprotected+` wire error variant reported, and the frame counted exactly once, without heap, in the route's dedicated `+unprotected+` counter (the per-route counting rules are in the rows for RPC responses, RPC requests and topic or notification frames).
+| Refused before any wire receives the payload (earlier metadata decode on an invoking binding precedes this gate); per-route delivery effects below
+| <<req-ssr-e2e-unprotected-refusal-reported,Wire error>> / <<req-ssr-e2e-unprotected-refusal-error-fixed-size,fixed-size>> / <<req-ssr-e2e-unprotected-refusal-error-single-variant,single variant>> / <<req-ssr-e2e-unprotected-refusal-named,unprotected variant>>
+
+| Unprotected RPC response
+| Counted exactly once (counted, and at most once) without heap in a dedicated `+unprotected+` route counter (excluded from E2E, encoding-mismatch, and `missing_payload` counters) whenever no earlier check refused it.
+| No wire receives the payload for decoding or verification
+| <<req-ssr-e2e-unprotected-response,Refused>> / <<req-ssr-e2e-unprotected-response-before-wire,before payload>> / <<req-ssr-e2e-unprotected-response-counted,counted>> / <<req-ssr-e2e-unprotected-response-counted-once,once>> / <<req-ssr-e2e-unprotected-response-count-heap-free,heap-free>> / <<req-ssr-e2e-unprotected-response-own-counter,own counter>> / <<req-ssr-e2e-unprotected-response-not-e2e-counter,not E2E>> / <<req-ssr-e2e-unprotected-response-no-mismatch-cause,no mismatch>> / <<req-ssr-e2e-unprotected-response-no-missing-payload-cause,no missing_payload>>
+
+| Unprotected RPC request
+| Counted exactly once (counted, and at most once) in the dedicated `+unprotected+` route counter (heap-free, excluded from E2E, encoding-mismatch, and `missing_payload` counters) whenever no earlier check refused it, overriding empty-payload contract allowances.
+| No wire receives the payload for decoding or verification; never delivered, and no RPC answer is sent for this request (per xref:../../../up-l2/api/rpc-server-refusals-and-sets.adoc#req-ssr-peer-rpc-pre-e2e-not-answered[pre-E2E refused requests receive no RPC answer]; unrelated outbound traffic for other calls is separate)
+| <<req-ssr-e2e-unprotected-request,Refused>> / <<req-ssr-e2e-unprotected-request-before-wire,before payload>> / <<req-ssr-e2e-unprotected-request-not-delivered,not delivered>> / <<req-ssr-e2e-unprotected-request-counted,counted>> / <<req-ssr-e2e-unprotected-request-counted-once,once>> / <<req-ssr-e2e-unprotected-request-count-heap-free,heap-free>> / <<req-ssr-e2e-unprotected-request-own-counter,own counter>> / <<req-ssr-e2e-unprotected-request-not-e2e-counter,not E2E>> / <<req-ssr-e2e-unprotected-request-no-mismatch-cause,no mismatch>> / <<req-ssr-e2e-unprotected-request-no-missing-payload-cause,no missing_payload>>
+
+| Unprotected topic or notification frame
+| Counted exactly once (counted, and at most once) in the dedicated `+unprotected+` route counter (heap-free, excluded from E2E, encoding-mismatch, and `missing_payload` counters) whenever no earlier check refused the frame.
+| No wire receives the payload for decoding or verification; never delivered
+| <<req-ssr-e2e-unprotected-topic,Refused>> / <<req-ssr-e2e-unprotected-topic-before-wire,before payload>> / <<req-ssr-e2e-unprotected-topic-not-delivered,not delivered>> / <<req-ssr-e2e-unprotected-topic-counted,counted>> / <<req-ssr-e2e-unprotected-topic-counted-once,once>> / <<req-ssr-e2e-unprotected-topic-count-heap-free,heap-free>> / <<req-ssr-e2e-unprotected-topic-own-counter,own counter>> / <<req-ssr-e2e-unprotected-topic-not-e2e-counter,not E2E>> / <<req-ssr-e2e-unprotected-topic-no-mismatch-cause,no mismatch>> / <<req-ssr-e2e-unprotected-topic-no-missing-payload-cause,no missing_payload>>
+
+| Refused frame owner return
+| Immediately after deciding and counting any end-to-end refusal, passes the refused frame's whole owner once under the pre-reserved return contract, staying charged until return completes.
+| Immediate post-count transfer
+| <<req-ssr-e2e-refused-owner-handoff,Refused-owner transfer>>
+|===
+
+=== E2E refusal wire errors and E2E counter
+
+[.rule-id]
+~<<req-ssr-e2e-refusal-counted,[req&#126;ssr-e2e-refusal-counted&#126;1]>>~
+
+[[req-ssr-e2e-refusal-counted]]
+[.specitem,oft-sid="req~ssr-e2e-refusal-counted~1",oft-title="End-to-end refusals are named",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For each refusal decided by the E2E wire, the element *MUST* report it as a wire error.
+
+*Calls and frames.*
+
+* What a refused response does to its call is stated in xref:../../../up-l2/api/rpc-response-checks.adoc#req-ssr-rpc-check-at-arrival[responses complete calls only after wire acceptance], xref:../../../up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-cause[pending calls terminate when their TTL expires], xref:../../../up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-advisory[TTL call expiry prioritizes advisory refusal answer kinds] and xref:../../../up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-last-refusal[TTL expiry without advisories names the last refusal].
+* Which refused requests are answered is stated in <<server-refusal-answers.adoc#req-ssr-e2e-server-answers,server answers E2E-refused requests except corrupt or mismatch>>, <<server-refusal-answers.adoc#req-ssr-e2e-server-at-most-one-answer,server sends at most one answer per refusal>>, <<server-refusal-answers.adoc#req-ssr-e2e-server-no-answer-corrupt-or-mismatch,server leaves corrupt and mismatch requests unanswered>>, <<server-refusal-answers.adoc#req-ssr-e2e-server-undeclared-invalid-argument,server answers non-corrupt undeclared data IDs with InvalidArgument>> and <<server-refusal-answers.adoc#req-ssr-e2e-server-refusal-answer,server answers other E2E refusals with wire answers>>; whether a request with no E2E header is answered, in xref:../../../up-l2/api/rpc-server-refusals-and-sets.adoc#req-ssr-peer-rpc-pre-e2e-not-answered[pre-E2E refused requests receive no RPC answer].
+* Which check counts a response, a request or a frame on a topic's or a notification's receive route with no E2E header that a check of its TTL also refuses is stated in xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-before-payload-checks[the expiry check comes before any payload check], xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-zero-before-payload-checks[Zero-TTL RPC check precedes any payload check] and xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-clock-before-payload-checks[the unreadable-clock check comes before any payload check], xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-one-cause[time-refused frames skip the payload encoding check], xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-refused-no-e2e-header-check[time-refused frames skip the E2E header check], xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-refused-no-value-presence-check[time-refused frames skip the value-presence check], xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-refused-no-missing-payload-result[time-refused frames get no missing_payload result] and xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-refused-no-other-count[time-refused frames are not counted under another cause], xref:../../route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-expired-counted[an expired frame is counted as expired], xref:../../route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-rpc-ttl-zero-counted[server counts zero-TTL requests once under TTL cause] and xref:../../route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-clock-counted[unreadable-clock refusals are counted once under that cause].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er1,ER1>>)
+
+*Rationale.*
+A response rejected before completion needs a visible cause, and a response with no E2E header is not corrupt protected traffic, so it has a counter of its own.
+A request or a frame on a topic's or a notification's receive route with no E2E header has passed no end-to-end check, whatever its operation accepts, so delivering it would bypass the protection that its route selects.
+
+[.rule-id]
+~<<req-ssr-e2e-refusal-error-fixed-size,[req&#126;ssr-e2e-refusal-error-fixed-size&#126;1]>>~
+
+[[req-ssr-e2e-refusal-error-fixed-size]]
+[.specitem,oft-sid="req~ssr-e2e-refusal-error-fixed-size~1",oft-title="The element reports each refusal decided by the E2E wire with a fixed-size wire error variant",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When reporting a refusal decided by the E2E wire, the element *MUST* use a fixed-size wire error variant.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er1,ER1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-refusal-error-single-variant,[req&#126;ssr-e2e-refusal-error-single-variant&#126;1]>>~
+
+[[req-ssr-e2e-refusal-error-single-variant]]
+[.specitem,oft-sid="req~ssr-e2e-refusal-error-single-variant~1",oft-title="The element reports each refusal decided by the E2E wire with no more than one wire error variant",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When reporting a refusal decided by the E2E wire, the element *MUST* report that refusal with no more than one wire error variant.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er1,ER1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-refusal-wire-name,[req&#126;ssr-e2e-refusal-wire-name&#126;1]>>~
+
+[[req-ssr-e2e-refusal-wire-name]]
+[.specitem,oft-sid="req~ssr-e2e-refusal-wire-name~1",oft-title="The wire error variant reporting an E2E wire refusal carries the wire's own refusal name",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When reporting a refusal decided by the E2E wire, the element *MUST* carry in the reporting wire error variant the wire's own name for that refusal: corrupt, undeclared data ID, identity mismatch, repeat, late, below the floor, out of window, stale, retired, older, contended, misaddressed, wrong call or status mismatch.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er1,ER1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-refusal-reported,[req&#126;ssr-e2e-unprotected-refusal-reported&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-refusal-reported]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-refusal-reported~1",oft-title="The element reports the refusal of a frame with no E2E header on a protected route as a wire error",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For a response, a request or a frame on a topic's or a notification's receive route with no E2E header on a route that selects the E2E wire that reaches the missing-header check (no earlier admission, sender-membership, or time check having refused it), the element *MUST* report the refusal as a wire error.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er1,ER1>>, <<case-er2,ER2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-refusal-error-fixed-size,[req&#126;ssr-e2e-unprotected-refusal-error-fixed-size&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-refusal-error-fixed-size]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-refusal-error-fixed-size~1",oft-title="The element reports the refusal of a frame with no E2E header on a protected route with a fixed-size wire error variant",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When reporting the refusal of a response, a request or a frame on a topic's or a notification's receive route with no E2E header on a route that selects the E2E wire that reaches the missing-header check (no earlier admission, sender-membership, or time check having refused it), the element *MUST* use a fixed-size wire error variant.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er1,ER1>>, <<case-er2,ER2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-refusal-error-single-variant,[req&#126;ssr-e2e-unprotected-refusal-error-single-variant&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-refusal-error-single-variant]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-refusal-error-single-variant~1",oft-title="The element reports the refusal of a frame with no E2E header on a protected route with no more than one wire error variant",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When reporting the refusal of a response, a request or a frame on a topic's or a notification's receive route with no E2E header on a route that selects the E2E wire that reaches the missing-header check (no earlier admission, sender-membership, or time check having refused it), the element *MUST* report that refusal with no more than one wire error variant.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er1,ER1>>, <<case-er2,ER2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-refusal-named,[req&#126;ssr-e2e-unprotected-refusal-named&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-refusal-named]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-refusal-named~1",oft-title="The element reports the refusal of a frame with no E2E header on a protected route with the unprotected variant",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When reporting the refusal of a response, a request or a frame on a topic's or a notification's receive route with no E2E header on a route that selects the E2E wire that reaches the missing-header check (no earlier admission, sender-membership, or time check having refused it), the element *MUST* use the `+unprotected+` wire error variant.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er1,ER1>>, <<case-er2,ER2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-e2e-counter-once,[req&#126;ssr-e2e-e2e-counter-once&#126;1]>>~
+
+[[req-ssr-e2e-e2e-counter-once]]
+[.specitem,oft-sid="req~ssr-e2e-e2e-counter-once~1",oft-title="The element counts each refusal by the E2E wire once, in the E2E counter, without heap; a frame that a native composition check refuses is no such refusal",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Counted once.*
+On a receive route, the element *MUST* count each refusal by the E2E wire in one route counter, the E2E counter.
+
+How the element keeps that count at a server, under each refusal's name, is stated in <<server-refusal-answers.adoc#req-ssr-e2e-server-refusal-counted,server counts E2E refusals once under refusal name>>.
+
+*A native refusal under the composition.*
+On a route that selects the native protection composition, a frame whose outer extent the route does not admit, or that fails the element's checks on the value branch, is no refusal by the E2E wire; its refusal before the wire reads it, under the native shape or agreement cause, and its single count in the route's counter (not in the E2E counter and not as `+unprotected+`) are stated in:
+
+* xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-outer-extent[Outer extent checked against route's admitted set] and xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-layout-abi[Unestablished layout identity refused under native agreement] through xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-refusal-no-e2e-state[Composition-refused frame leaves E2E state unchanged] in xref:../../integrity/native-protection-composition.adoc[native protection composition].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-er3,ER3>>, <<case-er4,ER4>>, <<case-er5,ER5>>)
+
+*Rationale.*
+Under the native protection composition, an outer extent that the route does not admit never reaches the wire, so it has one owner, the element, and one count.
+
+[.rule-id]
+~<<req-ssr-e2e-e2e-counter-client-decode,[req&#126;ssr-e2e-e2e-counter-client-decode&#126;1]>>~
+
+[[req-ssr-e2e-e2e-counter-client-decode]]
+[.specitem,oft-sid="req~ssr-e2e-e2e-counter-client-decode~1",oft-title="On an RPC client's response decode, the element counts each refusal by the E2E wire in the E2E counter",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Counted once.*
+On an RPC client's response decode, the element *MUST* count each refusal by the E2E wire in one route counter, the E2E counter (<<req-ssr-e2e-e2e-counter-once,element counts E2E refusals once without heap>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-er3,ER3>>, <<case-er5,ER5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-e2e-counter-response-arrival,[req&#126;ssr-e2e-e2e-counter-response-arrival&#126;1]>>~
+
+[[req-ssr-e2e-e2e-counter-response-arrival]]
+[.specitem,oft-sid="req~ssr-e2e-e2e-counter-response-arrival~1",oft-title="When a response arrives, the element counts each refusal by the E2E wire in the E2E counter",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Counted once.*
+When a response arrives, the element *MUST* count each refusal by the E2E wire in one route counter, the E2E counter (<<req-ssr-e2e-e2e-counter-once,element counts E2E refusals once without heap>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-er4,ER4>>, <<case-er5,ER5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-e2e-counter-at-most-once,[req&#126;ssr-e2e-e2e-counter-at-most-once&#126;1]>>~
+
+[[req-ssr-e2e-e2e-counter-at-most-once]]
+[.specitem,oft-sid="req~ssr-e2e-e2e-counter-at-most-once~1",oft-title="The element counts each refusal by the E2E wire at most once in the E2E counter",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Counted once.*
+The element *MUST* count each refusal by the E2E wire at most once in the E2E counter (<<req-ssr-e2e-e2e-counter-once,element counts E2E refusals once without heap>>, <<req-ssr-e2e-e2e-counter-client-decode,RPC client response decode counts E2E wire refusals>> and <<req-ssr-e2e-e2e-counter-response-arrival,response arrival counts E2E wire refusals>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er3,ER3>>)
+
+[.rule-id]
+~<<req-ssr-e2e-e2e-counter-heap-free,[req&#126;ssr-e2e-e2e-counter-heap-free&#126;1]>>~
+
+[[req-ssr-e2e-e2e-counter-heap-free]]
+[.specitem,oft-sid="req~ssr-e2e-e2e-counter-heap-free~1",oft-title="The element counts each refusal by the E2E wire in the E2E counter without heap",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Counted once.*
+When counting a refusal by the E2E wire in the E2E counter under <<req-ssr-e2e-e2e-counter-once,element counts E2E refusals once without heap>>, <<req-ssr-e2e-e2e-counter-client-decode,RPC client response decode counts E2E wire refusals>> or <<req-ssr-e2e-e2e-counter-response-arrival,response arrival counts E2E wire refusals>>, the element *MUST NOT* allocate heap memory.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-erh1,ERH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-e2e-counter-not-refused-counter,[req&#126;ssr-e2e-e2e-counter-not-refused-counter&#126;1]>>~
+
+[[req-ssr-e2e-e2e-counter-not-refused-counter]]
+[.specitem,oft-sid="req~ssr-e2e-e2e-counter-not-refused-counter~1",oft-title="On a receive route, the element counts no refusal by the E2E wire in the refused counter",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Counted once.*
+On a receive route, the element *MUST NOT* count a refusal by the E2E wire in the route's `+refused+` counter (counting it in the E2E counter under <<req-ssr-e2e-e2e-counter-once,element counts E2E refusals once without heap>> instead).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er3,ER3>>)
+
+=== Unprotected RPC responses
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-response,[req&#126;ssr-e2e-unprotected-response&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-response]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-response~1",oft-title="On an RPC client's response route that selects the E2E wire, a response with no E2E header is refused",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A response with no E2E header.*
+On an RPC client's response route that selects the E2E wire, a response has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a response.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST* refuse such a response.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-er6,ER6>>, <<case-er5,ER5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-response-before-wire,[req&#126;ssr-e2e-unprotected-response-before-wire&#126;2]>>~
+
+[[req-ssr-e2e-unprotected-response-before-wire]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-response-before-wire~2",oft-title="On an RPC client's response route that selects the E2E wire, a response with no E2E header is refused before any wire receives its payload",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A response with no E2E header.*
+On an RPC client's response route that selects the E2E wire, a response has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a response.
+Where no earlier admission, sender-membership, or time check has refused it, each refusal of such a response that the element makes *MUST* be made before the element gives the payload of the response to any wire for decoding or verification.
+The selected wire's earlier decode of the frame's metadata on an invoking binding belongs to metadata admission and precedes this refusal (xref:../../bindings/storage/metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-decodes[selected wire decodes metadata in stated format], xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-checked-at-arrival[expiry checked at arrival after metadata admission]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er7,ER7>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-response-counted,[req&#126;ssr-e2e-unprotected-response-counted&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-response-counted]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-response-counted~1",oft-title="On an RPC client's response route that selects the E2E wire, a response with no E2E header is counted as unprotected",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A response with no E2E header.*
+On an RPC client's response route that selects the E2E wire, a response has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a response.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST* count such a response as `+unprotected+`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er8,ER8>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-response-counted-once,[req&#126;ssr-e2e-unprotected-response-counted-once&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-response-counted-once]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-response-counted-once~1",oft-title="On an RPC client's response route that selects the E2E wire, a response with no E2E header is counted at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A response with no E2E header.*
+On an RPC client's response route that selects the E2E wire, a response has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a response.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST* count such a response at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er9,ER9>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-response-count-heap-free,[req&#126;ssr-e2e-unprotected-response-count-heap-free&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-response-count-heap-free]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-response-count-heap-free~1",oft-title="On an RPC client's response route that selects the E2E wire, a response with no E2E header is counted without heap",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A response with no E2E header.*
+On an RPC client's response route that selects the E2E wire, a response has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a response.
+Where no earlier admission, sender-membership, or time check has refused it, each count of such a response that the element makes *MUST* be made without heap.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-erh1,ERH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-response-own-counter,[req&#126;ssr-e2e-unprotected-response-own-counter&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-response-own-counter]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-response-own-counter~1",oft-title="On an RPC client's response route that selects the E2E wire, a response with no E2E header is counted in a route counter of its own",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A response with no E2E header.*
+On an RPC client's response route that selects the E2E wire, a response has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a response.
+Where no earlier admission, sender-membership, or time check has refused it, each count of such a response that the element makes *MUST* be kept in a route counter of its own.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er10,ER10>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-response-not-e2e-counter,[req&#126;ssr-e2e-unprotected-response-not-e2e-counter&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-response-not-e2e-counter]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-response-not-e2e-counter~1",oft-title="On an RPC client's response route that selects the E2E wire, a response with no E2E header is not counted in the E2E counter",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A response with no E2E header.*
+On an RPC client's response route that selects the E2E wire, a response has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a response.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST NOT* count such a response in the E2E counter.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er11,ER11>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-response-no-mismatch-cause,[req&#126;ssr-e2e-unprotected-response-no-mismatch-cause&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-response-no-mismatch-cause]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-response-no-mismatch-cause~1",oft-title="On an RPC client's response route that selects the E2E wire, a response with no E2E header is not counted again under the encoding-mismatch cause",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A response with no E2E header.*
+On an RPC client's response route that selects the E2E wire, a response has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a response.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST NOT* count such a response again under a cause of xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted[frames refused for encoding mismatch are counted] and xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-cause[encoding-mismatch refusal counts record the mismatch cause].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er12,ER12>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-response-no-missing-payload-cause,[req&#126;ssr-e2e-unprotected-response-no-missing-payload-cause&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-response-no-missing-payload-cause]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-response-no-missing-payload-cause~1",oft-title="On an RPC client's response route that selects the E2E wire, a response with no E2E header is not counted again under the `missing_payload` cause",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A response with no E2E header.*
+On an RPC client's response route that selects the E2E wire, a response has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a response.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST NOT* count such a response again under a cause of xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-reported[result-returning operations return missing_payload refusals directly], xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted[unreturned missing_payload refusals count under their cause] and xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted-once[unreturned missing_payload refusals count at most once].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er12,ER12>>)
+
+[[sec-scope-ssr-e2e-unprotected-request-topic]]
+=== Unprotected E2E request and topic frame refusal requirements
+
+[[term-ssr-e2e-headerless-retained-rules]]
+_Retained encoding and presence rules (lookup only)._
+Each headerless item that follows imports these two rules directly; this paragraph only collects them for lookup.
+For a request or frame with no E2E header, the following rules are retained.
+The rules keeping a payload from a wire of another encoding (xref:../../payload-paths/encoding-comparison.adoc#req-ssr-wire-encoding-checked[wires receive only payloads matching their own encoding]) and an absent payload from becoming an empty input (xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absent-not-decoded[absent payloads never decode as empty input]) still apply.
+
+==== Unprotected RPC requests
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request,[req&#126;ssr-e2e-unprotected-request&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-request]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request~1",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is refused",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST* refuse such a request, also where its operation's declared contract permits a message with no payload.
+For such a request, these rules replace the refusal, result and count for an undeclared identifier, for a missing payload, for a zero-length present payload and for a contract-permitted absence:
+
+* xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-refused[Frames with undeclared encoding identifiers are refused]
+* xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted[Frames refused for encoding mismatch are counted]
+* xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-cause[Encoding-mismatch refusal counts record the mismatch cause]
+* xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-once[Encoding-mismatch refusals are counted at most once]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload[Value-requiring typed operations refuse absent payloads with missing_payload]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-reported[Result-returning operations return missing_payload refusals directly]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted[Unreturned missing_payload refusals count under their cause]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted-once[Unreturned missing_payload refusals count at most once]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-empty-input-given[Zero-length present payloads pass as empty input]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absence-reported[Permitted absent payloads report per operation contract]
+
+This item directly imports the retained encoding and presence rules, which continue to govern such a request: xref:../../payload-paths/encoding-comparison.adoc#req-ssr-wire-encoding-checked[wires receive only payloads matching their own encoding] keeps a payload from a wire of another encoding, and xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absent-not-decoded[absent payloads never decode as empty input] keeps an absent payload from becoming an empty input.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-er13,ER13>>, <<case-er5,ER5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request-before-wire,[req&#126;ssr-e2e-unprotected-request-before-wire&#126;2]>>~
+
+[[req-ssr-e2e-unprotected-request-before-wire]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request-before-wire~2",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is refused before any wire receives its payload",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, each refusal of such a request that the element makes *MUST* be made before the element gives the payload of the request to any wire for decoding or verification, also where its operation's declared contract permits a message with no payload.
+The selected wire's earlier decode of the frame's metadata on an invoking binding belongs to metadata admission and precedes this refusal (xref:../../bindings/storage/metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-decodes[selected wire decodes metadata in stated format], xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-checked-at-arrival[expiry checked at arrival after metadata admission]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er14,ER14>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request-not-delivered,[req&#126;ssr-e2e-unprotected-request-not-delivered&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-request-not-delivered]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request-not-delivered~1",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is not delivered",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST NOT* deliver such a request to the application, also where its operation's declared contract permits a message with no payload.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er15,ER15>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request-counted,[req&#126;ssr-e2e-unprotected-request-counted&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-request-counted]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request-counted~1",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is counted as unprotected",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST* count such a request as `+unprotected+`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er16,ER16>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request-counted-once,[req&#126;ssr-e2e-unprotected-request-counted-once&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-request-counted-once]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request-counted-once~1",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is counted at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST* count such a request at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er17,ER17>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request-count-heap-free,[req&#126;ssr-e2e-unprotected-request-count-heap-free&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-request-count-heap-free]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request-count-heap-free~1",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is counted without heap",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, each count of such a request that the element makes *MUST* be made without heap.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-erh1,ERH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request-own-counter,[req&#126;ssr-e2e-unprotected-request-own-counter&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-request-own-counter]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request-own-counter~1",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is counted in a route counter of its own",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, each count of such a request that the element makes *MUST* be kept in a route counter of its own.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er18,ER18>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request-not-e2e-counter,[req&#126;ssr-e2e-unprotected-request-not-e2e-counter&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-request-not-e2e-counter]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request-not-e2e-counter~1",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is not counted in the E2E counter",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST NOT* count such a request in the E2E counter.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er19,ER19>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request-no-mismatch-cause,[req&#126;ssr-e2e-unprotected-request-no-mismatch-cause&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-request-no-mismatch-cause]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request-no-mismatch-cause~1",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is not counted again under the encoding-mismatch cause",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST NOT* count such a request again under a cause of xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted[frames refused for encoding mismatch are counted] and xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-cause[encoding-mismatch refusal counts record the mismatch cause].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er20,ER20>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-request-no-missing-payload-cause,[req&#126;ssr-e2e-unprotected-request-no-missing-payload-cause&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-request-no-missing-payload-cause]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-request-no-missing-payload-cause~1",oft-title="On an RPC server's request route that selects the E2E wire, a request with no E2E header is not counted again under the `missing_payload` cause",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A request with no E2E header.*
+On an RPC server's request route that selects the E2E wire, a request has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a request.
+Where no earlier admission, sender-membership, or time check has refused it, the element *MUST NOT* count such a request again under a cause of xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-reported[result-returning operations return missing_payload refusals directly], xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted[unreturned missing_payload refusals count under their cause] and xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted-once[unreturned missing_payload refusals count at most once].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er20,ER20>>)
+
+==== Unprotected topic and notification frames
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic,[req&#126;ssr-e2e-unprotected-topic&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-topic]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic~1",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is refused",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused it, the element *MUST* refuse such a frame, also where the receiving operation's declared contract permits a message with no payload.
+For such a frame, these rules replace the refusal, result and count for an undeclared identifier, for a missing payload, for a zero-length present payload and for a contract-permitted absence:
+
+* xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-refused[Frames with undeclared encoding identifiers are refused]
+* xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted[Frames refused for encoding mismatch are counted]
+* xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-cause[Encoding-mismatch refusal counts record the mismatch cause]
+* xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-once[Encoding-mismatch refusals are counted at most once]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload[Value-requiring typed operations refuse absent payloads with missing_payload]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-reported[Result-returning operations return missing_payload refusals directly]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted[Unreturned missing_payload refusals count under their cause]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted-once[Unreturned missing_payload refusals count at most once]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-empty-input-given[Zero-length present payloads pass as empty input]
+* xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absence-reported[Permitted absent payloads report per operation contract]
+
+This item directly imports the retained encoding and presence rules, which continue to govern such a frame: xref:../../payload-paths/encoding-comparison.adoc#req-ssr-wire-encoding-checked[wires receive only payloads matching their own encoding] keeps a payload from a wire of another encoding, and xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absent-not-decoded[absent payloads never decode as empty input] keeps an absent payload from becoming an empty input.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-er21,ER21>>, <<case-er22,ER22>>, <<case-er5,ER5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic-before-wire,[req&#126;ssr-e2e-unprotected-topic-before-wire&#126;2]>>~
+
+[[req-ssr-e2e-unprotected-topic-before-wire]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic-before-wire~2",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is refused before any wire receives its payload",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused such a frame, each refusal of such a frame that the element makes *MUST* be made before the element gives the payload of the frame to any wire for decoding or verification, also where the receiving operation's declared contract permits a message with no payload.
+The selected wire's earlier decode of the frame's metadata on an invoking binding belongs to metadata admission and precedes this refusal (xref:../../bindings/storage/metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-decodes[selected wire decodes metadata in stated format], xref:../../route-observation/ttl-checking-and-refusal-causes.adoc#req-ssr-qos-ttl-checked-at-arrival[expiry checked at arrival after metadata admission]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er23,ER23>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic-not-delivered,[req&#126;ssr-e2e-unprotected-topic-not-delivered&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-topic-not-delivered]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic-not-delivered~1",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is not delivered",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused such a frame, the element *MUST NOT* deliver such a frame to the application, also where the receiving operation's declared contract permits a message with no payload.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er24,ER24>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic-counted,[req&#126;ssr-e2e-unprotected-topic-counted&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-topic-counted]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic-counted~1",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is counted as unprotected",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused such a frame, the element *MUST* count the refusal of such a frame as `+unprotected+`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er25,ER25>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic-counted-once,[req&#126;ssr-e2e-unprotected-topic-counted-once&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-topic-counted-once]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic-counted-once~1",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is counted at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused such a frame, the element *MUST* count the refusal of such a frame at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er26,ER26>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic-count-heap-free,[req&#126;ssr-e2e-unprotected-topic-count-heap-free&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-topic-count-heap-free]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic-count-heap-free~1",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is counted without heap",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused such a frame, each count of the refusal of such a frame that the element makes *MUST* be made without heap.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-erh1,ERH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic-own-counter,[req&#126;ssr-e2e-unprotected-topic-own-counter&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-topic-own-counter]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic-own-counter~1",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is counted in a route counter of its own",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused such a frame, each count of the refusal of such a frame that the element makes *MUST* be kept in a route counter of its own.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er27,ER27>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic-not-e2e-counter,[req&#126;ssr-e2e-unprotected-topic-not-e2e-counter&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-topic-not-e2e-counter]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic-not-e2e-counter~1",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is not counted in the E2E counter",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused such a frame, the element *MUST NOT* count the refusal of such a frame in the E2E counter.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er28,ER28>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic-no-mismatch-cause,[req&#126;ssr-e2e-unprotected-topic-no-mismatch-cause&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-topic-no-mismatch-cause]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic-no-mismatch-cause~1",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is not counted again under the encoding-mismatch cause",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused such a frame, the element *MUST NOT* count the refusal of such a frame again under a cause of xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted[frames refused for encoding mismatch are counted] and xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-cause[encoding-mismatch refusal counts record the mismatch cause].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er29,ER29>>)
+
+[.rule-id]
+~<<req-ssr-e2e-unprotected-topic-no-missing-payload-cause,[req&#126;ssr-e2e-unprotected-topic-no-missing-payload-cause&#126;1]>>~
+
+[[req-ssr-e2e-unprotected-topic-no-missing-payload-cause]]
+[.specitem,oft-sid="req~ssr-e2e-unprotected-topic-no-missing-payload-cause~1",oft-title="On a topic's or a notification's receive route that selects the E2E wire, a frame with no E2E header is not counted again under the `missing_payload` cause",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A frame on a topic or notification route with no E2E header.*
+On a topic's or a notification's receive route that selects the E2E wire, a frame has no E2E header when its payload is absent or names an encoding other than the E2E wire's; a present zero-length payload naming the E2E wire's own encoding is not such a frame.
+Where no earlier check has refused such a frame, the element *MUST NOT* count the refusal of such a frame again under a cause of xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-reported[result-returning operations return missing_payload refusals directly], xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted[unreturned missing_payload refusals count under their cause] and xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted-once[unreturned missing_payload refusals count at most once].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er29,ER29>>)
+
+=== Refused frame owner return
+
+[.rule-id]
+~<<req-ssr-e2e-refused-owner-handoff,[req&#126;ssr-e2e-refused-owner-handoff&#126;1]>>~
+
+[[req-ssr-e2e-refused-owner-handoff]]
+[.specitem,oft-sid="req~ssr-e2e-refused-owner-handoff~1",oft-title="After deciding and counting an end-to-end refusal, the element passes the refused frame's whole owner once under the pre-reserved return contract",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Calls and frames.*
+For each end-to-end refusal governed by <<req-ssr-e2e-e2e-counter-once,Element counts E2E refusals once>> or by <<req-ssr-e2e-unprotected-response,Protected RPC response routes refuse unprotected responses>> through <<req-ssr-e2e-unprotected-topic-no-missing-payload-cause,Unprotected topic frames skip missing_payload recounting>>, after deciding and counting the refusal, the element *MUST* immediately pass the refused frame's whole owner once under the route's and binding's pre-reserved return contract, keeping the owner charged until actual return completes, as stated in xref:../../bindings/lifecycle/README.adoc#sec-scope-ssr-e2e-refused-owner-return[E2E refused-owner return and charging requirements].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-er30,ER30>>)
+
+[[sec-e2e-refusals-and-unprotected-verification]]
+==== Verification cases
+
+Unprotected-frame cases (`ER6`–`ER29`) share three standard unprotected input sets, each on a route that selects the E2E wire.
+Unless a case explicitly states an earlier-failure or saturation control, *every* input set runs under three shared preconditions: (a) every earlier admission, peer, sender-membership, and (for responses) current-tenure call-tie check passes; (b) the frame has a valid, non-expired TTL and readable clock so all time checks pass; and (c) every route counter starts with adequate headroom below `2^32 - 1` so no counter saturates during delta-of-1 observations (counter saturation at `2^32 - 1` is exercised in separate saturation trials where applicable).
+
+* *Unprotected Response set:* a response with no payload, a response naming another encoding, and a zero-length payload naming another encoding.
+* *Unprotected Request set:* a request with no payload to an operation requiring a value, a request with no payload to an operation whose contract permits absence, a request naming an undeclared encoding, a request naming the inner wire's encoding, and a zero-length payload naming another encoding.
+* *Unprotected Topic/Notification set:* the same five variants on both a topic receive route and a notification receive route, plus a payload naming another route wire's encoding.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-er1]]ER1
+| test
+a|
+Verify wire-error reporting alongside earlier sender-membership and TTL precedence across protected response, request, topic, and notification routes, using independent metadata-decode and payload-decode/verification probes on the wire:
+
+* Each E2E wire refusal reports exactly one fixed-size wire error variant carrying the wire's exact refusal name; expect the error to be observed for every refusal.
+* Starting from unsaturated baseline counters (with sufficient headroom for every expected increment) on each of a protected response route, a request route, a topic route and a notification route, feed an unprotected frame that passes every earlier check and reaches the missing-header check; expect exactly one fixed-size `+unprotected+` wire error variant to be observed for it, and the route's `+unprotected+` counter to increase by `1`.
+* When an unprotected frame fails earlier pre-substitution sender membership, only `undeclared-source` increments, payload decode/verification calls are `0`, and `+unprotected+` stays unchanged (`0` delta); when it passes membership and fails an earlier TTL/clock check, only that time cause increments, an invoking binding records at most its prescribed earlier metadata decode with `0` payload decode/verification calls to any wire, and `+unprotected+` stays unchanged (`0` delta).
+| <<req-ssr-e2e-refusal-counted,End-to-end refusals are named>>, <<req-ssr-e2e-refusal-error-fixed-size,Element reports E2E refusals using fixed-size wire errors>>, <<req-ssr-e2e-refusal-error-single-variant,Element reports E2E refusals with one error variant>>, <<req-ssr-e2e-refusal-wire-name,E2E wire error variants carry the refusal name>>, <<req-ssr-e2e-unprotected-refusal-reported,Unprotected-frame refusals report as wire errors>>, <<req-ssr-e2e-unprotected-refusal-error-fixed-size,Unprotected-frame refusals use a fixed-size wire error variant>>, <<req-ssr-e2e-unprotected-refusal-error-single-variant,Unprotected-frame refusals use at most one error variant>>, <<req-ssr-e2e-unprotected-refusal-named,Unprotected-frame refusals report the unprotected error variant>>
+
+| [[case-er2]]ER2
+| test
+| Deliver an unprotected frame that reaches the route's queue and is then refused as `+unprotected+`: assert it still counts as an arrival for the route's deadline monitor (per xref:../../route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement]) while reporting the single fixed-size `+unprotected+` wire error variant.
+| <<req-ssr-e2e-unprotected-refusal-reported,Unprotected-frame refusals report as wire errors>>, <<req-ssr-e2e-unprotected-refusal-error-fixed-size,Unprotected-frame refusals use a fixed-size wire error variant>>, <<req-ssr-e2e-unprotected-refusal-error-single-variant,Unprotected-frame refusals use at most one error variant>>, <<req-ssr-e2e-unprotected-refusal-named,Unprotected-frame refusals report the unprotected error variant>>
+
+| [[case-er3]]ER3
+| test
+a|
+Starting from unsaturated baseline counters (with sufficient headroom for every expected increment), trigger every reachable E2E wire refusal kind by route role and configuration mode and verify that the element's *route E2E counter* (distinct from the E2E wire's per-sender diagnostic figures kept inside stateful receiving slots) increases by `1` per refused frame while the route's `refused` and `unprotected` counters stay unchanged:
+
+* *Common stateful non-response causes (topics, notifications, and RPC request routes):* `corrupt`, `undeclared data ID`, `identity mismatch`, `repeat`, `below the floor`, `out of window`, and `stale`.
+* *Route- and mode-specific stateful causes:*
+** `late` on a topic or notification route (note that an RPC request route can deliver an in-window late hole rather than refusing it, per <<diagnostic-figures.adoc#req-ssr-e2e-figures-late,late-frame figures>>);
+** `retired` and `older` on a strict ASIL RPC request route configured in Enforce or Locked mode (per <<native-protection-and-sets.adoc#sec-e2e-strict-older-incarnation,strict older-incarnation refusal>>);
+** `contended` conditional on deliberately overlapping decodes of the same declared sender's slot (as in <<receiving-slots-and-refusals.adoc#case-rs6,RS6>>).
+* *RPC client response decode (slotless, carrying no per-sender figures, per <<rpc-method-headers.adoc#req-ssr-e2e-client-refusal-named,client refusal causes>>):* `corrupt`, `undeclared data ID`, `identity mismatch`, `misaddressed`, `stale`, `wrong call`, and `status mismatch`.
+| <<req-ssr-e2e-e2e-counter-once,Element counts E2E refusals once without heap>>, <<req-ssr-e2e-e2e-counter-client-decode,RPC client response decode counts E2E wire refusals>>, <<req-ssr-e2e-e2e-counter-at-most-once,E2E wire refusals count at most once>>, <<req-ssr-e2e-e2e-counter-not-refused-counter,Receive routes exclude E2E refusals from refused counter>>
+
+| [[case-er4]]ER4
+| test
+| Inject a present-empty payload bearing the E2E wire's encoding ID across client response, server request, topic, and notification routes (instrumenting wire metadata-decode and payload-decode/verification/CRC entry points independently): on serialized E2E routes the payload reaches the E2E wire, fails the header check, and counts in the E2E counter (not `+unprotected+`); on native-protected routes the zero outer extent fails preflight as `native shape`, counts once in the route counter, and makes `0` payload decode, verification, or CRC calls to the wire (counting any earlier prescribed metadata-decode invocation on an invoking binding separately from payload calls).
+| <<req-ssr-e2e-e2e-counter-once,Element counts E2E refusals once without heap>>, <<req-ssr-e2e-e2e-counter-response-arrival,Response arrival counts E2E wire refusals>>
+
+| [[case-er5]]ER5
+| heap-window
+| Inside a zero-allocation heap window, trigger E2E refusals and unprotected frames across response, request, topic, and notification routes: confirm zero heap allocations across refusal classification, error reporting, and counter updates.
+| <<req-ssr-e2e-e2e-counter-once,Element counts E2E refusals once without heap>>, <<req-ssr-e2e-e2e-counter-client-decode,RPC client response decode counts E2E wire refusals>>, <<req-ssr-e2e-e2e-counter-response-arrival,Response arrival counts E2E wire refusals>>, <<req-ssr-e2e-unprotected-response,Protected RPC response routes refuse unprotected responses>>, <<req-ssr-e2e-unprotected-request,Protected RPC request routes refuse unprotected requests>>, <<req-ssr-e2e-unprotected-topic,Protected topic and notification routes refuse unprotected frames>>
+
+| [[case-er6]]ER6
+| test
+| Feed the *Unprotected Response set* on a protected RPC client response route: assert every frame is refused.
+| <<req-ssr-e2e-unprotected-response,Protected RPC response routes refuse unprotected responses>>
+
+| [[case-er7]]ER7
+| test
+a|
+Instrument wire metadata-decode and payload-decode/verification entry points independently on a protected RPC client response route (both on an invoking binding and a non-invoking binding):
+
+* *Unprotected Response set:* expect on an invoking binding its single prescribed earlier metadata decode (zero on a non-invoking binding), `0` payload decode or verification calls to any wire, and `{plus}1` in the route's `+unprotected+` counter (zero delta in E2E, encoding-mismatch, and `missing_payload` counters).
+* *Controls:* (a) a present zero-length payload carrying the E2E encoding reaches the E2E wire on a serialized route (`{plus}1` E2E counter) or fails outer-extent preflight on a native route (`{plus}1` `native shape`, `0` payload calls); (b) an earlier TTL/clock refusal skips the unprotected gate (`{plus}1` time cause, `0` `+unprotected+`, `0` payload calls).
+| <<req-ssr-e2e-unprotected-response-before-wire,Unprotected RPC responses fail before any wire>>
+
+| [[case-er8]]ER8
+| test
+| Feed the *Unprotected Response set*: assert each refused response is counted under the `+unprotected+` cause.
+| <<req-ssr-e2e-unprotected-response-counted,Unprotected RPC responses count as unprotected>>
+
+| [[case-er9]]ER9
+| test
+| Feed the *Unprotected Response set* under the shared earlier-admission, valid-time, and unsaturated-headroom preconditions: assert each refused response increments the `+unprotected+` count by exactly `1` (at most once; separate saturation trials verify capping at `2^32 - 1` where applicable).
+| <<req-ssr-e2e-unprotected-response-counted-once,Unprotected RPC responses count at most once>>
+
+| [[case-er10]]ER10
+| test
+| Feed the *Unprotected Response set*: assert the count records in the route's dedicated `+unprotected+` counter rather than a shared refusal counter.
+| <<req-ssr-e2e-unprotected-response-own-counter,Unprotected RPC responses use a dedicated route counter>>
+
+| [[case-er11]]ER11
+| test
+| Feed the *Unprotected Response set*: assert the route's E2E counter remains unchanged (0 delta).
+| <<req-ssr-e2e-unprotected-response-not-e2e-counter,Unprotected RPC responses exclude the E2E counter>>
+
+| [[case-er12]]ER12
+| test
+| Feed the *Unprotected Response set*: assert neither the encoding-mismatch counter nor the `+missing_payload+` counter changes.
+| <<req-ssr-e2e-unprotected-response-no-mismatch-cause,Unprotected RPC responses skip encoding-mismatch recounting>>, <<req-ssr-e2e-unprotected-response-no-missing-payload-cause,Unprotected RPC responses skip missing_payload recounting>>
+
+| [[case-er13]]ER13
+| test
+| Feed the *Unprotected Request set* on a protected RPC server request route: assert every frame is refused (even when the operation contract permits absent payloads), with no `+missing_payload+` result.
+| <<req-ssr-e2e-unprotected-request,Protected RPC request routes refuse unprotected requests>>
+
+| [[case-er14]]ER14
+| test
+a|
+Instrument wire metadata-decode, incoming payload-decode/verification, and outgoing RPC answer probes independently on a protected RPC server request route (excluding unrelated outbound traffic for other calls):
+
+* *Unprotected Request set:* expect on an invoking binding its single prescribed earlier metadata decode (zero on a non-invoking binding), `0` incoming payload decode or verification calls to any wire (including for operations whose contract permits absent payloads), `0` handler deliveries, `0` RPC answers sent for the refused request (per xref:../../../up-l2/api/rpc-server-refusals-and-sets.adoc#req-ssr-peer-rpc-pre-e2e-not-answered[pre-E2E refused requests receive no RPC answer]), and `{plus}1` in the route's `+unprotected+` counter.
+* *Controls:* (a) a present zero-length payload carrying the E2E encoding reaches the E2E wire on a serialized route (`{plus}1` E2E counter) or fails outer-extent preflight on a native route (`{plus}1` `native shape`, `0` payload calls); (b) an earlier TTL/clock refusal skips the unprotected gate (`{plus}1` time cause, `0` `+unprotected+`, `0` payload calls).
+| <<req-ssr-e2e-unprotected-request-before-wire,Unprotected RPC requests fail before any wire>>
+
+| [[case-er15]]ER15
+| test
+| Feed the *Unprotected Request set*: assert the application request handler receives zero deliveries.
+| <<req-ssr-e2e-unprotected-request-not-delivered,Unprotected RPC requests are never delivered>>
+
+| [[case-er16]]ER16
+| test
+| Feed the *Unprotected Request set*: assert each refused request is counted under the `+unprotected+` cause.
+| <<req-ssr-e2e-unprotected-request-counted,Unprotected RPC requests count as unprotected>>
+
+| [[case-er17]]ER17
+| test
+| Feed the *Unprotected Request set* under the shared earlier-admission, valid-time, and unsaturated-headroom preconditions: assert each refused request increments the `+unprotected+` count by exactly `1` (at most once; separate saturation trials verify capping at `2^32 - 1` where applicable).
+| <<req-ssr-e2e-unprotected-request-counted-once,Unprotected RPC requests count at most once>>
+
+| [[case-er18]]ER18
+| test
+| Feed the *Unprotected Request set*: assert the count records in the route's dedicated `+unprotected+` counter.
+| <<req-ssr-e2e-unprotected-request-own-counter,Unprotected RPC requests use a dedicated route counter>>
+
+| [[case-er19]]ER19
+| test
+| Feed the *Unprotected Request set*: assert the route's E2E counter remains unchanged (0 delta).
+| <<req-ssr-e2e-unprotected-request-not-e2e-counter,Unprotected RPC requests exclude the E2E counter>>
+
+| [[case-er20]]ER20
+| test
+| Feed the *Unprotected Request set*: assert neither the encoding-mismatch counter nor the `+missing_payload+` counter changes.
+| <<req-ssr-e2e-unprotected-request-no-mismatch-cause,Unprotected RPC requests skip encoding-mismatch recounting>>, <<req-ssr-e2e-unprotected-request-no-missing-payload-cause,Unprotected RPC requests skip missing_payload recounting>>
+
+| [[case-er21]]ER21
+| test
+| Feed the *Unprotected Topic/Notification set*: assert every frame is refused with no `+missing_payload+` result and no payload-absence callback.
+| <<req-ssr-e2e-unprotected-topic,Protected topic and notification routes refuse unprotected frames>>
+
+| [[case-er22]]ER22
+| test
+| On protected topic and notification routes, send a present-empty payload bearing the E2E encoding ID (instrumenting wire metadata-decode and payload-decode/verification/CRC entry points independently): serialized routes pass the payload to the E2E wire (refused by header check and counted in the E2E counter, not `+unprotected+`); native-protected routes refuse the zero outer extent at preflight as `native shape` in the route counter with `0` payload decode, verification, or CRC calls to the wire (counting any earlier prescribed metadata-decode invocation on an invoking binding separately from payload calls).
+| <<req-ssr-e2e-unprotected-topic,Protected topic and notification routes refuse unprotected frames>>
+
+| [[case-er23]]ER23
+| test
+a|
+Instrument wire metadata-decode and payload-decode/verification entry points independently on protected topic and notification receive routes:
+
+* *Unprotected Topic/Notification set:* expect on an invoking binding its single prescribed earlier metadata decode (zero on a non-invoking binding), `0` payload decode or verification calls to any wire (including where the receiving contract permits absent payloads), `0` callback deliveries, and `{plus}1` in the route's `+unprotected+` counter.
+* *Controls:* (a) a present zero-length payload carrying the E2E encoding reaches the E2E wire on a serialized route (`{plus}1` E2E counter) or fails outer-extent preflight on a native route (`{plus}1` `native shape`, `0` payload calls); (b) an earlier TTL/clock refusal skips the unprotected gate (`{plus}1` time cause, `0` `+unprotected+`, `0` payload calls).
+| <<req-ssr-e2e-unprotected-topic-before-wire,Unprotected topic frames fail before any wire>>
+
+| [[case-er24]]ER24
+| test
+| Feed the *Unprotected Topic/Notification set*: assert the subscriber or notification callback receives zero deliveries.
+| <<req-ssr-e2e-unprotected-topic-not-delivered,Unprotected topic frames are never delivered>>
+
+| [[case-er25]]ER25
+| test
+| Feed the *Unprotected Topic/Notification set*: assert each refused frame is counted under the `+unprotected+` cause.
+| <<req-ssr-e2e-unprotected-topic-counted,Unprotected topic frames count as unprotected>>
+
+| [[case-er26]]ER26
+| test
+| Feed the *Unprotected Topic/Notification set* under the shared earlier-admission, valid-time, and unsaturated-headroom preconditions: assert each refused frame increments the `+unprotected+` count by exactly `1` (at most once; separate saturation trials verify capping at `2^32 - 1` where applicable).
+| <<req-ssr-e2e-unprotected-topic-counted-once,Unprotected topic frames count at most once>>
+
+| [[case-er27]]ER27
+| test
+| Feed the *Unprotected Topic/Notification set*: assert the count records in the route's dedicated `+unprotected+` counter.
+| <<req-ssr-e2e-unprotected-topic-own-counter,Unprotected topic frames use a dedicated route counter>>
+
+| [[case-er28]]ER28
+| test
+| Feed the *Unprotected Topic/Notification set*: assert the route's E2E counter remains unchanged (0 delta).
+| <<req-ssr-e2e-unprotected-topic-not-e2e-counter,Unprotected topic frames exclude the E2E counter>>
+
+| [[case-er29]]ER29
+| test
+| Feed the *Unprotected Topic/Notification set*: assert neither the encoding-mismatch counter nor the `+missing_payload+` counter changes.
+| <<req-ssr-e2e-unprotected-topic-no-mismatch-cause,Unprotected topic frames skip encoding-mismatch recounting>>, <<req-ssr-e2e-unprotected-topic-no-missing-payload-cause,Unprotected topic frames skip missing_payload recounting>>
+
+| [[case-er30]]ER30
+| test
+| Trigger every E2E and unprotected refusal path on a Zero-Copy route: assert the refused frame's whole owner is handed back once immediately after the refusal decision and count, staying charged to the route until return completes.
+| <<req-ssr-e2e-refused-owner-handoff,Element passes E2E-refused owners once via return contract>>
+
+| [[case-erh1]]ERH1
+| heap-window
+| Inside a zero-allocation heap window, trigger E2E refusals and unprotected responses, requests, and topic/notification frames: confirm every counter increments accurately with zero heap allocations.
+| <<req-ssr-e2e-e2e-counter-heap-free,E2E wire refusal counting uses no heap memory>>, <<req-ssr-e2e-unprotected-response-count-heap-free,Unprotected RPC response counting uses no heap memory>>, <<req-ssr-e2e-unprotected-request-count-heap-free,Unprotected RPC request counting uses no heap memory>>, <<req-ssr-e2e-unprotected-topic-count-heap-free,Unprotected topic frame counting uses no heap memory>>
+|===

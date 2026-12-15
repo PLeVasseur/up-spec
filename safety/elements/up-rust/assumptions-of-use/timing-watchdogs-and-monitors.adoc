@@ -1,0 +1,727 @@
+= up-rust SEooC: Assumptions of use: Silence detection, watchdogs and clocks
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Detecting silence, keeping narrowed 32-bit generation counters and one-word tick windows from wrapping behind a stalled thread, and bounding clock error all depend on integrator-configured deadlines, watchdogs and synchronized clocks. This chapter covers silence detection, route timing declarations, reaction budgeting (lock inversion, retries and deadline detection), producer supervision, the two conditional narrowed-representation models (narrowed-generation watchdogs and one-word tick wait bounds) and platform clock contracts.
+
+Part of xref:README.adoc[up-rust SEooC: Assumptions of use].
+
+[[sec-aou-timing-watchdogs-and-monitors]]
+== Silence detection, lock inversion, watchdogs and deadline monitors
+
+A route can exceed its reaction budget even when every part meets its own requirements if the budget leaves out middleware lock inversion, lock-free retry execution time, deadline detection (`D + 2L + r + J`), or the application's later read delay.
+No supported profile currently uses the narrowed 32-bit-word representation (xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-windows[element docs state every narrowed value's window], "The narrowed 32-bit-word representation"): the narrowed-generation watchdog and one-word tick subsections below describe conditional models, which bind only a configuration that keeps narrowed values; a configuration whose package documents full-width values needs neither.
+Route timing declarations, reaction budgeting and producer supervision are not part of those conditional models: they bind across full-width and narrowed configurations alike.
+
+.Silence detection, watchdog and monitor obligations
+[cols="2,4,3",options="header"]
+|===
+| Mechanism | Integrator obligation | Governing assumptions
+
+| Silence detection
+| Declare a deadline on every receive route whose safety reaction depends on detecting silence; never rely on an `+event_only()+` route's monitor for silence
+| <<aou-seooc-silence-deadline,Declare silence deadline>>; <<aou-seooc-event-only-monitor-not-relied,Event-only not for silence>>
+
+| Route timing declarations (any representation)
+| In Report, Enforce and Locked, declare exactly one of a deadline or `+event_only()+` on each receive endpoint of each ASIL receive route that is no E2E detector route, and of each RPC client response route that selects the E2E wire at every integrity level; endpoints of one route may choose differently
+| <<aou-seooc-route-timing-declared,ASIL non-detector and E2E response deadline or event-only>>
+
+| E2E detector routes
+| Declare a positive deadline within the item's FTTI on each detector route of the E2E wire (a topic's or a notification's receive route, or an RPC server's request route, that selects the E2E wire), in every state; `+event_only()+` and a missing deadline are refused there
+| <<e2e-senders-and-declarations.adoc#aou-seooc-e2e-detector-deadline,E2E detector routes declare a positive FTTI deadline>>
+
+| Reaction budgeting: lock inversion, retries and arrival bounds
+| Budget middleware lock inversion, frame-drop locking, lock-free retry WCET, deadline detection (`D + 2L + r + J`) with separate budget entries for arrival latency `L` and (where established) bound `J` that compose into `D + 2L + r + J` rather than stacking on top of it, and the application's later read delay outside `D + 2L + r + J`
+| <<aou-seooc-allow-lock-inversion,Middleware lock inversion>> through <<aou-seooc-allow-lock-inversion-frame-drop,Frame-drop lock>>; <<aou-seooc-allow-retry-wcet,Retry WCET>> through <<aou-seooc-allow-later-read,Later read delay>>
+
+| Producer supervision (any representation)
+| Where the item relies within a time on a frame queued behind a producer that can stall, bound that stall with a supervisor
+| <<aou-seooc-stalled-producer-supervised,Stalled producer supervised>>
+
+| Narrowed 32-bit generation watchdogs (conditional model)
+| Where a configuration keeps narrowed 32-bit generations: supervise every element-calling thread with a watchdog that detects stalls beyond `T_wd`; keep `T_wd` times call-slot reuse below 2^28^ and times peer-entry reuse below 2^22^; restart before a stalled thread acts again; cover the remaining wrap windows
+| <<aou-seooc-narrowed-watchdog,Narrowed generation watchdog>> through <<aou-seooc-watchdog-covers-wrap-windows,Wrap windows covered>>
+
+| One-word tick wait bounds (conditional model)
+| Where a route's monitor uses the one-word tick representation: keep each element-thread wait between reading the clock and storing an arrival or a check below 2^28^ ticks of the shortest-scaled monitored route; where those monitors also run under the narrowed-generation watchdog, set `T_wd` below 0.27 s where that route uses the shortest admitted threshold (1.024 µs), or below 2.3 minutes where it uses a 1 ms threshold. A monitor's tick is the largest power-of-two number of nanoseconds no greater than 1/1,024 of its route's threshold (1 ns at 1.024 µs, 512 ns at 1 ms), so the wait limit of 2^28^ ticks is exactly 268.435456 ms or 137.438953472 s. The watchdog caps of 0.27 s and 2.3 minutes are separately stated rules and do not replace that limit: a 269 ms wait with 1 ns ticks is below 0.27 s but exceeds the wait limit. The wait bound is checked against each element thread's longest wait, and the watchdog bound against `T_wd`; they are independent, and both are the integrator's to show. The separate service cadence of at least once per 2^29^ ticks is the application's (xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement], "Finite-range representations")
+| <<aou-seooc-monitor-wait-bound,Wait below 2^28 ticks>>; <<aou-seooc-monitor-watchdog-period-bound,Watchdog limit for a 1.024 µs monitor threshold>>; <<aou-seooc-monitor-watchdog-period-1ms,Watchdog limit for a 1 ms monitor threshold>>
+|===
+
+=== Silence detection
+
+A receive route monitors silence only when it declares a deadline. An `+event_only()+` route opts out of deadline-based silence detection, and even a monitored route observes aggregate arrivals across all peers on that route.
+
+[[deadlineless-routes-off-report-note]]
+*Deadline-less routes in the Off and Report states.*
+In the no-deadline admission requirements referenced under <<aou-seooc-silence-deadline,silence detection>> and <<aou-seooc-route-timing-declared,route timing declarations>>, the non-refusal rule covers only a route other than a detector route of the E2E wire, and only where declaring neither a deadline nor `+event_only()+` is the sole cause; the detector-route refusals listed beside it apply in every state. For example, in the Report state, between an otherwise identical non-detector route and a detector route of the E2E wire that declare neither a deadline nor `+event_only()+`, the non-detector route is not refused for that omission, while the detector route is refused at setup.
+
+[.rule-id]
+~<<aou-seooc-silence-deadline,[aou&#126;seooc-silence-deadline&#126;1]>>~
+
+[[aou-seooc-silence-deadline]]
+[.specitem,oft-sid="aou~seooc-silence-deadline~1",oft-title="A receive route whose safety reaction depends on detecting silence declares a deadline",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Deadlines for detecting silence.* The integrator *SHALL* declare a deadline on every receive route whose safety reaction depends on detecting silence.
+What setup admits and refuses for a route without a deadline (see <<deadlineless-routes-off-report-note,deadline-less routes in Off and Report>> for non-detector non-refusal versus detector-route refusal scope) is stated in xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-declared[QoS reliability declared per route or defaulted] through xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-settings-scope-definitions[Per-message per-route and per-endpoint QoS definitions] and xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-neither-allowed-off[Neither allowed off] through xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-finding-names-endpoint[E2E RPC response finding names each offending endpoint] in xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc[Synchronous traffic and route QoS declarations].
+--
+
+*Violation:*
+
+* A silence-detecting route left without a deadline, including one that declares `+event_only()+`, supplies no deadline-based detection: its silence and delay are *undetectable* by the element.
+* *Normal behaviour, for comparison.* A route that does declare a deadline *counts* each miss (xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement], xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-miss-beyond-band-counted[gap beyond threshold plus resolution counts one miss], xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-band-miss-permitted[Zero or one miss in resolution band], xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-no-miss-under-threshold[gap within threshold counts no miss], xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-gap-counted-once[no gap is counted more than once] and xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-count-current[deadline-miss count is current after transport operations]).
+* Even a declared deadline is aggregate over the route's arrivals: on a shared route another peer can keep it refreshed while one peer is starved, so it cannot establish one particular peer's progress (<<application-reactions-and-platforms.adoc#aou-seooc-peer-progress-detection,integrator supplies peer-specific progress detection>>).
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+Only a declared deadline gives a route deadline-based detection of silence and delay; a route that declares `+event_only()+` forgoes it by choice.
+The monitor observes aggregate gaps on the route. One peer's traffic can mask another peer's silence. Even before the first arrival, the visible miss count can still be zero.
+
+[.rule-id]
+~<<aou-seooc-event-only-monitor-not-relied,[aou&#126;seooc-event-only-monitor-not-relied&#126;1]>>~
+
+[[aou-seooc-event-only-monitor-not-relied]]
+[.specitem,oft-sid="aou~seooc-event-only-monitor-not-relied~1",oft-title="An `event_only()` route's deadline monitor is not relied on for a safety reaction that depends on detecting silence",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Deadlines for detecting silence.* An explicit `+event_only()+` declaration on a route supplies no deadline-based silence or delay detection; the integrator *SHALL NOT* rely on that route's deadline monitor for a safety reaction that depends on detecting silence.
+--
+
+*Violation:*
+
+* Silence or delay on a route with no deadline, including `+event_only()+`, supplies no deadline-based detection and is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+A route that declares `+event_only()+` forgoes deadline-based detection of silence and delay by choice.
+
+=== Route timing declarations
+
+This rule applies across all representations (including full-width profiles). In the strict states it makes the silence-detection choice explicit at setup on each receive endpoint of two kinds of route: every ASIL receive route that is no detector route of the E2E wire, and, at every integrity level, every RPC client response route that selects the E2E wire. Detector routes of the E2E wire have their own rule (a positive deadline in every state; <<e2e-senders-and-declarations.adoc#aou-seooc-e2e-detector-deadline,E2E detector routes declare a positive FTTI deadline>>). Other routes are outside this rule: an ordinary non-E2E QM receive route, and a send-only route, may declare neither choice and are admitted even in Enforce and Locked (xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#case-qd2[QD2]).
+
+[.rule-id]
+~<<aou-seooc-route-timing-declared,[aou&#126;seooc-route-timing-declared&#126;3]>>~
+
+[[aou-seooc-route-timing-declared]]
+[.specitem,oft-sid="aou~seooc-route-timing-declared~3",oft-title="In the Report, Enforce and Locked states, each receive endpoint of each ASIL receive route that is no detector route of the E2E wire, and of each RPC client's response route on the E2E wire, declares exactly one of a deadline or `event_only()`",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+In the Report, Enforce and Locked states, the integrator *SHALL* declare, in the own declaration of each receive endpoint of each ASIL receive route other than a detector route of the E2E wire and, at every integrity level, of each RPC client's response route that selects the E2E wire, exactly one of a deadline or an explicit `+event_only()+`.
+One endpoint's valid declaration does not cover a sibling endpoint of the same route, and different receive endpoints of one route may make different choices (xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#case-qe7[QE7]).
+A detector route of the E2E wire is a topic's or a notification's receive route, or an RPC server's request route, that selects the E2E wire (xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-settings-scope-definitions[per-message, per-route and per-endpoint QoS definitions]); the positive deadline that the integrator declares on it, in every state, is stated in <<e2e-senders-and-declarations.adoc#aou-seooc-e2e-detector-deadline,E2E detector routes declare a positive FTTI deadline>>.
+The QoS declarations that such a route carries are of two scopes: the shared route settings—reliability, overflow and, on non-RPC routes only, history—on which every declaration of one route agrees (RPC routes carry no history policy, omitting history is the only admissible declaration on an RPC route, and any explicit history declaration on an RPC route is refused at setup; xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-declared[QoS reliability declared per route or defaulted], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-overflow-declared[QoS overflow declared per route or defaulted], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-history-declared[QoS history declared per non-RPC route or defaulted], xref:../../../requirements/up-rust/up-l1/runtime/qos-conflicts.adoc#req-ssr-qos-invalid-rpc-history[history declaration on RPC route refused], and xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-declared-transport-agnostic[route QoS declared in transport-agnostic terms]), and the choices of each receive endpoint, its queue depth, its deadline and whether it requires priority support (xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-depth-declared[QoS depth declared per endpoint or defaulted], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-deadline-declared[QoS deadline declared per endpoint or defaulted] and xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-priority-declared[QoS required priority declared per endpoint or defaulted]). An explicit `+event_only()+` without a deadline is admitted only on a route that is no detector route of the E2E wire (xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-event-only-admitted[event-only declaration permits deadline-less non-detector route]).
+What setup admits and refuses for a route with neither, for a route with both, and for a detector route of the E2E wire without a deadline, in each strict state, is stated in xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#sec-scope-ssr-qos-deadline-and-detector[QoS deadline and detector rules].
+
+What setup admits and refuses for timing, and what the compliance report lists of it (see <<deadlineless-routes-off-report-note,deadline-less routes in Off and Report>> for non-detector non-refusal versus detector-route refusal scope), is stated in the requirements below.
+The servicing-period requirements compare a declared servicing period strictly with the transport's servicing bound, the shortest servicing range among the transport's monitored routes: a period longer than the bound is refused at setup in the Enforce and Locked states, and in the Report state is reported as a forbidden finding without refusal; a period equal to the bound is admitted in every state; and a transport whose monitors all keep full width has no servicing bound, so these requirements neither refuse nor flag any declared period on it.
+
+* xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-declared[QoS reliability declared per route or defaulted] through xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-finding-names-endpoint[E2E RPC response finding names each offending endpoint].
+* xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-refused[Servicing period refused] through xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-servicing-period-not-refused[Servicing period not refused] and xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-report-parameters[A monitored route's report states its deadline D] through xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-unestablished-j-counting-operates[Missed-deadline counting operates without an established J] in xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc[Servicing period deadline parameters and TTL].
+* xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-unhonorable-refused[Unhonorable declared QoS refuses setup] through xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-unhonorable-refusal-names-setting[Unhonorable QoS refusal names the setting].
+* xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-claim-admitted-on-evidence[Timing or assurance claim requires configuration evidence] through xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-claim-refusal-names-condition[Unestablished-claim refusal names the missing condition], xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-functional-not-refused[Functional-QoS route needs no optional timing bound] through xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-finding-not-refused[Report state never refuses detection-bound finding], and xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-claims-reported-separately[Route report states admitted functional QoS] through xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-claims-report-fields-separated[Route report separates QoS timing and assurance] in xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc[Timing/assurance claims and overflow discard counts].
+* xref:../strict-mode/report-routes-and-deployment.adoc#req-ssr-strict-report-routes[Compliance report states route declared TTL] through xref:../strict-mode/report-routes-and-deployment.adoc#req-ssr-strict-report-routes-ttl-budget-comparison[Compliance report compares TTL against budget].
+* xref:../strict-mode/report-claims-and-packages.adoc#req-ssr-strict-report-detection-bounds[Compliance report states monitored route detection bounds] and xref:../strict-mode/report-claims-and-packages.adoc#req-ssr-strict-report-claims[Compliance report states requested and admitted timing claims] in xref:../strict-mode/report-claims-and-packages.adoc[Claims and composition packages].
+--
+
+*Violation:*
+
+* An ASIL receive route other than a detector route of the E2E wire, and an RPC client's response route that selects the E2E wire at any integrity level, on which any receive endpoint declaration gives neither a deadline nor `+event_only()+`, are *refused at setup* in the Enforce and Locked states, and reported as a forbidden finding in the Report state, naming every offending endpoint regardless of declaration order (receive-route deadline and detector refusal requirements below). The non-refusing `Report` finding is a supplementary setup observation. In `Off` this strict-policy aspect is *undetectable* by the inactive strict check (xref:../strict-mode/states.adoc#req-ssr-strict-off-no-check[Off runs no strict checks]).
+** Receive-route deadline and detector refusal requirements:
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-neither-asil-refused[Enforce refuses ASIL non-detector receive route declaring neither]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-neither-asil-refusal-forbidden[ASIL neither-declaration refusal is forbidden finding]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-neither-asil-refusal-names-route[ASIL neither-declaration refusal names the route]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-neither-asil-refusal-names-endpoint[ASIL neither-declaration refusal names each offending endpoint]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-neither-asil-reported[Report flags ASIL non-detector receive route declaring neither]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-neither-asil-finding-names-route[ASIL neither-declaration finding names the route]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-neither-asil-finding-names-endpoint[ASIL neither-declaration finding names each offending endpoint]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-refused[Enforce state refuses unbounded E2E RPC response route]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-refusal-forbidden[Unbounded E2E RPC response refusal is forbidden finding]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-refusal-names-route[Unbounded E2E RPC response refusal names the route]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-refusal-names-setting[Unbounded E2E RPC response refusal names the setting]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-refusal-names-endpoint[E2E RPC response refusal names each offending endpoint]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-reported[Report state reports unbounded E2E RPC response route]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-finding-names-route[E2E RPC response finding names the route]
+*** xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-finding-names-endpoint[E2E RPC response finding names each offending endpoint]
+* A detector route of the E2E wire on which any receive endpoint declares `+event_only()+` or no deadline, and a route on which any single endpoint declaration gives both a deadline and `+event_only()+`, are *refused at setup* in every state (xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-deadline[E2E event-only detector route refused at setup], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-event-only-names-route[E2E event-only detector refusal names the route], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-event-only-names-setting[E2E event-only detector refusal names the setting], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-event-only-names-endpoint[E2E event-only detector refusal names each offending endpoint], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-no-deadline-refused[E2E deadline-less detector route refused at setup], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-no-deadline-names-route[E2E deadline-less detector refusal names the route], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-no-deadline-names-setting[E2E deadline-less detector refusal names the setting], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-no-deadline-names-endpoint[E2E deadline-less detector refusal names each offending endpoint], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-deadline-and-event-only[deadline with event-only declaration always refused], xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-deadline-event-only-route-named[deadline and event-only refusal names the route] and xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-deadline-event-only-setting-named[deadline and event-only refusal names the setting]).
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+A declared deadline or an explicit `+event_only()+` makes each endpoint's choice of silence detection visible to setup, which checks it in those states.
+
+[[ex-route-timing-endpoint-choices]]
+.Per-endpoint choices on a two-endpoint ASIL non-detector receive route
+====
+Route R is an ASIL receive route that is no detector route of the E2E wire, with receive endpoints E1 and E2:
+
+* *Mixed choices:* E1 declares a 20 ms deadline and E2 declares an explicit `+event_only()+`. Each endpoint's own declaration gives exactly one choice, so R is admitted in Report, Enforce and Locked; E1 is monitored, E2 has no deadline-based silence detection.
+* *One missing choice:* E1 declares a 20 ms deadline and E2 declares neither. E1's deadline does not cover E2. In Enforce and Locked, R is *refused at setup*, naming E2, in either declaration order; in Report, R is admitted and the compliance report lists a forbidden finding naming E2; in Off the check does not apply.
+* *Both on one declaration:* E2 declares both a deadline and `+event_only()+`. R is *refused at setup* in every state.
+====
+
+=== Reaction budgeting: lock inversion, retries and deadline detection
+
+These budgeting assumptions apply across all representations (full-width and narrowed). A budget that omits a delay the element's stated behaviour permits can be exceeded while every component meets its own requirements.
+
+[.rule-id]
+~<<aou-seooc-allow-lock-inversion,[aou&#126;seooc-allow-lock-inversion&#126;1]>>~
+
+[[aou-seooc-allow-lock-inversion]]
+[.specitem,oft-sid="aou~seooc-allow-lock-inversion~1",oft-title="A route's reaction budget allows for priority inversion through a binding's middleware locks",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Priority inversion through middleware locks during a wait.* In each route's reaction budget, the integrator *SHALL* allow for priority inversion through a binding's middleware holding a lock for up to a wait's bound, as stated in the binding's qualification record (xref:../../../assurance/qualification-records-and-permits.adoc#req-ssr-binding-record-guarantees-not-made[qualification record states unmade middleware guarantees] and xref:../../../assurance/qualification-records-and-permits.adoc#req-ssr-binding-record-guarantees-measured[measured figures for unmade middleware guarantees]).
+--
+
+*Violation:*
+
+* Slow execution and priority inversion are *undetectable* by the route's deadline monitor unless they produce a qualifying gap in the route's aggregate arrivals, which shows as a counted miss.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-allow-lock-inversion-frame-drop,[aou&#126;seooc-allow-lock-inversion-frame-drop&#126;2]>>~
+
+[[aou-seooc-allow-lock-inversion-frame-drop]]
+[.specitem,oft-sid="aou~seooc-allow-lock-inversion-frame-drop~2",oft-title="A route's reaction budget allows for priority inversion when a binding's middleware takes a lock on frame drop",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Priority inversion through middleware locks on frame drop.* In each route's reaction budget, the integrator *SHALL* allow for priority inversion through a binding's middleware taking a lock when a frame is dropped, as stated in the binding's qualification record, where that record states no bound on how long a higher-priority thread that needs the lock is blocked by the drop. In order: the drop acquires the middleware's own lock at once, without waiting; it holds the lock for its hold interval; and a higher-priority contender that needs the lock during that interval is blocked until the drop releases it. The permitted source is that contender's blocking for the drop's hold interval; this is not permission for a drop to acquire a lock that can wait behind other work, which the frame-drop rules forbid even when the lock is uncontended. The narrow release-domain exception of the frame-drop rules is a separate case and is not widened here (xref:../../../assurance/qualification-records-and-permits.adoc#req-ssr-binding-record-guarantees-not-made[qualification record states unmade middleware guarantees] and xref:../../../assurance/qualification-records-and-permits.adoc#req-ssr-binding-record-guarantees-measured[measured figures for unmade middleware guarantees]).
+What a frame drop does where returning its frame needs the lock is stated in the lock-free frame-drop and cleanup-isolation requirements below.
+A drop that itself waits for the lock is a failure of its binding against xref:../../../requirements/up-rust/up-l1/bindings/lifecycle/frame-drop.adoc#req-ssr-binding-frame-drop[dropping a received frame does not block], xref:../../../requirements/up-rust/up-l1/bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-no-waiting-lock[dropping a received frame takes no blocking lock], xref:../../../requirements/up-rust/up-l1/bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-retry-lock-free[drop retries are lock-free], xref:../../../requirements/up-rust/up-l1/bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-retry-bounded[drop retries bounded by other threads' progress] and xref:../../../requirements/up-rust/up-l1/bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-native-no-inline-wait[drop and transfer path performs no forbidden wait], never a limit that a budget accepts.
+
+* Lock-free frame-drop and cleanup-isolation requirements:
+** xref:../../../requirements/up-rust/up-l1/bindings/lifecycle/frame-drop.adoc#req-ssr-binding-frame-drop[Dropping a received frame does not block] through xref:../../../requirements/up-rust/up-l1/bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-native-no-inline-wait[Drop and transfer path performs no forbidden wait].
+** xref:../../../requirements/up-rust/up-l1/bindings/lifecycle/deferred-return-transfer.adoc#req-ssr-binding-drop-deferred-handoff[Wait-prone retained frame goes to deferred return] through xref:../../../requirements/up-rust/up-l1/bindings/lifecycle/deferred-return-transfer.adoc#req-ssr-binding-drop-deferred-handoff-capacity[Pre-reserved return representation covers every admitted owner].
+** xref:../../../requirements/up-rust/up-l1/runtime/lease-drops.adoc#req-ssr-release-lease-drop[Lease gives back its slot and nothing more] and xref:../../../requirements/up-rust/up-l1/runtime/lease-drops.adoc#req-ssr-release-lease-drop-at-most-once[Lease drop returns its slot at most once] through xref:../../../requirements/up-rust/up-l1/runtime/lease-drops.adoc#req-ssr-drop-retry-bounded[Drop retries bounded by same-process thread progress] in xref:../../../requirements/up-rust/up-l1/runtime/lease-drops.adoc[Lease drops slot return and drop work].
+** xref:../../../requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff[Non-waiting drop submits waiting releases to service] and xref:../../../requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc#req-ssr-nonwaiting-release-service-starts-autonomously[Release service starts destruction autonomously] through xref:../../../requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff-lock-free[Drop release submission is lock-free] in xref:../../../requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc[Deferred release admission and pending charges].
+** xref:../../../requirements/up-rust/up-l1/runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-scoped[Element pending cleanup waits without deadline] through xref:../../../requirements/up-rust/up-l1/runtime/release-service-and-waits.adoc#req-ssr-cleanup-no-unbounded-computation-binding[Binding release service gets no unbounded computation].
+** Every requirement in xref:../../../requirements/up-rust/up-l1/runtime/pending-cleanup-isolation.adoc[Pending cleanup isolation requirements].
+** xref:../../../requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc#req-ssr-pending-charged[Decoded value stays charged until destroyed] through xref:../../../requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc#req-ssr-pending-charged-binding[Binding keeps unfinished deferred releases charged].
++
+_Context outside the inline permission above:_ on a non-waiting release route, a lease drop in an excluded context submits the value to the release service even when proven non-waiting, as stated in xref:../../../requirements/up-rust/up-l1/runtime/deferred-release-admission.adoc#req-ssr-nonwaiting-drop-ineligible-context-handoff[excluded-context lease drop submits to release service]; the inline permission above applies only in an eligible context.
+--
+
+*Violation:*
+
+* See <<aou-seooc-allow-lock-inversion,middleware lock inversion>> under "Violation" (undetectable unless an arrival gap counts a miss).
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-allow-retry-wcet,[aou&#126;seooc-allow-retry-wcet&#126;1]>>~
+
+[[aou-seooc-allow-retry-wcet]]
+[.specitem,oft-sid="aou~seooc-allow-retry-wcet~1",oft-title="A route's reaction budget allows for the worst-case execution time of the element's lock-free retries",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Retry loops.*
+The integrator *SHALL* allow for the worst-case execution time of the element's lock-free retries, under the configuration's interrupt load and contention. That figure belongs to the configuration's timing analysis; a retry depends only on the element's own progress, never on peer data (xref:../../../requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc#req-ssr-retry-own-progress[lock-free retries never depend on peer data]).
+--
+
+*Violation:*
+
+* A timing analysis that leaves out the worst-case execution time of the element's lock-free retries is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-allow-deadline-detection,[aou&#126;seooc-allow-deadline-detection&#126;3]>>~
+
+[[aou-seooc-allow-deadline-detection]]
+[.specitem,oft-sid="aou~seooc-allow-deadline-detection~3",oft-title="A route's reaction budget allows for deadline detection",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Deadline detection.*
+The integrator *SHALL* allow for the time from the last true arrival on the route, or, before any arrival, from the transport's entry into runtime mode, until a resulting miss is counted and visible.
+
+Its terms (defined in xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-detection-bound-stated[report states the established detection bound]):
+
+* D is the endpoint's declared deadline, L its binding's declared arrival latency (zero on a push route), T = D + L the monitor's threshold, r the monitor's resolution, g the gap origin (the last recorded arrival, or transport entry into runtime mode for the first gap), and `b = g + T + r` the uncertainty-band edge; a recorded gap no longer than T counts no miss, one in (T, T + r] may count one, and one strictly longer than T + r is certainly counted;
+* J applies to a gap that continues strictly beyond `b` with no miss for that gap already published by `b`: where an earlier check inside the band `(g + T, b]` has already published the miss, that miss is visible and needs no second counter update after `b`; and an application's reading of the report does not service the route;
+* for such a gap, J is a bound, in a supported configuration, on the time from the uncertainty-band edge `b = g + T + r` (that instant included) to the winning counter update and its visibility under the published read-ordering contract—including any residual wait until the first eligible service, check or arrival-path opportunity (even without another arrival and even when an earlier check at exact equality `b` chose zero), scheduling, supported suspension, interference, contention, counter update and publication; J covers no arrival report, no recording of an arrival (`L` covers arrival reporting and recording separately) and no later read by the application;
+* from the last true arrival (or, conservatively, from the transport's entry into runtime mode for the first gap) to the winning counter update and its visibility, the bound is D + 2L + r + J, and from g it is D + L + r + J: the extra L allows for the last true arrival being recorded up to L late, and the other is the threshold's allowance for recording the next arrival; the route's report states this bound for each monitored endpoint for which the selected configuration establishes a finite J (xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-detection-bound-stated[report states the established detection bound]);
+* where the selected configuration establishes no finite J for a monitored endpoint, no finite detection bound is established for that endpoint, even though its monitor keeps counting (xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-detection-bound-unestablished[report states no finite detection bound is established]), and the item times no reliance on that endpoint (<<timing-budgets-and-fit.adoc#aou-seooc-no-unbounded-reliance,item never times its reliance on unbounded endpoints>>); a finite J in another configuration does not help;
+* the application's later read of the count lies outside this bound and is budgeted under <<aou-seooc-allow-later-read,budget includes the application's later read delay>>.
+* The full rules are the deadline-detection and arrival-latency requirements, and what a binding declares and reports of arrivals is stated in the items that follow.
+* Deadline-detection and arrival-latency requirements: xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] through xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline-resolution[Monitor resolution is at most 1/512 threshold], and xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-count-current[Deadline-miss count is current after transport operations] through xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-unestablished-j-counting-operates[Missed-deadline counting operates without an established J].
+* xref:../../../requirements/up-rust/up-l1/bindings/interface/arrivals-failures-and-responses.adoc#req-ssr-binding-arrival-reports[Binding reports pull-route arrivals within declared latency]
+* xref:../../../requirements/up-rust/up-l1/bindings/interface/arrivals-failures-and-responses.adoc#req-ssr-binding-arrival-reports-runtime-port[Binding reports pull-route arrivals via runtime port]
+* xref:../../../requirements/up-rust/up-l1/bindings/interface/arrivals-failures-and-responses.adoc#req-ssr-binding-arrival-report-aggregation-permitted[Binding pull-route arrival notification aggregation]
+* xref:../../../requirements/up-rust/up-l1/bindings/interface/arrivals-failures-and-responses.adoc#req-ssr-binding-arrival-latency-declared[Binding declares pull-route arrival latency]
+* xref:../../../requirements/up-rust/up-l1/bindings/interface/arrivals-failures-and-responses.adoc#req-ssr-binding-arrival-latency-in-capability[Binding declares arrival latency in QoS capability]
+* xref:../../../requirements/up-rust/up-l1/bindings/interface/arrivals-failures-and-responses.adoc#req-ssr-binding-arrival-latency-unit[Binding declares pull-route arrival latency with units]
+* xref:../../../requirements/up-rust/up-l1/bindings/interface/arrivals-failures-and-responses.adoc#req-ssr-binding-arrival-latency-kept[Binding honors declared arrival latency across targets]
+--
+
+*Violation:* *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-allow-l-and-j-separately,[aou&#126;seooc-allow-l-and-j-separately&#126;1]>>~
+
+[[aou-seooc-allow-l-and-j-separately]]
+[.specitem,oft-sid="aou~seooc-allow-l-and-j-separately~1",oft-title="The integrator budgets for arrival latency L separately in the route's timing budget",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+D, L and J in this item are a monitored endpoint's deadline D, its binding's declared arrival latency L and that endpoint's bound J that <<aou-seooc-allow-deadline-detection,A route's reaction budget allows for deadline detection>> has the integrator allow for.
+The integrator *SHALL* allocate a separate timing-budget entry for arrival latency L; that entry contributes the two L terms inside the detection bound D + 2L + r + J (once for late recording of the last true arrival and once in the monitor threshold T = D + L) rather than being added a second time on top of D + 2L + r + J.
+--
+
+*Violation:*
+
+* A reaction budget that does not budget separately for L is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-allow-j-separately,[aou&#126;seooc-allow-j-separately&#126;3]>>~
+
+[[aou-seooc-allow-j-separately]]
+[.specitem,oft-sid="aou~seooc-allow-j-separately~3",oft-title="The integrator budgets for bound J separately from arrival latency L in the route's timing budget",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+D, L and J in this item are a monitored endpoint's deadline D, its binding's declared arrival latency L and that endpoint's bound J that <<aou-seooc-allow-deadline-detection,A route's reaction budget allows for deadline detection>> has the integrator allow for.
+The integrator *SHALL* allocate, for each monitored endpoint, a separate timing-budget entry for the bound J, distinct from arrival latency L: where the selected configuration establishes a finite J, that entry contributes the J term inside D + 2L + r + J (not added a second time on top of D + 2L + r + J, and excluding the application's later read under <<aou-seooc-allow-later-read,budget includes the application's later read delay>>); in the explicitly permitted monitoring case where the selected configuration establishes no finite J (xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-detection-bound-unestablished[report states no finite detection bound is established]), the entry records J as unestablished without inventing a finite allowance, and the item still times no reliance on that endpoint (<<timing-budgets-and-fit.adoc#aou-seooc-no-unbounded-reliance,item never times its reliance on unbounded endpoints>>).
+--
+
+*Violation:*
+
+* A reaction budget that does not record J separately from L (as its established finite term or as unestablished where no finite J is established) is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-allow-later-read,[aou&#126;seooc-allow-later-read&#126;1]>>~
+
+[[aou-seooc-allow-later-read]]
+[.specitem,oft-sid="aou~seooc-allow-later-read~1",oft-title="A route's reaction budget includes the delay of the application's later read, which lies outside the bound J",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+J in this item is the bound J that <<aou-seooc-allow-deadline-detection,A route's reaction budget allows for deadline detection>> has the integrator allow for each monitored endpoint.
+The integrator *SHALL* include in the route's reaction budget the delay of the application's later read, which lies outside J.
+--
+
+*Violation:*
+
+* A reaction budget that leaves out the application's later read is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[[ex-deadline-budget-composition]]
+[NOTE]
+.Worked example: composing `L`, `J` and the later read into a route's reaction budget
+====
+Consider two pull receive routes with declared deadline `D = 20 ms`, binding arrival latency `L = 2 ms` (so `T = D + L = 22 ms`), monitor resolution `r = 40 us` (`0.04 ms`, satisfying `+r <= T/512 = 42.96875 us+` under xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline-resolution[monitor resolution bound]) and an application whose observing read of the miss counter completes within at most `7 ms` after a counter update becomes visible (a bound on scheduling and read completion, not merely a nominal poll period; servicing of the route is independent of that polling):
+
+* *Route 1 (finite `J = 3 ms` established by the selected configuration):* The timing budget records `L = 2 ms` and `J = 3 ms` as distinct entries so neither hides the other, and composes them into the single detection bound `D + 2L + r + J = 20 + 4 + 0.04 + 3 = 27.04 ms` (not `27.04 + 2 + 3 = 32.04 ms`; `L` and `J` are not double-counted). The application's later read delay (`7 ms`) lies outside `D + 2L + r + J`. Assuming the count was below saturation before the gap, so that the winning update shows as an observable increment, the miss is observed by a completed read by `27.04 + 7 = 34.04 ms`; a count already saturated shows no further increment, and its saturation report is what the application observes instead, leaving the remainder of the FTTI for the application's safety reaction (<<aou-seooc-allow-deadline-detection,A route's reaction budget allows for deadline detection>>, <<aou-seooc-allow-l-and-j-separately,Arrival latency L is budgeted separately>>, <<aou-seooc-allow-j-separately,Bound J is budgeted separately from latency L>>, <<aou-seooc-allow-later-read,budget includes the application's later read delay>>).
+* *Route 2 (no finite `J` established by the selected configuration):* Route 2 runs in the Report state, declares a 30 ms reaction budget and the deadline above, requires no finite timing guarantee, and is otherwise validly set up. The `L = 2 ms` entry stays explicit, and the separate `J` entry records `J = unestablished` rather than inventing a finite figure. No finite detection bound is established for Route 2, so setup's reaction-budget check produces a forbidden finding naming Route 2's endpoint and the absence of a finite bound; in Report the route is admitted with that finding and its monitor keeps counting misses. The same declaration in Enforce or Locked is *refused at setup* (<<timing-budgets-and-fit.adoc#aou-seooc-route-reaction-budget-declared,reaction budget declared>>), and an explicit requirement for a finite bound that the configuration does not establish would be *refused at setup* in every strict-mode state (<<timing-budgets-and-fit.adoc#aou-seooc-no-unbounded-reliance,item never times its reliance on unbounded endpoints>>). Whichever state admits it, the item places no timed safety reliance on Route 2.
+====
+
+=== Producer supervision
+
+Producer supervision applies across every representation—full-width and narrowed alike—whenever the item relies within a time on a frame queued behind a producer that can stall before linking its own frame.
+
+[.rule-id]
+~<<aou-seooc-stalled-producer-supervised,[aou&#126;seooc-stalled-producer-supervised&#126;1]>>~
+
+[[aou-seooc-stalled-producer-supervised]]
+[.specitem,oft-sid="aou~seooc-stalled-producer-supervised~1",oft-title="Where the item relies within a time on a frame queued behind a stalled producer, a supervisor bounds that stall",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*A producer that stalls.* Where the item relies within a time on a frame queued behind a producer that stalls before linking its own frame, the integrator *SHALL* provide a supervisor that bounds that stall.
+How queue visibility and progress resume once that producer resumes—delivering fresh eligible retained frames while refusing frames whose TTL expired during the stall at take—is stated in xref:../../../requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc#req-ssr-stalled-producer-delivered[frame behind a stalled producer delivered on resume].
+--
+
+*Violation:*
+
+* A missing supervisor, or a stall that the supervisor does not bound, is *undetectable* by the element unless the stall produces a qualifying gap in the aggregate arrivals of a route that declares a deadline, which shows as a counted miss (xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-deadline[QoS deadline enforcement] and xref:../../../requirements/up-rust/up-l1/route-observation/deadlines-and-suspension.adoc#req-ssr-qos-miss-beyond-band-counted[gap beyond threshold plus resolution counts one miss]). Once the stalled producer resumes, queue visibility is restored and progress resumes under the route's policy: fresh eligible retained frames can be delivered, whereas any frame whose TTL expired during the stall is refused as expired at take (xref:../../../requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc#req-ssr-stalled-producer-delivered[frame behind a stalled producer delivered on resume], xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-ttl-queued-expiry-refused-as-expired[queued frames expiring before take are refused] and xref:../../../requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc#case-wc7[WC7]).
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+Queue visibility and progress behind a stalled producer resume only when that producer resumes: fresh eligible retained frames can then be delivered, while frames whose TTL expired during the stall are refused as expired at take rather than delivered. Bounding the stall bounds how long fresh frames wait, but not by itself whether a queued frame expires before take: the stall consumes part of the frame's remaining TTL, so whether it expires depends on the full delay from the frame's ID time through take—its age when the stall began, the stall, and the remaining delay after resumption (xref:../../../requirements/up-rust/up-l1/runtime/bounded-work-and-waits.adoc#case-wc7[WC7]).
+
+=== Conditional narrowed models: 32-bit generations and one-word tick windows
+
+No supported profile currently uses either narrowed 32-bit-word representation below (xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-windows[element docs state every narrowed value's window], xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-values[full-width deadline origin] and xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-deadline-count[full-width deadline count]). Both groups below bind only a configuration that keeps narrowed values in place of full-width ones.
+
+==== Narrowed 32-bit generation watchdogs
+
+Narrowed generation values have finite wrap windows; bounding how long a thread can stall inside the element relative to reuse rate keeps every stalled thread inside its window.
+
+[.rule-id]
+~<<aou-seooc-narrowed-watchdog,[aou&#126;seooc-narrowed-watchdog&#126;1]>>~
+
+[[aou-seooc-narrowed-watchdog]]
+[.specitem,oft-sid="aou~seooc-narrowed-watchdog~1",oft-title="Where narrowed 32-bit-word generations are kept, the integrator provides a watchdog",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Watchdog and reuse.* Where a configuration keeps the narrowed generations of the narrowed 32-bit-word representation, whose windows the example after xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-windows[element docs state every narrowed value's window] lists, the integrator *SHALL* provide a watchdog for element-calling threads.
+--
+
+*Violation:*
+
+* A missing watchdog is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-narrowed-watchdog-supervises-all-threads,[aou&#126;seooc-narrowed-watchdog-supervises-all-threads&#126;1]>>~
+
+[[aou-seooc-narrowed-watchdog-supervises-all-threads]]
+[.specitem,oft-sid="aou~seooc-narrowed-watchdog-supervises-all-threads~1",oft-title="The narrowed-generation watchdog supervises every thread that calls the element",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Watchdog and reuse.* Where a configuration keeps the narrowed generations of the narrowed 32-bit-word representation, the integrator *SHALL* configure the watchdog required by <<aou-seooc-narrowed-watchdog,narrowed 32-bit generations require a watchdog>> to supervise every thread that calls the element.
+--
+
+*Violation:*
+
+* A watchdog that fails to supervise every thread that calls the element is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-narrowed-watchdog-detects-stall,[aou&#126;seooc-narrowed-watchdog-detects-stall&#126;1]>>~
+
+[[aou-seooc-narrowed-watchdog-detects-stall]]
+[.specitem,oft-sid="aou~seooc-narrowed-watchdog-detects-stall~1",oft-title="The narrowed-generation watchdog detects any calling thread stalled inside the element beyond T_wd",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Watchdog and reuse.* Where a configuration keeps the narrowed generations of the narrowed 32-bit-word representation, the integrator *SHALL* configure the watchdog required by <<aou-seooc-narrowed-watchdog,narrowed 32-bit generations require a watchdog>> to detect any supervised thread that makes no progress inside the element for longer than its period `+T_wd+`.
+--
+
+*Violation:*
+
+* A watchdog that does not detect a thread stalled inside the element before its generation window wraps is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-narrowed-watchdog-call-slot-bound,[aou&#126;seooc-narrowed-watchdog-call-slot-bound&#126;1]>>~
+
+[[aou-seooc-narrowed-watchdog-call-slot-bound]]
+[.specitem,oft-sid="aou~seooc-narrowed-watchdog-call-slot-bound~1",oft-title="Where narrowed generations remain, the watchdog's period times the highest reuse rate of any one call slot stays below 2^28",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Watchdog and reuse.* Where a configuration keeps the narrowed generations of the narrowed 32-bit-word representation, with `+T_wd+` as the period of the watchdog that <<aou-seooc-narrowed-watchdog,Narrowed 32-bit generations require a watchdog>> requires, the integrator *SHALL* keep `+T_wd+` times the highest reuse rate of any one call slot below 2^28^.
+--
+
+*Violation:*
+
+* A `+T_wd+` or a call-slot reuse rate outside this bound is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+Only a bound on how long a thread can stall inside the element, against how fast a call slot is reused, keeps a stalled thread inside the call slot's window.
+
+[.rule-id]
+~<<aou-seooc-narrowed-watchdog-peer-entry-bound,[aou&#126;seooc-narrowed-watchdog-peer-entry-bound&#126;1]>>~
+
+[[aou-seooc-narrowed-watchdog-peer-entry-bound]]
+[.specitem,oft-sid="aou~seooc-narrowed-watchdog-peer-entry-bound~1",oft-title="Where narrowed generations remain, the watchdog's period times the highest reuse rate of any one peer-table entry stays below 2^22",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Watchdog and reuse.* Where a configuration keeps the narrowed generations of the narrowed 32-bit-word representation, with `+T_wd+` as the period of the watchdog that <<aou-seooc-narrowed-watchdog,Narrowed 32-bit generations require a watchdog>> requires, the integrator *SHALL* keep `+T_wd+` times the highest reuse rate of any one peer-table entry below 2^22^.
+--
+
+*Violation:*
+
+* A `+T_wd+` or a peer-table-entry reuse rate outside this bound is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+Only a bound on how long a thread can stall inside the element, against how fast a peer-table entry is reused, keeps a stalled thread inside the entry's window.
+
+[.rule-id]
+~<<aou-seooc-watchdog-reaction,[aou&#126;seooc-watchdog-reaction&#126;1]>>~
+
+[[aou-seooc-watchdog-reaction]]
+[.specitem,oft-sid="aou~seooc-watchdog-reaction~1",oft-title="The narrowed-generation watchdog restarts the process or partition before a stalled thread acts again",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*The watchdog's reaction and coverage.* For the watchdog that <<aou-seooc-narrowed-watchdog,Narrowed 32-bit generations require a watchdog>> requires, the integrator *SHALL* have the watchdog's reaction restart the process, or on an MCU the partition or OS application partition, that holds the element's memory, before the stalled thread can act inside the element again.
+--
+
+*Violation:*
+
+* Where narrowed values remain, a thread that stalls inside the element for longer than the watchdog's bounds can end a later call early or report a spurious peer loss (xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-windows[element docs state every narrowed value's window]): *undetectable* by the element, and the watchdog's restart is the reaction.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+A restart of the process or partition before the stalled thread acts again keeps it from acting on a value whose window has passed.
+
+[.rule-id]
+~<<aou-seooc-watchdog-covers-wrap-windows,[aou&#126;seooc-watchdog-covers-wrap-windows&#126;1]>>~
+
+[[aou-seooc-watchdog-covers-wrap-windows]]
+[.specitem,oft-sid="aou~seooc-watchdog-covers-wrap-windows~1",oft-title="The narrowed-generation watchdog covers the remaining wrap windows",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*The watchdog's reaction and coverage.* For the watchdog that <<aou-seooc-narrowed-watchdog,Narrowed 32-bit generations require a watchdog>> requires, the integrator *SHALL* have the watchdog also cover the wrap windows that remain: a stalled expiry of a call, or a stalled failure of a peer's older calls, that would end a later call early, and a stalled retirement of a peer entry that would act as a spurious peer loss. A configuration whose package documents full-width values in their place needs no watchdog for these windows.
+--
+
+*Violation:*
+
+* A remaining wrap window that the watchdog does not cover is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+A stalled expiry, failure or retirement acts on a value whose window has passed unless the watchdog covers it.
+
+==== One-word tick monitor wait bounds
+
+The one-word tick representation keeps a narrowed value whose window is stated in xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-windows[narrowed-value windows], xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-values[full-width deadline origin] and xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-deadline-count[full-width deadline count]; any longer wait leaves that window.
+
+[.rule-id]
+~<<aou-seooc-monitor-wait-bound,[aou&#126;seooc-monitor-wait-bound&#126;1]>>~
+
+[[aou-seooc-monitor-wait-bound]]
+[.specitem,oft-sid="aou~seooc-monitor-wait-bound~1",oft-title="Where a one-word tick monitor is used, the integrator keeps each thread wait inside the element below 2^28 ticks",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*The monitor's wait bound.* Where a route's monitor uses the one-word tick representation, the integrator *SHALL* keep each wait of a thread inside the element, between reading the clock and storing an arrival or a check, below 2^28^ ticks of the shortest-scaled monitored route. A full-width monitor has no such bound (xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-windows[element docs state every narrowed value's window] and xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-values[supported profiles keep deadline origin full width] and xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-deadline-count[supported profiles keep deadline count full width]).
+--
+
+*Violation:* *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-monitor-watchdog-period-bound,[aou&#126;seooc-monitor-watchdog-period-bound&#126;1]>>~
+
+[[aou-seooc-monitor-watchdog-period-bound]]
+[.specitem,oft-sid="aou~seooc-monitor-watchdog-period-bound~1",oft-title="Watchdog limit for a 1.024 µs monitor threshold: where a one-word tick monitor uses the shortest admitted threshold for the shortest-scaled route, the integrator sets watchdog period T_wd below 0.27 s",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*The monitor's wait bound.* Where a route's monitor uses the one-word tick representation under the watchdog of <<aou-seooc-narrowed-watchdog,narrowed 32-bit generations require a watchdog>> and the shortest-scaled monitored route uses the shortest admitted threshold (1.024 µs), the integrator *SHALL* set the watchdog period `+T_wd+` below 0.27 s.
+--
+
+*Violation:* *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-monitor-watchdog-period-1ms,[aou&#126;seooc-monitor-watchdog-period-1ms&#126;1]>>~
+
+[[aou-seooc-monitor-watchdog-period-1ms]]
+[.specitem,oft-sid="aou~seooc-monitor-watchdog-period-1ms~1",oft-title="Watchdog limit for a 1 ms monitor threshold: where a one-word tick monitor uses a 1 ms threshold for the shortest-scaled route, the integrator sets watchdog period T_wd below 2.3 minutes",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*The monitor's wait bound.* Where a route's monitor uses the one-word tick representation under the watchdog of <<aou-seooc-narrowed-watchdog,narrowed 32-bit generations require a watchdog>> and the shortest-scaled monitored route uses a 1 ms threshold, the integrator *SHALL* set the watchdog period `+T_wd+` below 2.3 minutes.
+--
+
+*Violation:* *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[[sec-aou-clocks]]
+== Clocks
+
+A clock call can fail after initialization succeeded. What happens then depends on the operation and the time base it needs, so no single rule covers every clock failure.
+
+[[sec-aou-clock-failure-outcomes]]
+.What a clock failure does, by operation
+[cols="2,2,4",options="header"]
+|===
+| Operation | Clock | Outcome of a failed or unreadable read
+
+| Transition into runtime mode
+| Wall clock; time provider
+| *Refused at setup:* an unreadable wall clock or a time provider that fails its setup check refuses the transition (xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-clock[the wall clock is read before runtime mode], xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-clock-unreadable-refused[unreadable wall clock fails runtime transition], xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-clock-unreadable-error[unreadable-clock transition error says so], xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-provider-checked[runtime entry requires a passed time-provider check], xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-provider-failed-refused[failed time-provider check fails runtime transition] and xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-provider-failed-error[time-provider transition error says so])
+
+| A pending bounded operation (wait, timeout)
+| Monotonic clock or wall clock (whichever time base the operation requires)
+| *Expired and counted:* a failed read of the operation's required clock—or, for a monotonic clock, a reading earlier than a comparable reading already held from that same monotonic clock—ends the affected still-pending bounded operation as expired and is *counted*; no operation depending on that failed read succeeds on unknown time, remains pending, or completes late after clock recovery (xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-monotonic-rollback[monotonic clock rollback counts as failed read], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-fail-closed-expired[bounded operation with failed clock ends as expired], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-fail-closed-no-unknown-time[clock-dependent operation never succeeds on unknown time], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-fail-closed-not-left-pending[later clock recovery leaves no expired operation pending], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-fail-closed-no-late-success[clock recovery never lets expired operation succeed] and xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-fail-closed-counted[bounded operation ended by failed clock gets counted]). Only comparable reads of the same monotonic clock support a rollback finding (ordinary wall-clock adjustments and overlapping concurrent reads are not monotonic rollbacks; xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#case-wc4[WC4])
+
+| Clockless operation, or unrelated operation holding an independent valid reading
+| None (or independent valid reading)
+| *Unaffected:* an operation whose contract requires no clock reading is not refused for an unreadable clock, and an unrelated operation with its own valid reading is unaffected by another read's failure (xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clockless-not-refused[clockless operation not refused on unreadable clock], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#case-wc4[WC4])
+
+| Expiry check of a frame with a positive TTL
+| Wall clock
+| *Refused and counted under dedicated frame-TTL cause:* the frame is refused and *counted* once under the unreadable-clock frame-refusal cause—distinct from bounded-operation clock-failure expiry (xref:../../../requirements/up-rust/up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-clock-refused[positive-TTL frames are refused when clock is unreadable] and xref:../../../requirements/up-rust/up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-clock-counted[unreadable-clock refusals are counted once under that cause])
+
+| Message-ID generation in runtime mode
+| Wall clock
+| *Not fail-closed on full-width profiles:* an unreadable wall clock alone does not refuse generation; generation proceeds with the last good time, subject to the other refusal rules, such as refusal of repeated input (xref:../../../requirements/up-rust/basics/uuid.adoc#req-ssr-ids-unique[message-ID generation refuses repeated input], xref:../../../requirements/up-rust/basics/uuid.adoc#req-ssr-ids-generate-unreadable-clock[message IDs generated while wall clock is unreadable] and xref:../../../requirements/up-rust/basics/uuid.adoc#req-ssr-ids-unreadable-clock-not-refusal-ground[unreadable wall clock alone never refuses generation]). Full-width profiles (xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-msgid-counter[supported profiles keep message-ID counter full width], xref:../../../requirements/up-rust/basics/platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-msgid-last-good-time[supported profiles keep last good time full width]) have neither the narrowed 2^31^-ID bucket bound nor the ±4.36-year saturation bound, so any resulting early expiry is *undetectable* by the element. In the conditional narrowed 32-bit-sequence model (which no current supported profile uses), a stalled wall clock refuses and *counts* after 2^31^ IDs within one 64 ms bucket (xref:../../../requirements/up-rust/basics/uuid.adoc#req-ssr-ids-seq32-bucket-refusal[the 32-bit generator refuses after the bucket bound]), and a wall clock offset reaching ±4.36 years (at least 2^31^ − 1 ticks of 64 ms forward or 2^31^ ticks backward from setup) saturates the last good time so unreadable-clock IDs are refused and *counted* (xref:../../../requirements/up-rust/basics/uuid.adoc#req-ssr-ids-seq32-last-good-time-saturation[the 32-bit generator's last good time saturates], xref:../../../requirements/up-rust/basics/uuid.adoc#req-ssr-ids-seq32-saturated-refusal[the 32-bit generator refuses unreadable-clock IDs while saturated] and xref:../../../requirements/up-rust/basics/uuid.adoc#req-ssr-ids-refusal-counted[the specified message-ID generation refusals are counted])
+
+| Any operation, clock readable but wrong (wrong rate or offset)
+| Monotonic clock or wall clock
+| *Not a failed read:* a monotonic clock that reads but runs at the wrong rate is *undetectable* by the element; a wrong wall clock makes TTL decisions early or late and is *undetectable* by the element except as the setup check and early-clock warning describe (<<aou-seooc-no-uptime-as-wall,uptime does not stand in for wall time>>; <<aou-seooc-wall-clock-synchronized,wall clock stays synchronized with every peer>>)
+|===
+
+A readable wall clock can still be incorrect, and an incorrect wall clock distorts both TTL expiration and correlation, so wall clocks stay synchronized with peers and synchronization error enters both TTL and deadline choices.
+
+[.rule-id]
+~<<aou-seooc-clock,[aou&#126;seooc-clock&#126;1]>>~
+
+[[aou-seooc-clock]]
+[.specitem,oft-sid="aou~seooc-clock~1",oft-title="The platform provides the clocks",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+The integrator *SHALL* provide a platform that supplies a monotonic clock through a time provider.
+--
+
+*Violation:*
+
+* A time provider that fails its setup check is *refused at setup*; in runtime mode, a failed monotonic read—or a reading earlier than a comparable reading already held from that same monotonic clock—ends any affected pending bounded operation as expired and is *counted*, while clockless operations and unrelated operations with valid readings are unaffected; a monotonic clock that reads but runs at the wrong rate is *undetectable* by the element. Full operational effects across all operations and time bases are summarized once in <<sec-aou-clock-failure-outcomes,what a clock failure does, by operation>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-platform-wall-clock,[aou&#126;seooc-platform-wall-clock&#126;1]>>~
+
+[[aou-seooc-platform-wall-clock]]
+[.specitem,oft-sid="aou~seooc-platform-wall-clock~1",oft-title="The platform provides a wall clock through a time provider",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+The integrator *SHALL* provide a platform that supplies a wall clock through a time provider.
+
+* *Strict states.* What the compliance report shows of a time-sync source where one is declared, and its warning of a wall clock that reads earlier than the element's release date at setup, is stated in xref:../strict-mode/report-routes-and-deployment.adoc#req-ssr-strict-report-deployment-time-sync[compliance report states declared time-sync source] and xref:../strict-mode/report-duties-and-warnings.adoc#req-ssr-strict-report-warning-early-clock[report warns when setup wall clock precedes release].
+--
+
+*Violation:*
+
+* An unreadable wall clock or failing time provider at transition is *refused at setup*. In runtime mode, a failed wall-clock read causes positive-TTL frame expiry checks to refuse and *count* the frame under the dedicated unreadable-clock frame-refusal cause, ends any still-pending bounded operation requiring wall time as expired and *counts* it (ordinary wall-clock adjustments are not monotonic rollbacks), leaves clockless operations unaffected, and lets full-width message-ID generation continue with the last good time (early expiry *undetectable*). Full operational effects across all operations and time bases—including the conditional narrowed 32-bit generator limits—are summarized once in <<sec-aou-clock-failure-outcomes,what a clock failure does, by operation>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-clock-provider-contract,[aou&#126;seooc-clock-provider-contract&#126;1]>>~
+
+[[aou-seooc-clock-provider-contract]]
+[.specitem,oft-sid="aou~seooc-clock-provider-contract~1",oft-title="The time provider's supported configuration states the clocks' contract",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+For the time provider that supplies the platform's clocks, the integrator *SHALL* use a time provider whose supported configuration states the clock contract required by xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-contract-stated[backend states its clock sources per configuration], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-units-stated[backend states clock units per configuration], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-resolution-stated[backend states clock resolution per configuration], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-monotonicity-stated[backend states clock monotonicity per configuration], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-adjustment-stated[backend states clock adjustment behaviour per configuration], xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-failure-behaviour-stated[backend states clock failure behaviour per configuration] and xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-contract-in-package[backend clock-source statements appear in configuration package] (covering units, resolution, monotonicity, adjustment and failure behaviour).
+--
+
+*Violation:*
+
+* An absent, incomplete or inaccurate clock-contract statement in the time provider's configuration package (omitting clock sources, units, resolution, monotonicity, adjustment behaviour or failure behaviour) is *undetectable* by the element; it is recognized by configuration-package review against xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-contract-stated[backend states its clock sources per configuration] through xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#req-ssr-platform-clock-contract-in-package[backend clock-source statements appear in configuration package] (verified under xref:../../../requirements/up-rust/basics/platform/backend-contract.adoc#case-wc2[WC2]).
+* Operational effects when a clock read actually fails or rolls back at runtime are a distinct fault class, summarized once in <<sec-aou-clock-failure-outcomes,what a clock failure does, by operation>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-wall-clock-synchronized,[aou&#126;seooc-wall-clock-synchronized&#126;1]>>~
+
+[[aou-seooc-wall-clock-synchronized]]
+[.specitem,oft-sid="aou~seooc-wall-clock-synchronized~1",oft-title="The wall clock is kept synchronized with every peer's time base",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Synchronization.* The integrator *SHALL* keep the wall clock synchronized with every peer's time base, to within a synchronization error (included in its TTL choices per <<aou-seooc-wall-clock-error-in-ttl,TTL choices include wall-clock synchronization error>> and in its deadline choices per <<aou-seooc-wall-clock-error-in-deadlines,deadline choices include wall-clock synchronization error>>), before the element's TTL decisions are relied on.
+
+*RPC requests: client completion deadline versus server freshness decision.* These are two separate decisions. The client's logical completion deadline is set locally from the request's creation time plus its positive TTL (xref:../../../requirements/up-rust/up-l2/api/rpc-deadlines-and-correlation.adoc#req-ssr-peer-rpc-ends[RPC calls always end]) and does not depend on peer clock agreement. By contrast, the server's freshness decision compares the server's own wall clock `t_current` against the request's embedded message-ID creation time plus TTL (`t_id + ttl`, xref:../../../requirements/up-rust/up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-judged-ms[TTL expiry is judged at 1 ms resolution] and xref:../../../requirements/up-rust/up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-always-after[frames refused after TTL plus 1 ms]); wall-clock skew between client and server shifts that server freshness comparison and can cause a request to be refused early or accepted late even when the skew is smaller than the TTL.
+--
+
+*Violation:*
+
+* Wall-clock skew between peers—whether smaller than the TTL near the expiry boundary or exceeding the TTL—can make a stale request look fresh or a timely request look expired at the receiver: *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[[ex-wall-clock-skew-boundary]]
+[NOTE]
+.Worked example: skew smaller than TTL flipping a near-boundary server freshness decision
+====
+Suppose an RPC client creates a request at `t = 0 ms` with `TTL = 50 ms`:
+
+* *Client completion deadline (local):* The client's logical deadline is `D = 0 + 50 = 50 ms` on the client's own clock (xref:../../../requirements/up-rust/up-l2/api/rpc-deadlines-and-correlation.adoc#req-ssr-peer-rpc-ends[RPC calls always end]), independent of whether the server's wall clock agrees.
+* *Server freshness decision with `+10 ms` skew (smaller than the `50 ms` TTL):* The request arrives at the server at true elapsed time `45 ms` (5 ms inside its TTL). Because the server's wall clock runs `10 ms` ahead of the client's, the server reads `t_current = 55 ms > t_id + 50 ms` and refuses the request as expired.
+* *Opposite direction (`-10 ms` skew):* If the request arrives at true elapsed time `55 ms` (already 5 ms past expiry), a server whose wall clock runs `10 ms` behind reads `++t_current = 45 ms <= t_id + 50 ms++` and treats the stale request as fresh.
+
+Both outcomes occur with a `10 ms` offset that is far smaller than the `50 ms` TTL; including the bounded synchronization error in both TTL and deadline choices (<<aou-seooc-wall-clock-error-in-ttl,TTL choices include wall-clock synchronization error>>, <<aou-seooc-wall-clock-error-in-deadlines,deadline choices include wall-clock synchronization error>>) keeps near-boundary transit from crossing the expiry predicate unexpectedly.
+====
+
+[.rule-id]
+~<<aou-seooc-wall-clock-error-in-ttl,[aou&#126;seooc-wall-clock-error-in-ttl&#126;1]>>~
+
+[[aou-seooc-wall-clock-error-in-ttl]]
+[.specitem,oft-sid="aou~seooc-wall-clock-error-in-ttl~1",oft-title="The wall clock's synchronization error is included in TTL choices",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Synchronization.* Before the element's TTL decisions are relied on, the integrator *SHALL* include the wall clock's synchronization error with every peer's time base (<<aou-seooc-wall-clock-synchronized,wall clock stays synchronized with every peer>>) in its TTL choices.
+--
+
+*Violation:*
+
+* Unaccounted wall-clock skew between peers—even skew smaller than the TTL near the expiry boundary—can make a stale request look fresh or a timely request look expired at the receiver: *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-wall-clock-error-in-deadlines,[aou&#126;seooc-wall-clock-error-in-deadlines&#126;1]>>~
+
+[[aou-seooc-wall-clock-error-in-deadlines]]
+[.specitem,oft-sid="aou~seooc-wall-clock-error-in-deadlines~1",oft-title="The wall clock's synchronization error is included in deadline choices",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Synchronization.* Before the element's TTL decisions are relied on, the integrator *SHALL* include the wall clock's synchronization error with every peer's time base (<<aou-seooc-wall-clock-synchronized,wall clock stays synchronized with every peer>>) in its deadline choices.
+--
+
+*Violation:*
+
+* Unaccounted wall-clock skew between peers—even skew smaller than the TTL near the expiry boundary—can distort expiry and deadline alignment at the receiver: *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-no-uptime-as-wall,[aou&#126;seooc-no-uptime-as-wall&#126;1]>>~
+
+[[aou-seooc-no-uptime-as-wall]]
+[.specitem,oft-sid="aou~seooc-no-uptime-as-wall~1",oft-title="Uptime does not stand in for wall time",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+*Wall time.* UUIDv7 message IDs and TTL are defined in wall time. The integrator *SHALL NOT* let uptime stand in for wall time.
+--
+
+*Violation:*
+
+* A wall clock that reads but is wrong makes frames whose TTL is greater than 0 expire early or late.
+The element sees it only where xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-provider-short[setup check fails a deficient time provider] has setup fail a provider known to supply uptime or a fixed value as wall time, and where xref:../strict-mode/report-duties-and-warnings.adoc#req-ssr-strict-report-warning-early-clock[report warns when setup wall clock precedes release] warns of a wall clock that reads earlier than the element's release date; otherwise it is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+A provider that reported uptime as wall time would pass every read while its origin differs from the wall-clock origin recorded in the message IDs, so it can misclassify positive-TTL frames as expired or fresh (a frame fresh under both clocks still gets the same verdict, and zero-TTL frames follow their own rules; xref:../../../requirements/up-rust/up-l1/route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-zero-never-expired[zero-TTL frames are never refused as expired]).
+So setup refuses a provider known to make that substitution (xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-provider-short[setup check fails a deficient time provider]).
+
+[.rule-id]
+~<<aou-seooc-wall-clock-supplied,[aou&#126;seooc-wall-clock-supplied&#126;1]>>~
+
+[[aou-seooc-wall-clock-supplied]]
+[.specitem,oft-sid="aou~seooc-wall-clock-supplied~1",oft-title="On a target without a synchronized wall clock, the integrator supplies one through the target's time provider",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+On a target without a synchronized wall clock, the integrator *SHALL* supply one through the target's time provider, as <<aou-seooc-platform-wall-clock,platform provides a wall clock via time provider>> requires, under the provider contract of <<aou-seooc-clock-provider-contract,time provider configuration states the clocks' contract>> and synchronized as <<aou-seooc-wall-clock-synchronized,wall clock stays synchronized with every peer>> requires.
+What setup refuses where none is supplied is stated in xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-no-wall-clock[mode entry requires wall clock] and xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-no-wall-clock-error-states-cause[no-wall-clock error states cause].
+--
+
+*Violation:*
+
+* A target without a synchronized wall clock whose time provider supplies none is *refused at setup*: the transition fails, as xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-no-wall-clock[mode entry requires wall clock] and xref:../../../requirements/up-rust/up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-no-wall-clock-error-states-cause[no-wall-clock error states cause] states.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+TTL and message IDs are defined in wall time, so a target without a synchronized wall clock of its own needs one supplied before the element's TTL decisions can be relied on.

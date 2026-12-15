@@ -1,0 +1,822 @@
+= Binding lifecycle: frame drop
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Dropping a received frame starts the return of its storage on the application's own runtime path.
+Who releases the storage and when that release completes depend on who owns the storage and on the route's release branch: inline release finishes by drop return, whereas on a deferred branch the drop submits the release by drop return and confirmed physical completion can fall on either side of drop return.
+This page states what the drop is permitted to do on that path: how it avoids blocking, what it touches on native and heap-free routes, and how it releases the storage that the binding itself allocated for the frame on a serialized route.
+
+A middleware-retained frame owner whose release can wait, or whose release involves permitted Class 2 deferred lifecycle work, is handed to autonomous deferred return (xref:deferred-return-transfer.adoc#req-ssr-binding-drop-deferred-handoff[deferred transfer]) and stays charged until its confirmed physical return (xref:deferred-return-transfer.adoc#req-ssr-binding-return-completion-honest[honest completion]).
+The binding's own allocation for the frame follows one of three branches, mapped in <<sec-bl-frame-drop-release-branches,releasing the binding's own frame storage>>; native and heap-free routes touch no heap on drop.
+
+Part of xref:README.adoc[the binding lifecycle requirements].
+
+[[sec-bl-frame-drop]]
+== Frame drop
+
+Dropping a received frame is part of the application runtime path, so the drop does not block (apart from the single declared Class 3 allocation-domain wait allowed on a serialized route that does not require non-waiting release): it takes no lock that can wait in binding or middleware code (contrasting an allocator's internal lock inside the declared allocation domain under <<req-ssr-binding-drop-release-wait-domain-permitted,domain wait permitted>>—even if that allocator is implemented in the same component—with a binding mutex held to serialize drops, which is always forbidden under <<req-ssr-binding-drop-no-waiting-lock,no waiting lock>>), retries only lock-free and within other threads' progress, and on native and heap-free routes performs no forbidden wait and touches no heap.
+A middleware lock that can wait is a blocking operation even when its uncontended release is brief, and a measured lock delay is not an accepted wait.
+A panic path inside one middleware is stated, with its bounds, in a requirement that is specific to its binding.
+
+[NOTE]
+.Lock freedom is a system-wide guarantee, not a per-drop one
+====
+The retry rules (<<req-ssr-binding-drop-retry-lock-free,retries are lock-free>>, <<req-ssr-binding-drop-retry-bounded,each retry follows another thread's progress>>) promise that _some_ thread always completes a state transition.
+They do not promise that _this_ drop finishes within a fixed number of attempts: under sustained contention one drop can keep losing its compare-exchange while other threads keep winning.
+That starvation is permitted by these rules alone.
+
+The retry rules and the binding's general work bound (xref:drop-panics-bounds-and-retirement.adoc#req-ssr-binding-other-work-bounded[a binding bounds its other work]) divide the question between them.
+The work bound applies to each attempt: one pass through the retry loop does a bounded amount of work.
+The number of attempts that one drop makes is bounded only by the progress of other threads, because every repeated attempt follows a completed transition by another thread of the same process; it is not a per-drop constant.
+An individual completion bound for one drop applies only where the binding separately claims a wait-free bound for its drop path, and that claim is then verified as a property of its own.
+
+For example, two threads dropping frames on the same route both attempt to unlink a node from a shared free list.
+Thread A's compare-exchange succeeds; thread B's fails, observes A's completed unlink and retries once.
+B's retry is legitimate because A made progress.
+A loop in which B retries after a spurious weak compare-exchange failure with no intervening transition by any thread is not, and <<case-bl17,BL17 (Drop)>> exercises exactly that negative control.
+====
+
+.What the drop does with the binding's storage for a frame
+[cols="3,4,3",options="header"]
+|===
+| Route | What the drop does | Rule
+
+| Native, or heap class none
+| Acquires and releases no heap on its drop and transfer path, and frees no live backing or permanent infrastructure.
+| <<req-ssr-binding-drop-native-no-heap,no heap acquired>>; <<req-ssr-binding-drop-native-no-heap-release,no heap released>>; <<req-ssr-binding-drop-native-keeps-backing,backing kept>>; <<req-ssr-binding-drop-native-keeps-infrastructure,infrastructure kept>>
+
+| Serialized, heap class admits the binding's allocation, non-waiting release not required
+| Releases exactly what the binding allocated for the frame, once, on the drop's own path; that release is the one wait it is permitted to meet, inside the declared allocation domain.
+| <<req-ssr-binding-drop-releases-own-once,own storage released>>; <<req-ssr-binding-drop-releases-own-at-most-once,at most once>>; <<req-ssr-binding-drop-releases-only-own,only own storage>>; <<req-ssr-binding-drop-release-on-path,on own path>>; <<req-ssr-binding-drop-release-wait-domain-permitted,domain wait permitted>>; <<req-ssr-binding-drop-release-no-other-wait,no other wait>>
+
+| Serialized, heap class admits the binding's allocation, non-waiting release required
+| Without evidence that immediate release cannot wait, transfers what the binding allocated for the frame to deferred return, which completes the release on confirmed physical return. With that evidence, it is permitted to release at once before returning, or to use a compliant deferred return instead. Either way the release happens exactly once (see <<sec-bl-frame-drop-release-branches,the frame-storage release branches>>).
+| <<req-ssr-binding-drop-release-deferred,deferred without evidence>>; <<req-ssr-binding-drop-release-immediate-non-waiting-only,immediate only if non-waiting>>
+
+| Any route that admits the binding's allocation
+| Releases no other binding resource and revokes no retained owner.
+| <<req-ssr-binding-drop-releases-nothing-else,nothing else released>>; <<req-ssr-binding-drop-revokes-no-retained-owner,no owner revoked>>
+|===
+
+The storage that a binding allocated for a frame is owned like any other value of the route, so its release follows what the route requires, as an owned value's destruction does (see <<sec-owned-value-release-references,owned-value release references>> and <<sec-pending-cleanup-references,pending-cleanup reference catalogue>>, including the <<ref-pending-cleanup-isolation,isolation entries>>).
+
+[.rule-id]
+~<<req-ssr-binding-frame-drop,[req&#126;ssr-binding-frame-drop&#126;1]>>~
+
+[[req-ssr-binding-frame-drop]]
+[.specitem,oft-sid="req~ssr-binding-frame-drop~1",oft-title="Dropping a received frame does not block",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*No blocking.*
+Each binding *MUST* ensure that dropping one of its received frames does not block, with the one exception that <<req-ssr-binding-drop-release-wait-domain-permitted,the waiting-route allocation-domain wait rule>> (bounded by <<req-ssr-binding-drop-release-no-other-wait,waiting route drop meets only the storage-release wait>>, on the on-path release of <<req-ssr-binding-drop-release-on-path,waiting-route drop releases allocation on own path>>) states for a declared Class 3 allocation domain on a serialized route that does not require non-waiting release.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<case-bl16,BL16 (Drop)>>, <<case-bl17,BL17 (Drop)>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-no-waiting-lock,[req&#126;ssr-binding-drop-no-waiting-lock&#126;1]>>~
+
+[[req-ssr-binding-drop-no-waiting-lock]]
+[.specitem,oft-sid="req~ssr-binding-drop-no-waiting-lock~1",oft-title="Dropping a received frame takes no lock that can wait behind other work",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*No blocking.*
+Each binding *MUST* ensure that the drop of one of its received frames takes no lock that can wait behind other work, in binding code (such as a binding mutex serializing drops) or in its middleware—distinct from an allocator's internal lock inside the declared Class 3 allocation domain during permitted on-path release of binding-allocated storage on a waiting-tolerant serialized route, which is governed solely by the declared-domain wait rules below even if the allocator lives in the same component.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<case-bl16,BL16 (Drop)>>, <<case-bl17,BL17 (Drop)>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-retry-lock-free,[req&#126;ssr-binding-drop-retry-lock-free&#126;1]>>~
+
+[[req-ssr-binding-drop-retry-lock-free]]
+[.specitem,oft-sid="req~ssr-binding-drop-retry-lock-free~1",oft-title="Any retry in dropping a received frame is lock-free",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*No blocking.*
+Each binding *MUST* ensure that any retry in the drop of one of its received frames is lock-free.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<case-bl16,BL16 (Drop)>>, <<case-bl17,BL17 (Drop)>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-retry-bounded,[req&#126;ssr-binding-drop-retry-bounded&#126;1]>>~
+
+[[req-ssr-binding-drop-retry-bounded]]
+[.specitem,oft-sid="req~ssr-binding-drop-retry-bounded~1",oft-title="Any retry in dropping a received frame is bounded by other threads' progress",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*No blocking.*
+Each binding *MUST* ensure that every retry iteration in the drop of one of its received frames requires an intervening completed state transition by another thread in the same process—never depending on peer data or treating a spurious compare-exchange failure alone as progress.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<case-bl16,BL16 (Drop)>>, <<case-bl17,BL17 (Drop)>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-native-no-inline-wait,[req&#126;ssr-binding-drop-native-no-inline-wait&#126;1]>>~
+
+[[req-ssr-binding-drop-native-no-inline-wait]]
+[.specitem,oft-sid="req~ssr-binding-drop-native-no-inline-wait~1",oft-title="On a native or heap-free route, a binding's own drop and transfer path performs no forbidden inline wait",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Native and heap-free routes.*
+On a native route, and on any route whose heap class is none, each binding *MUST* ensure that its own drop and transfer path performs no forbidden inline wait.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<case-bl16,BL16 (Drop)>>, <<case-bl17,BL17 (Drop)>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-native-no-heap,[req&#126;ssr-binding-drop-native-no-heap&#126;1]>>~
+
+[[req-ssr-binding-drop-native-no-heap]]
+[.specitem,oft-sid="req~ssr-binding-drop-native-no-heap~1",oft-title="On a native or heap-free route, a binding's drop and transfer path acquires no heap memory",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Native and heap-free routes.*
+On a native route, and on any route whose heap class is none, the binding *MUST* ensure that its own drop and transfer path acquires no heap memory.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl18,BL18>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-native-no-heap-release,[req&#126;ssr-binding-drop-native-no-heap-release&#126;1]>>~
+
+[[req-ssr-binding-drop-native-no-heap-release]]
+[.specitem,oft-sid="req~ssr-binding-drop-native-no-heap-release~1",oft-title="On a native or heap-free route, a binding's drop and transfer path releases no heap memory",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Native and heap-free routes.*
+On a native route, and on any route whose heap class is none, the binding *MUST* ensure that its own drop and transfer path releases no heap memory.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl18,BL18>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-native-keeps-backing,[req&#126;ssr-binding-drop-native-keeps-backing&#126;1]>>~
+
+[[req-ssr-binding-drop-native-keeps-backing]]
+[.specitem,oft-sid="req~ssr-binding-drop-native-keeps-backing~1",oft-title="On a native or heap-free route, a binding's drop and transfer path never releases live frame backing",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Native and heap-free routes.*
+On a native route, and on any route whose heap class is none, the binding *MUST* ensure that its own drop and transfer path never releases live frame backing.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl18,BL18>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-native-keeps-infrastructure,[req&#126;ssr-binding-drop-native-keeps-infrastructure&#126;1]>>~
+
+[[req-ssr-binding-drop-native-keeps-infrastructure]]
+[.specitem,oft-sid="req~ssr-binding-drop-native-keeps-infrastructure~1",oft-title="On a native or heap-free route, a binding's drop and transfer path never releases permanent runtime infrastructure",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Native and heap-free routes.*
+On a native route, and on any route whose heap class is none, the binding *MUST* ensure that its own drop and transfer path never releases permanent runtime infrastructure.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl18,BL18>>)
+
+[[sec-bl-frame-drop-release-branches]]
+== Releasing the binding's own frame storage
+
+On a serialized route whose heap class admits the binding's allocation, the binding can have allocated storage of its own for a received frame (for example, a decode buffer).
+These rules say _what_ the drop releases: that storage (<<req-ssr-binding-drop-releases-own-once,own storage released>>), at most once (<<req-ssr-binding-drop-releases-own-at-most-once,at most once>>), and nothing else (<<req-ssr-binding-drop-releases-only-own,only own storage>>).
+The branch rules say _when and where_ the release happens, and each of the three "what" rules links them directly:
+
+[cols="3,4,3",options="header"]
+|===
+| Route condition | When the release completes | Branch rule
+
+| Non-waiting release not required
+| On the drop's own path, before the drop returns, under the binding's declared policy; the only wait it is permitted to meet is inside the declared allocation domain.
+| <<req-ssr-binding-drop-release-on-path,on own path>>; <<req-ssr-binding-drop-release-wait-domain-permitted,domain wait permitted>>; <<req-ssr-binding-drop-release-no-other-wait,no other wait>>
+
+| Non-waiting release required, and it is _not_ established that immediate release cannot wait
+| The drop hands the storage to the binding's deferred return by the time it returns and does not wait for completion; the release completes on confirmed physical return, which can occur before or after the drop returns.
+| <<req-ssr-binding-drop-release-deferred,deferred release>>
+
+| Non-waiting release required, and it _is_ established that immediate release cannot wait
+| The binding is permitted to release at once, before the drop returns; it is equally permitted to use a compliant deferred return where it supports one.
+| <<req-ssr-binding-drop-release-immediate-non-waiting-only,immediate only if non-waiting>>
+|===
+
+The immediate branch is a permission with a necessary condition.
+Evidence that the release cannot wait is required before the binding releases at once; it does not oblige the binding to release at once.
+A binding that has the evidence and still chooses deferred return keeps every duty of the deferred path: the transfer, isolation from protected traffic and charging until confirmed physical return.
+Across whichever path is taken, the frame's own binding-allocated storage is released exactly once and no other storage is released; a transfer to deferred return starts the pending return, and only its completion discharges the release.
+Any independent duty to hand a retained middleware owner to deferred return still applies alongside these rules.
+
+[NOTE]
+.Why the drop distinguishes submission from completion
+====
+On the deferred path the drop hands the storage to deferred return (the release is _submitted_) by the time it returns, without waiting for completion, and the release is _completed_ only when physical return is confirmed, which can occur before or after the drop returns.
+Crediting the binding's buffer back at submission would let the route reissue capacity whose storage the allocator has not yet finished releasing (just as, for a middleware-retained frame, crediting at submission would reissue capacity that the middleware still holds).
+That is why the charge stays in place until confirmation, and why <<case-bl19,BL19>> to <<case-bl21,BL21>> observe the deferred branch twice: once with confirmation withheld and once after it.
+====
+
+.Three frames, three branches
+====
+A route serializes frames through a decode buffer that the binding allocates per frame from a declared allocator.
+
+* *Frame F1, route does not require non-waiting release.*
+The application drops F1.
+The drop frees F1's buffer inline, briefly waiting on the allocator's internal lock inside the declared allocation domain, and returns.
+The route's charge for F1's buffer is gone when the drop returns.
+* *Frame F2, route requires non-waiting release, no evidence that the allocator's free cannot wait.*
+The drop hands F2's buffer to deferred return and returns without freeing it.
+The buffer stays charged until the release service confirms that the free completed; only then is it credited back, once.
+* *Frame F3, same route, evidence that the free is non-waiting.*
+The binding is permitted to free F3's buffer inline before the drop returns.
+If it hands F3's buffer to deferred return instead, the outcome is the same as for F2: charged until confirmed completion, released once.
+
+In each case the drop touches no buffer other than the frame's own, and no frame's buffer is freed twice.
+====
+
+[.rule-id]
+~<<req-ssr-binding-drop-releases-own-once,[req&#126;ssr-binding-drop-releases-own-once&#126;1]>>~
+
+[[req-ssr-binding-drop-releases-own-once]]
+[.specitem,oft-sid="req~ssr-binding-drop-releases-own-once~1",oft-title="The drop releases the storage that the binding allocated for the frame",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class] and xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class from wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[heap class derived from the binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[heap class derived from each provider] and xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[route heap class derivation includes admitted runtime adapters]), the binding *MUST* ensure that the drop releases (on-path before returning or through confirmed deferred return completion, according to the route's release branch (<<req-ssr-binding-drop-release-on-path,on own path>>, <<req-ssr-binding-drop-release-deferred,deferred release>>, <<req-ssr-binding-drop-release-immediate-non-waiting-only,immediate only if non-waiting>>)) the storage that the binding allocated for that frame under that class.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: test (<<case-bl19,BL19>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-releases-own-at-most-once,[req&#126;ssr-binding-drop-releases-own-at-most-once&#126;1]>>~
+
+[[req-ssr-binding-drop-releases-own-at-most-once]]
+[.specitem,oft-sid="req~ssr-binding-drop-releases-own-at-most-once~1",oft-title="The drop releases the storage that the binding allocated for the frame at most once",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class] and xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class from wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[heap class derived from the binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[heap class derived from each provider] and xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[route heap class derivation includes admitted runtime adapters]), the binding *MUST* ensure that the drop releases (on-path or through confirmed deferred return completion, according to the route's release branch (<<req-ssr-binding-drop-release-on-path,on own path>>, <<req-ssr-binding-drop-release-deferred,deferred release>>, <<req-ssr-binding-drop-release-immediate-non-waiting-only,immediate only if non-waiting>>)) the storage that the binding allocated for that frame under that class at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: test (<<case-bl20,BL20>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-releases-only-own,[req&#126;ssr-binding-drop-releases-only-own&#126;1]>>~
+
+[[req-ssr-binding-drop-releases-only-own]]
+[.specitem,oft-sid="req~ssr-binding-drop-releases-only-own~1",oft-title="The drop releases no storage other than what the binding allocated for the frame",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class] and xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class from wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[heap class derived from the binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[heap class derived from each provider] and xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[route heap class derivation includes admitted runtime adapters]), the binding *MUST* ensure that the drop releases (on-path or through confirmed deferred return completion, according to the route's release branch (<<req-ssr-binding-drop-release-on-path,on own path>>, <<req-ssr-binding-drop-release-deferred,deferred release>>, <<req-ssr-binding-drop-release-immediate-non-waiting-only,immediate only if non-waiting>>)) no storage other than the storage that the binding allocated for that frame under that class.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: test (<<case-bl21,BL21>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-release-on-path,[req&#126;ssr-binding-drop-release-on-path&#126;1]>>~
+
+[[req-ssr-binding-drop-release-on-path]]
+[.specitem,oft-sid="req~ssr-binding-drop-release-on-path~1",oft-title="On a route without non-waiting release, the drop releases the binding's allocation on its own path, the one wait it may meet",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class from wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[heap class derived from the binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[heap class derived from each provider], and xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[route heap class derivation includes admitted runtime adapters]) and that does not require non-waiting release (xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release waiting permission]), the binding *MUST* ensure that the drop releases the storage that the binding allocated for that frame under that class on the drop's own path under the binding's declared policy.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: test (<<case-bl22,BL22>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-release-wait-domain-permitted,[req&#126;ssr-binding-drop-release-wait-domain-permitted&#126;1]>>~
+
+[[req-ssr-binding-drop-release-wait-domain-permitted]]
+[.specitem,oft-sid="req~ssr-binding-drop-release-wait-domain-permitted~1",oft-title="On a route without non-waiting release, the drop's release may wait inside the declared allocation domain",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class]) and that does not require non-waiting release (xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release waiting permission]), the binding *MAY* allow the drop's on-path release of that binding-allocated storage to wait inside the allocation domain that the binding's declared policy names.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl23,BL23>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-release-no-other-wait,[req&#126;ssr-binding-drop-release-no-other-wait&#126;1]>>~
+
+[[req-ssr-binding-drop-release-no-other-wait]]
+[.specitem,oft-sid="req~ssr-binding-drop-release-no-other-wait~1",oft-title="On a route without non-waiting release, the drop meets no wait other than releasing that frame's binding-allocated storage inside the declared allocation domain",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class]) and that does not require non-waiting release (xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[ordinary serialized release waiting permission]), the binding *MUST NOT* allow the drop to wait for anything other than the permitted on-path release of the storage that the binding allocated for that frame inside the allocation domain that the binding's declared policy names (<<req-ssr-binding-drop-release-wait-domain-permitted,waiting-route drop allocation-domain wait permission>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: test, review (<<case-bl24,BL24>>, <<case-bl25,BL25>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-release-deferred,[req&#126;ssr-binding-drop-release-deferred&#126;1]>>~
+
+[[req-ssr-binding-drop-release-deferred]]
+[.specitem,oft-sid="req~ssr-binding-drop-release-deferred~1",oft-title="On a route that requires non-waiting release, the drop releases binding-allocated storage through deferred return where immediate release is not established as non-waiting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation (<<sec-scope-ssr-binding-route-heap-class,binding route heap-class requirements>>) and that requires non-waiting release (<<sec-scope-ssr-lifecycle-guarantee-evidence,lifecycle guarantee evidence requirements>>), if the binding has no evidence that immediate release is non-waiting, the binding *MUST* release the storage that it allocated for a frame under that class through the binding's deferred return, as for a retained owner.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: test (<<case-bl26,BL26>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-release-immediate-non-waiting-only,[req&#126;ssr-binding-drop-release-immediate-non-waiting-only&#126;1]>>~
+
+[[req-ssr-binding-drop-release-immediate-non-waiting-only]]
+[.specitem,oft-sid="req~ssr-binding-drop-release-immediate-non-waiting-only~1",oft-title="On a route that requires non-waiting release, the drop releases binding-allocated storage at once only where that release is established as non-waiting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation (<<sec-scope-ssr-binding-route-heap-class,binding route heap-class requirements>>) and that requires non-waiting release (<<sec-scope-ssr-lifecycle-guarantee-evidence,lifecycle guarantee evidence requirements>>), the binding *MUST* ensure that the drop releases the storage that the binding allocated for a frame under that class at once only where it is established that this release cannot wait.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: test (<<case-bl26,BL26>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-releases-nothing-else,[req&#126;ssr-binding-drop-releases-nothing-else&#126;1]>>~
+
+[[req-ssr-binding-drop-releases-nothing-else]]
+[.specitem,oft-sid="req~ssr-binding-drop-releases-nothing-else~1",oft-title="The drop releases no other binding resource",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class] and xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class from wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[heap class derived from the binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[heap class derived from each provider] and xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[route heap class derivation includes admitted runtime adapters]), the binding *MUST* ensure that the drop of a frame releases no binding resource other than the storage that the binding allocated for that frame under that class (<<req-ssr-binding-drop-releases-only-own,drop releases only the binding's frame storage>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl27,BL27>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-revokes-no-retained-owner,[req&#126;ssr-binding-drop-revokes-no-retained-owner&#126;1]>>~
+
+[[req-ssr-binding-drop-revokes-no-retained-owner]]
+[.specitem,oft-sid="req~ssr-binding-drop-revokes-no-retained-owner~1",oft-title="The drop revokes no retained owner",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Routes that admit the binding's allocation.*
+On a serialized route whose declared heap class admits the binding's allocation, the binding *MUST* ensure that the drop of a frame revokes no retained owner.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl27,BL27>>)
+
+[[sec-scope-ssr-binding-route-heap-class]]
+=== Binding route heap-class declaration and adapter derivation requirements
+
+This scope gathers the route heap-class declaration and derivation requirements across wires, bindings, allocation providers, and admitted runtime adapters.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Route heap-class declaration
+| xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[Route heap class] in xref:../../../../../../basics/resources/heap-classes-and-permits.adoc[heap classes and Class 2 permits]
+
+| Derivation from wires, binding and providers
+| xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[Class from wires] through xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[Heap class derived from each provider] in xref:../../../../../../basics/resources/heap-classes-and-permits.adoc[heap classes and Class 2 permits]
+
+| Derivation from runtime adapters
+| xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[Route heap class derivation includes admitted runtime adapters]
+|===
+
+[[sec-scope-ssr-lifecycle-guarantee-evidence]]
+=== Lifecycle guarantee kinds, integrity-level and non-exemption evidence requirements
+
+This scope gathers the platform-neutral stronger resource guarantee kinds, the `up-rust` releaser guarantee classification, and the guarantee requirement and non-exemption evidence rules.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Platform-neutral resource guarantees
+| xref:../../../../../../basics/resources/resource-guarantees.adoc#req-sdk-guarantee-four-kinds[Neutral: the four stronger resource guarantees] through xref:../../../../../../basics/resources/resource-guarantees.adoc#req-sdk-guarantee-no-implicit-coupling[Stronger guarantees couple only when both required]
+
+| Rust overlay releaser classification
+| xref:../../../basics/resources/heap-invariants-and-guarantees.adoc#req-ssr-guarantee-four-kinds-releaser[Rust overlay: four guarantee kinds for releasers]
+
+| Guarantee requirement and non-exemption evidence
+| All requirements in xref:../../../basics/resources/resource-guarantees-required.adoc[when a resource guarantee is required]
+|===
+
+Neutral _Abnormal-termination-free cleanup_ and `up-rust` _Panic-free cleanup_ are the same guarantee, covering abnormal termination and every process end, aborts and non-abort exits included, as xref:README.adoc#guarantee-cleanup-terminology[the cleanup-guarantee terminology mapping] states.
+
+[[sec-bl-frame-drop-verification]]
+== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bl16]]BL16 (Drop)
+| review
+a|
+* Artifact: the binding's drop and transfer paths, lock use and retry loops across every call sequence the element allows.
+* Accept when frame drop does not block (outside the single declared Class 3 allocation-domain wait allowed on a serialized route without non-waiting release), takes no lock that can wait behind other work in binding code (such as a binding mutex serializing drops) or in middleware code (distinguishing an allocator's internal lock inside the declared allocation domain under <<case-bl23,BL23>>), performs no forbidden inline wait on native or heap-free routes, and keeps every retry loop lock-free so that each retry requires an intervening completed state transition by another thread in the same process (never depending on peer data and never counting a spurious weak compare-exchange failure alone as progress).
+* Accept, separately, the per-drop completion claim: lock freedom alone permits starvation of one drop (see the note in <<sec-bl-frame-drop,Frame drop>>), so an individual completion bound for one drop is accepted only where the binding claims a wait-free drop path and the review shows that bound; otherwise the review confirms that each attempt is bounded work and that the number of attempts is bounded only by other threads' completed transitions.
+a|
+* <<req-ssr-binding-frame-drop,Dropping a received frame does not block>>
+* <<req-ssr-binding-drop-no-waiting-lock,Dropping a received frame takes no blocking lock>>
+* <<req-ssr-binding-drop-retry-lock-free,Drop retries are lock-free>>
+* <<req-ssr-binding-drop-retry-bounded,Drop retries bounded by other threads' progress>>
+* <<req-ssr-binding-drop-native-no-inline-wait,Drop and transfer path performs no forbidden wait>>
+
+| [[case-bl17]]BL17 (Drop)
+| test
+a|
+* Setup: run the binding contract suite on reachable routes, recording configuration evidence where deferred return is never triggered.
+* Stimulus: drop received frames under contention; where deferred return is supported, hold a deferred return behind its dependency while dropping other frames and driving binding calls and reports; as a negative control on any compare-exchange retry loop, inject repeated spurious weak compare-exchange failures with no intervening progress by another same-process thread.
+* Expect: no drop blocks (outside an admitted Class 3 waiting-route allocation-domain release), every retry in contention corresponds to completed progress by another same-process thread (the spurious-failure negative control fails the progress check rather than passing as progress), no forbidden inline wait occurs on native or heap-free routes, and binding calls, arrival reports, health reports and unrelated owner returns continue.
+a|
+* <<req-ssr-binding-frame-drop,Dropping a received frame does not block>>
+* <<req-ssr-binding-drop-no-waiting-lock,Dropping a received frame takes no blocking lock>>
+* <<req-ssr-binding-drop-retry-lock-free,Drop retries are lock-free>>
+* <<req-ssr-binding-drop-retry-bounded,Drop retries bounded by other threads' progress>>
+* <<req-ssr-binding-drop-native-no-inline-wait,Drop and transfer path performs no forbidden wait>>
+
+| [[case-bl18]]BL18
+| heap-window
+a|
+* Setup: each target and configuration that the binding's qualification record claims, on reachable native routes and routes whose heap class is none (record configuration evidence for any unsupported route kind). Record live payload backing and permanent infrastructure handles before stimulus.
+* Stimulus: drop received frames and trace heap activity attributable to the binding's own drop and transfer path, separating test harness and separately reported Class 2 middleware activity.
+* Expect: zero heap acquisition or release on the binding's own drop and transfer path, and zero live payload backing or permanent infrastructure freed.
+a|
+* <<req-ssr-binding-drop-native-no-heap,Drop and transfer path acquires no heap memory>>
+* <<req-ssr-binding-drop-native-no-heap-release,Drop and transfer path releases no heap memory>>
+* <<req-ssr-binding-drop-native-keeps-backing,Drop and transfer path never frees live backing>>
+* <<req-ssr-binding-drop-native-keeps-infrastructure,Drop and transfer path never frees permanent infrastructure>>
+
+| [[case-bl19]]BL19
+| test
+a|
+* Fixture S: a serialized route whose declared heap class admits the binding's allocation, with binding allocations recorded per frame (for <<case-bl19,BL19>>–<<case-bl27,BL27>>, record configuration evidence where the binding supports no allocating serialized route).
+Fixture S distinguishes four observation intervals, one per release path:
+** (i) waiting-tolerant on-path: a route that does not require non-waiting release; observe at drop return;
+** (ii) proven immediate: a route that requires non-waiting release, with evidence that immediate release cannot wait, and the binding releasing at once; observe at drop return;
+** (iii) proven but voluntarily deferred (where the binding supports it): the same route and evidence, with the binding choosing deferred return; observe with physical confirmation withheld, then after confirmation;
+** (iv) mandatory deferred: a route that requires non-waiting release without that evidence; observe with physical confirmation withheld, then after confirmation.
+* Stimulus: drop received frames on each supported path; on paths (iii) and (iv), record the transfer to deferred return as a submission, withhold physical confirmation and inspect the charge, then confirm physical return and inspect the final count.
+* Expect: on paths (i) and (ii), each dropped frame's binding-allocated storage is released by drop return; on paths (iii) and (iv), the submission alone releases nothing, the storage stays charged while confirmation is withheld, and it is released on confirmed physical return.
+| <<req-ssr-binding-drop-releases-own-once,Drop releases the binding's frame storage>>
+
+| [[case-bl20]]BL20
+| test
+a|
+* Fixture S (see <<case-bl19,BL19>>), on each of its supported observation intervals (i)–(iv), instrumenting the physical allocator free event separately from any completion acknowledgement or credit-publication step.
+* Stimulus: drop received frames and trace per-frame physical free counts through completion; separately count submissions to deferred return. On paths (iii) and (iv), run two pause points where separable: (a) pause the deferred-return worker *before* executing the physical free, inspect the physical free count and route charge, then resume to completion; (b) where completion acknowledgement or credit publication is a separate step from the physical free, pause *after* the physical free and *before* acknowledgement/publication, inspect the route charge and physical free count, then release acknowledgement.
+* Expect: each frame's binding-allocated storage is physically released at most once on every path. At pause point (a) before execution, physical frees equal `0` and the storage stays charged; upon completion, physical frees equal `1` and never increment again on a later confirmation or retry. At pause point (b) after the single physical free but before acknowledgement/publication, the storage remains charged (no early credit) and releasing acknowledgement never replays or adds a second physical free.
+* Negative control: a fault-injected binding that releases a frame's storage again on confirmation after an inline release fails the check.
+| <<req-ssr-binding-drop-releases-own-at-most-once,Drop releases frame storage at most once>>
+
+| [[case-bl21]]BL21
+| test
+a|
+* Fixture S (see <<case-bl19,BL19>>), on each of its supported observation intervals (i)–(iv), recording all live allocations before dropping.
+* Stimulus: drop individual frames.
+* Expect: through completion of the release (drop return on paths (i) and (ii), confirmed physical return on paths (iii) and (iv)), no storage other than what the binding allocated for that frame is released.
+* Negative control: a fault-injected binding that releases another frame's storage on drop fails the check.
+| <<req-ssr-binding-drop-releases-only-own,Drop releases only the binding's frame storage>>
+
+| [[case-bl22]]BL22
+| test
+a|
+* Setup: Fixture S on a route that does not require non-waiting release (record configuration evidence if unsupported).
+* Stimulus: drop a received frame.
+* Expect: the binding-allocated storage is released on the drop's own path under the binding's declared policy.
+| <<req-ssr-binding-drop-release-on-path,Waiting-route drop releases allocation on own path>>
+
+| [[case-bl23]]BL23
+| review
+a|
+* Artifact: the binding design and declared policy for a serialized route without non-waiting release.
+* Accept when any wait during the on-path release of binding-allocated storage is confined to the allocation domain named in the declared policy (for example, an internal lock inside that declared allocator, even if implemented in the same component; a binding mutex serializing drops remains forbidden under <<case-bl16,BL16 (Drop)>>), or the on-path release does not wait.
+| <<req-ssr-binding-drop-release-wait-domain-permitted,Drop release waiting in its domain permitted>>
+
+| [[case-bl24]]BL24
+| test
+a|
+* Setup: Fixture S on a serialized route without non-waiting release (record configuration evidence if unsupported).
+* Stimulus: fault injection and contention around frame drops.
+* Expect: the drop meets no wait other than the permitted on-path release of that frame's binding-allocated storage inside the declared allocation domain; no wait outside that domain and no unrelated wait inside it.
+| <<req-ssr-binding-drop-release-no-other-wait,Waiting route drop meets only the storage-release wait>>
+
+| [[case-bl25]]BL25
+| review
+a|
+* Artifact: the binding's drop path source.
+* Accept when no wait is reachable on the drop path other than the permitted on-path release of that frame's binding-allocated storage inside the declared allocation domain.
+| <<req-ssr-binding-drop-release-no-other-wait,Waiting route drop meets only the storage-release wait>>
+
+| [[case-bl26]]BL26
+| test
+a|
+* Setup: Fixture S on a route that requires non-waiting release, on observation intervals (ii), (iii) and (iv) of <<case-bl19,BL19>>, recording configuration evidence for any unsupported path.
+* Stimulus: drop received frames on each supported path.
+* Expect (iv, no evidence): the release is transferred to deferred return rather than executed inline, and the storage stays charged until confirmed physical return.
+* Expect (ii, evidence, released at once): the inline release occurs only where the evidence exists, and the charge is credited back by drop return.
+* Expect (iii, evidence, voluntarily deferred): the binding passes; choosing deferred return despite the evidence is compliant, and the charge is credited back only on confirmed physical return, exactly as on path (iv).
+* Negative control: an inline release on a route that requires non-waiting release without the evidence fails the check.
+a|
+* <<req-ssr-binding-drop-release-deferred,Non-waiting route defers unestablished storage release>>
+* <<req-ssr-binding-drop-release-immediate-non-waiting-only,Immediate release only where established as non-waiting>>
+
+| [[case-bl27]]BL27
+| heap-window
+a|
+* Setup: each target and configuration that the binding's qualification record claims, on Fixture S (using <<case-bl19,BL19>>'s immediate vs confirmed-deferred observation interval). Record baseline live binding resources and retained owners before dropping frames.
+* Stimulus: drop received frames and trace heap releases, binding resources and retained-owner handles through completion.
+* Expect: only the frame's declared binding-allocated storage is released; zero other binding resources are released and zero retained owners are revoked.
+a|
+* <<req-ssr-binding-drop-releases-nothing-else,The drop releases no other binding resource>>
+* <<req-ssr-binding-drop-revokes-no-retained-owner,The drop revokes no retained owner>>
+|===
+
+[[sec-pending-cleanup-references]]
+== Pending-cleanup reference catalogue
+
+The pending-cleanup requirements below govern deferred-return admission, service reservation, ownership passing, isolation and exhaustion accounting. The fixed-capacity containment pointer supplies attribution only.
+
+=== Admission, pending charges and stalled cleanup
+
+*Admission condition.*
+Refusal for a missing release service or isolation under this admission gate applies only to a requested non-waiting release over a possibly waiting dependency. A waiting-tolerant route is not refused solely for lacking that service. Independent deferred-return triggers still apply, and every release service used is created at initialization and subject to the isolation rules.
+
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-refused[Refuse non-waiting route without release service]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-isolation-refused[Refuse non-waiting route without cleanup isolation]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-no-release-service-admits-other[Missing release service refuses no waiting-tolerant route]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-refused-element[Element refuses route lacking release service]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-isolation-refused-element[Element refuses route lacking cleanup isolation]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-refused-before-taking-element[Element refuses before taking dependent values]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-no-release-service-admits-other-element[Element refuses no other route for missing service]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-refusal-names-element[Element release-service refusal names the route]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-refused-binding[Binding refuses route lacking release service]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-isolation-refused-binding[Binding refuses route lacking cleanup isolation]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-refused-before-taking-binding[Binding refuses before taking dependent values]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-no-release-service-admits-other-binding[Binding refuses no other route for missing service]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-release-service-refusal-names-binding[Binding release-service refusal names the route]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-charged[Decoded value stays charged until destroyed]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-value-owned[Decoded value stays owned until destroyed]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-not-reported-early[Decoded value not reported released before destruction]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-charged-element[Element keeps unfinished releases charged]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-charged-binding[Binding keeps unfinished deferred releases charged]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-shown-as-pressure[Stalled destruction shows as route capacity pressure]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-charged-element[Element keeps stalled-release holdings charged]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-charged-binding[Binding keeps stalled-release holdings charged]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-pressure-element[Element stalled release shows as capacity pressure]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-not-waiting-drop-element[Element stalled release never shows a waiting drop]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-pressure-binding[Binding stalled release shows as capacity pressure]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-not-waiting-drop-binding[Binding stalled release never shows a waiting drop]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-not-shown-reused-element[Element stalled release never shows owned-slot reuse]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-not-shown-released-early-element[Element stalled release never shows early release]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-not-shown-destroyed-twice-element[Element stalled release never shows double destruction]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-not-shown-reused-binding[Binding stalled release never shows owned-slot reuse]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-not-shown-released-early-binding[Binding stalled release never shows early release]
+* xref:../../runtime/deferred-release-admission.adoc#req-ssr-stall-not-shown-destroyed-twice-binding[Binding stalled release never shows double destruction]
+
+=== Release service, reservation and deadline-free waits
+
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-release-service-created[Element creates release services during initialization]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-release-service-lifetime-element[Element release service runs for process life]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-release-service-repr-fixed-element[Element fixes owner-return representation at setup]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-release-service-created-binding[Binding creates its release service during initialization]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-release-service-lifetime-binding[Binding release service runs for process life]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-release-service-repr-fixed-binding[Binding fixes owner-return representation at setup]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-return-reserved[Element pre-reserves return representation for owner budget]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-return-capacity-reserved-element[Element pre-reserves return capacity for owner budget]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-local-resource-charged-distinctly-element[Element charges retained connections apart from samples]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-local-resource-no-sample-credit-element[Element connections hold no completed sample credit]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-return-reserved-binding[Binding pre-reserves return representation for owner budget]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-return-capacity-reserved-binding[Binding pre-reserves return capacity for owner budget]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-local-resource-charged-distinctly-binding[Binding charges retained connections apart from samples]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-local-resource-no-sample-credit-binding[Binding connections hold no completed sample credit]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-no-heap[Element release-service code acquires no heap memory]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-class2-confined-element[Element confines Class 2 cleanup to permit]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-no-heap-binding[Binding release-service code acquires no heap memory]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-class2-confined-binding[Binding confines Class 2 cleanup to permit]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-autonomous[Element release service progresses autonomously]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-only-handed-element[Element release service performs only handed work]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-autonomous-binding[Binding release service progresses autonomously]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-only-handed-binding[Binding release service performs only handed work]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-work-bounded[Element release-service work bounded per value]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-work-bounded-binding[Binding release-service work bounded per value]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-scoped[Element pending cleanup deadline-free wait permission]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-named-dependency-only-element[Unbounded element cleanup waits on its named dependency]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-isolation-element-traffic[Unbounded element cleanup stays isolated from protected traffic]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-isolation-element-arrival[Unbounded element cleanup stays isolated from arrival]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-isolation-element-health[Unbounded element cleanup stays isolated from health]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-isolation-element-unrelated-returns[Unbounded element cleanup stays isolated from unrelated returns]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-no-unbounded-computation-element[Element release service gets no unbounded computation]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-scoped-binding[Binding pending cleanup deadline-free wait permission]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-named-dependency-only-binding[Unbounded binding cleanup waits on its named dependency]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-isolation-binding-traffic[Unbounded binding cleanup stays isolated from protected traffic]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-isolation-binding-arrival[Unbounded binding cleanup stays isolated from arrival]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-isolation-binding-health[Unbounded binding cleanup stays isolated from health]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-isolation-binding-unrelated-returns[Unbounded binding cleanup stays isolated from unrelated returns]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-no-unbounded-computation-binding[Binding release service gets no unbounded computation]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-no-cross-process[Pending cleanup never waits on cross-process locks]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-no-cross-process-progress-element[Element pending cleanup never waits on other processes]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-no-cross-process-binding[Binding pending cleanup never waits on cross-process locks]
+* xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-no-cross-process-progress-binding[Binding pending cleanup never waits on other processes]
+
+=== Ownership passing, completion credit and no-replay
+
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-ownership-passed-once[The element passes whole ownership to pending cleanup]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-ownership-passed-at-most-once-element[Element passes ownership to cleanup at most once]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-ownership-passed-once-binding[Binding passes whole ownership to pending cleanup]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-ownership-passed-at-most-once-binding[Binding passes ownership to cleanup at most once]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion[Element restores sample charge when release completes]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-at-most-once-element[Element restores sample charge once per release]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-not-restored-early-element[Element restores sample charge only after release completes]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion-binding[Binding restores sample charge when return completes]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-at-most-once-binding[Binding restores sample charge once per return]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-not-restored-early-binding[Binding restores sample charge only after return completes]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-replayed[Element never replays pending release as destruction]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-start-destruction-element[Element never restarts pending release as destruction]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-start-publication-element[Element never restarts pending release as publication]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-steal-destruction-element[Element never steals pending release as destruction]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-steal-publication-element[Element never steals pending release as publication]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-replay-publication-element[Element never replays pending release as publication]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-start-destruction-binding[Binding never restarts pending release as destruction]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-start-publication-binding[Binding never restarts pending release as publication]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-steal-destruction-binding[Binding never steals pending release as destruction]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-steal-publication-binding[Binding never steals pending release as publication]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-replay-destruction-binding[Binding never replays pending release as destruction]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-replay-publication-binding[Binding never replays pending release as publication]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-revoked[Element observer never revokes pending-release owner]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-end-element[Element observer never ends a pending release]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-reuse-element[Element observer never reuses pending-release storage]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-report-complete-element[Element observer never reports pending release complete]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-free-backing-element[Element observer never frees pending-release backing]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-free-infra-element[Element observer never frees pending-release infrastructure]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-revoke-binding[Binding observer never revokes pending-release owner]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-end-binding[Binding observer never ends a pending release]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-reuse-binding[Binding observer never reuses pending-release storage]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-report-complete-binding[Binding observer never reports pending release complete]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-free-backing-binding[Binding observer never frees pending-release backing]
+* xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-free-infra-binding[Binding observer never frees pending-release infrastructure]
+
+[[ref-pending-cleanup-isolation]]
+=== Pending-cleanup isolation
+
+A dedicated worker alone cannot establish isolation. These entries specify what pending cleanup holds no resource for, which bounded paths it never occupies, and the locks and paths across which isolation holds transitively.
+
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated[Element cleanup spares bounded operations]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-caller-recv-element[Element cleanup spares caller receive with capacity]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-caller-send-element[Element cleanup spares caller send with capacity]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-drop-element[Element cleanup spares drops]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-handoff-element[Element cleanup spares release submissions]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-arrival-acct-element[Element cleanup spares arrival accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-deadline-acct-element[Element cleanup spares deadline accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-expiry-acct-element[Element cleanup spares expiry accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-peer-failure-acct-element[Element cleanup spares peer-failure accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-health-obs-element[Element cleanup spares health observation]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-capacity-obs-element[Element cleanup spares capacity observation]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-unrelated-return-element[Element cleanup spares unrelated returns]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-bounded-op-element[Element cleanup never blocks bounded operations]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-caller-recv-element[Element cleanup never blocks caller receive with capacity]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-caller-send-element[Element cleanup never blocks caller send with capacity]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-drop-element[Element cleanup never blocks drops]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-handoff-element[Element cleanup never blocks release submissions]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-arrival-acct-element[Element cleanup never blocks arrival accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-deadline-acct-element[Element cleanup never blocks deadline accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-expiry-acct-element[Element cleanup never blocks expiry accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-peer-failure-acct-element[Element cleanup never blocks peer-failure accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-health-obs-element[Element cleanup never blocks health observation]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-capacity-obs-element[Element cleanup never blocks capacity observation]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-unrelated-return-element[Element cleanup never blocks unrelated returns]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-bounded-op-binding[Binding cleanup spares bounded operations]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-caller-recv-binding[Binding cleanup spares caller receive with capacity]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-caller-send-binding[Binding cleanup spares caller send with capacity]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-drop-binding[Binding cleanup spares drops]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-handoff-binding[Binding cleanup spares release submissions]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-arrival-acct-binding[Binding cleanup spares arrival accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-deadline-acct-binding[Binding cleanup spares deadline accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-expiry-acct-binding[Binding cleanup spares expiry accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-peer-failure-acct-binding[Binding cleanup spares peer-failure accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-health-obs-binding[Binding cleanup spares health observation]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-capacity-obs-binding[Binding cleanup spares capacity observation]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-unrelated-return-binding[Binding cleanup spares unrelated returns]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-bounded-op-binding[Binding cleanup never blocks bounded operations]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-caller-recv-binding[Binding cleanup never blocks caller receive with capacity]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-caller-send-binding[Binding cleanup never blocks caller send with capacity]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-drop-binding[Binding cleanup never blocks drops]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-handoff-binding[Binding cleanup never blocks release submissions]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-arrival-acct-binding[Binding cleanup never blocks arrival accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-deadline-acct-binding[Binding cleanup never blocks deadline accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-expiry-acct-binding[Binding cleanup never blocks expiry accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-peer-failure-acct-binding[Binding cleanup never blocks peer-failure accounting]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-health-obs-binding[Binding cleanup never blocks health observation]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-capacity-obs-binding[Binding cleanup never blocks capacity observation]
+* xref:../../runtime/pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-unrelated-return-binding[Binding cleanup never blocks unrelated returns]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive[Element cleanup isolates allocation domain locks]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-mw-port-lock-element[Element cleanup isolates middleware port lock]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-mw-retire-lock-element[Element cleanup isolates middleware retire lock]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-dispatch-path-element[Element cleanup isolates dispatch path]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-atomic-path-element[Element cleanup isolates atomic path]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-wake-path-element[Element cleanup isolates wake path]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-shared-excl-element[Element cleanup isolates shared exclusion]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-callbacks-element[Element cleanup isolates callbacks]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-alloc-locks-binding[Binding cleanup isolates allocation locks]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-mw-port-lock-binding[Binding cleanup isolates middleware port lock]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-mw-retire-lock-binding[Binding cleanup isolates middleware retire lock]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-dispatch-path-binding[Binding cleanup isolates dispatch path]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-atomic-path-binding[Binding cleanup isolates atomic path]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-wake-path-binding[Binding cleanup isolates wake path]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-shared-excl-binding[Binding cleanup isolates shared exclusion]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-callbacks-binding[Binding cleanup isolates callbacks]
+
+=== Exhaustion, recovery claims and completion counting
+
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-exhaustion-genuine[Unfinished-release exhaustion is genuine route exhaustion]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-exhaustion-no-early-reuse-element[Element unfinished-release exhaustion gets no early reuse]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-exhaustion-no-caller-limit-element[Element unfinished-release exhaustion gets no new caller limit]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-exhaustion-genuine-binding[Binding unfinished-return exhaustion is genuine exhaustion]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-exhaustion-no-early-reuse-binding[Binding unfinished-return exhaustion gets no early reuse]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-exhaustion-no-caller-limit-binding[Binding unfinished-return exhaustion gets no new caller limit]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-exhaustion-fixed-capacity-containment[fixed-capacity containment cross-reference]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-recovery-claim-refused[Element refuses unestablished timed-recovery claim]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-recovery-claim-refusal-named-element[Element names refused timed-recovery claims]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-throughput-claim-refused-element[Element refuses unestablished sustained-throughput claim]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-throughput-claim-refusal-named-element[Element names refused sustained-throughput claims]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-recovery-claim-refused-binding[Binding refuses unestablished timed-recovery claim]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-recovery-claim-refusal-named-binding[Binding names refused timed-recovery claims]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-throughput-claim-refused-binding[Binding refuses unestablished sustained-throughput claim]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-throughput-claim-refusal-named-binding[Binding names refused sustained-throughput claims]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-release-completion-counted[Element counts release when it completes]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-release-completion-counted-at-most-once-element[Element counts each completed release once]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-release-completion-not-counted-early-element[Element never counts release before completion]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-release-completion-counted-binding[Binding counts return when it completes]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-release-completion-counted-at-most-once-binding[Binding counts each completed return once]
+* xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-release-completion-not-counted-early-binding[Binding never counts return before completion]
+
+[[sec-owned-value-release-references]]
+=== Owned-value release and guarantee evidence references
+
+* xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-permitted[Ordinary serialized release waiting permission]
+* xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-owned[Waiting-release values stay owned until destroyed]
+* xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-guarantee-waiting-release-value-charged[Waiting-release values stay charged until destroyed]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-when-required[Direct requests and explicit dependencies (element)]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-integrity-level-not-evidence[Element never treats integrity level as evidence]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-strict-mode-not-evidence[Element never treats strict-mode state as evidence]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-labels-not-evidence[Element rejects labels, platform, component names as evidence]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-integrity-level-no-exemption[Element never exempts routes via integrity level]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-strict-mode-no-exemption[Element never exempts routes via strict-mode state]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-labels-no-exemption[Element rejects labels, platform, component names as exemptions]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-when-required-releaser[Direct requests and explicit dependencies (releasers)]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-integrity-level-not-evidence-releaser[Releasers never treat integrity level as evidence]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-strict-mode-not-evidence-releaser[Releasers never treat strict-mode state as evidence]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-labels-not-evidence-releaser[Releasers reject labels, platform, component names as evidence]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-integrity-level-no-exemption-releaser[Releasers never exempt routes via integrity level]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-strict-mode-no-exemption-releaser[Releasers never exempt routes via strict-mode state]
+* xref:../../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-labels-no-exemption-releaser[Releasers reject labels, platform, component names as exemptions]

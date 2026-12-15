@@ -1,0 +1,1119 @@
+= iceoryx2 sample layout: physical checks and copy routes
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Because a faulty peer controls every byte of a received iceoryx2 sample—including its user header and iceoryx2's own slice length—the binding runs seven fixed-order physical checks using overflow-safe arithmetic before forming any byte range or reading the byte region.
+Those checks combine the sample's control header fields with two independent layout facts: the middleware-supplied byte-region length (on copy routes taken from the element's acquired copy of the iceoryx2 sample header, and compared against the route's trustworthy declared largest-frame limit in check 6 before being relied on) and the sample's mapped byte-region base address (used in check 7 to verify payload start alignment).
+Any sample failing checks 1–7 is refused immediately without allocating or waiting, stays charged until its whole return completes, is counted once by the binding as a refused layout (charging one work unit on pull, with advancement to a queued successor subject to remaining work and genuine owner capacity), and never reaches a wire, an application, or element metadata decoding; when checks 1–7 pass, the binding hands only the verified metadata extent and header payload length to the element for its five-step metadata admission.
+On copy routes, three different sizes are in play, and they come from different places:
+
+* *The enclosing extent* is the extent of the frame that the binding gives as iceoryx2 gives it, before anything is formed from it (xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-extent[copy-route binding supplies frame's enclosing extent]), subject to any pre-acquisition bound of this sample-layout contract (xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-extent-bound[pre-acquisition enclosing-extent bound]). It bounds where the element's capture can read.
+* *The element's private storage* is reserved at setup for the captured header and metadata (xref:../../integrity/copy-route-acquisition.adoc#req-ssr-integrity-copy-acquire-reserved-at-setup[acquisition storage reserved at setup]). It bounds how much the capture can write.
+* *The reported byte-region length* is the count that iceoryx2 records in its own sample header. It is peer input held in shared control data, so it is taken solely from the element's acquired copy (xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-binding-values-from-acquired[admission values come from the acquired copy]): the element's bounded raw capture includes that iceoryx2 sample-header field, the binding uses the captured value when it runs the physical checks, and it relies on that value only after check 6 has compared it with the route's largest frame (<<req-ssr-binding-iceoryx2-region-length-not-relied,region length guard>>).
+
+The order is: the binding gives the enclosing extent and applies its pre-acquisition bound; the element captures the header and metadata as a bounded raw copy within that extent into its own storage, decoding nothing (xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-acquire-after-extent[acquisition only after the enclosing extent]); the binding then evaluates checks 1–7 on the captured copy, including the captured reported length, together with the mapped base, which is not shared control data and which the binding reads itself from its own mapping, separately from the capture.
+The record to be captured has one fixed span and one variable span, and only the fixed span is known before acquisition:
+
+* *Fixed span (known before acquisition):* the `40`-byte frame header carried in the sample's user header (xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-format[iceoryx2 frame header is 40 bytes long]). Its size is a stable layout fact of the service's user-header type, matched when the service is opened at setup. It is not read from shared sample bytes.
+* *Variable span (known only after capture):* the metadata, whose length `m` is a field of the captured header. It is bounded above only by the route's declared metadata limit, which check 6 enforces after capture.
+
+The pre-acquisition bound therefore covers only the fixed span. A sample whose enclosing extent cannot hold the `40`-byte header fails that bound and is refused before any capture (zero bytes acquired).
+A sample whose enclosing extent holds the header, but whose actual acquired byte count falls short of the metadata extent that the captured header declares, passes the pre-acquisition bound and reaches step 3 as a truncated capture.
+The binding then rejects that short record on the element's conveyed acquired byte count (xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-acquired-extent-conveyed[acquired byte count for step 3], xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-binding-short-record-rejected[short acquired record rejected before absent-field reads]). It does so before it interprets any absent field and before any metadata transfer.
+Both refusals take the disposition of a refusal by checks 1–7: the sample is refused immediately under the binding's own cause and counted once as a refused layout, the whole sample is returned and stays charged until that return completes, and on a pull route it consumes one work unit.
+No truncated record is decoded or transferred. <<case-sc29,SC29>> exercises both paths.
+
+On refusal by checks 1–7 the sample stops before decode, admission, delivery or forwarding; only when all seven pass does metadata transfer follow.
+
+Part of xref:README.adoc[iceoryx2 binding requirements].
+
+[[sec-iox2-sample-checks]]
+== Physical checks, refusal handling and copy-route adoption
+
+.Fixed-order physical checks (1–7), refusal disposition and copy-route boundaries
+[cols="2,4,3",options="header"]
+|===
+| Check or stage | Validation rule or binding behavior | Rules
+
+| Checks 1–3: Version, reserved bytes, addressability
+| Run checks 1–7 in strict numbered order, stopping at first failure: (1) version equals `00`; (2) reserved bytes are zero; (3) header numeric fields fit addressable size.
+| <<req-ssr-binding-iceoryx2-frame-checks,fixed check order>>; <<req-ssr-binding-iceoryx2-frame-checks-first-failure,first failure>>; <<req-ssr-binding-iceoryx2-check-version,check 1 version>>; <<req-ssr-binding-iceoryx2-check-reserved,check 2 reserved>>; <<req-ssr-binding-iceoryx2-check-addressable,check 3 addressable>>
+
+| Checks 4–5: Alignment & payload offset
+| (4) Header alignment is nonzero, a power of two, and at least the route's declared payload alignment; (5) payload offset does not overlap the end of metadata.
+| <<req-ssr-binding-iceoryx2-check-alignment-zero,check 4 nonzero>>; <<req-ssr-binding-iceoryx2-check-alignment-pow2,check 4 pow2>>; <<req-ssr-binding-iceoryx2-check-alignment-min,check 4 min align>>; <<req-ssr-binding-iceoryx2-check-payload-offset,check 5 no overlap>>
+
+| Checks 6–7: Limits, bounds & mapped alignment
+| (6) Metadata length and payload length stay within route limits (metadata length also nonzero where the route's selected contract requires metadata), byte-region length stays within route's largest frame (`meta_max + payload_max + align - 1`), `payload_offset + payload_len` does not overflow, and payload end stays within byte region; (7) mapped payload start satisfies header alignment.
+| <<req-ssr-binding-iceoryx2-check-metadata-limit,check 6 meta limit>>; <<req-ssr-binding-iceoryx2-check-payload-limit,check 6 payload limit>>; <<req-ssr-binding-iceoryx2-check-region-largest,check 6 largest frame>>; <<req-ssr-binding-iceoryx2-check-payload-overflow,check 6 overflow>>; <<req-ssr-binding-iceoryx2-check-payload-end,check 6 payload end>>; <<req-ssr-binding-iceoryx2-check-mapped-alignment,check 7 mapped align>>
+
+| Pre-range safety, refusal return & work units
+| Rely on byte-region length only after largest-frame comparison; use overflow-safe arithmetic before forming ranges or reading region bytes; refuse immediately with no allocation or wait; return whole sample while kept charged; count binding refusals once as refused layout (never counting element refusals); count each refused sample as one pull work unit and take the next sample within budget.
+| <<req-ssr-binding-iceoryx2-region-length-not-relied,region length guard>>; <<req-ssr-binding-iceoryx2-checks-overflow-safe,overflow-safe>>; <<req-ssr-binding-iceoryx2-checks-before-range,before ranges>>; <<req-ssr-binding-iceoryx2-no-read-before-checks,no early reads>>; <<req-ssr-binding-iceoryx2-refusal-immediate,immediate>>; <<req-ssr-binding-iceoryx2-refusal-no-allocation,no alloc>>; <<req-ssr-binding-iceoryx2-refusal-no-wait,no wait>>; <<req-ssr-binding-iceoryx2-refused-sample-returned,whole return>>; <<req-ssr-binding-iceoryx2-refused-sample-charged,kept charged>>; <<req-ssr-binding-iceoryx2-layout-refusal-counted,counted>>; <<req-ssr-binding-iceoryx2-layout-refusal-counted-once,counted once>>; <<req-ssr-binding-iceoryx2-layout-refusal-counted-as-layout,refused layout>>; <<req-ssr-binding-iceoryx2-element-refusal-not-counted,no element recount>>; <<req-ssr-binding-iceoryx2-next-sample,next sample>>; <<req-ssr-binding-iceoryx2-refused-sample-one-work-unit,one work unit>>
+
+| Physical refusal non-reach & copy-route isolation
+| Samples refused by checks 1–7 never reach metadata decode, payload decode, any wire, or any application, and never reach the element beyond copy-route bounded raw acquisition within the enclosing extent; on copy routes, checks 1–7 run on the acquired header plus independent middleware length and mapped base, stopping before decode, admission, delivery, or forwarding on refusal while keeping the binding's cause and single count, and continuing to metadata transfer only on pass.
+| <<req-ssr-binding-iceoryx2-refused-no-reach,no element reach>>; <<req-ssr-binding-iceoryx2-refused-no-reach-wire,no wire reach>>; <<req-ssr-binding-iceoryx2-refused-no-reach-application,no app reach>>; <<req-ssr-binding-iceoryx2-copy-no-decode-before-checks,copy no decode>>; <<req-ssr-binding-iceoryx2-copy-no-admit-before-checks,copy no admit>>; <<req-ssr-binding-iceoryx2-copy-no-deliver-before-checks,copy no deliver>>; <<req-ssr-binding-iceoryx2-copy-no-forward-before-checks,copy no forward>>; <<req-ssr-binding-iceoryx2-copy-refusal-cause-kept,copy cause>>; <<req-ssr-binding-iceoryx2-copy-refusal-counted-once,copy count>>; <<req-ssr-binding-iceoryx2-copy-refusal-ends-admission,copy stops>>
+
+| Metadata transfer, shared contracts & element-refusal non-reach
+| Adopt shared transfer, physical-check, non-reach, and copy-route contracts; post-check metadata transfer admits no frame; an element metadata refusal may occur inside the selected wire's metadata decoder (first metadata check), while zero bytes of an element-refused sample ever reach wire payload decoding or an application.
+| <<req-ssr-binding-iceoryx2-adopts-handover,shared transfer>>; <<req-ssr-binding-iceoryx2-adopts-physical-checks,shared checks>>; <<req-ssr-binding-iceoryx2-adopts-refused-no-reach,shared non-reach>>; <<req-ssr-binding-iceoryx2-adopts-copy-route-checks,shared copy checks>>; <<req-ssr-binding-iceoryx2-handover-no-admission,transfer no admit>>; <<req-ssr-binding-iceoryx2-element-refused-no-reach,no payload decode>>; <<req-ssr-binding-iceoryx2-element-refused-no-reach-application,no app delivery>>
+|===
+
+.Boundary case — route largest frame vs per-field limits and pull work bound
+====
+Consider a pull route with metadata limit `64`, payload limit `256`, payload alignment `8`, and per-call work bound `K = 4`.
+Its largest frame is `64 + 256 + (8 - 1) = 327` bytes.
+
+* *Per-field limit inside largest frame:* A sample with metadata length `80` in an `80`-byte region fits inside `327` bytes, yet fails check 6 because `80 > 64` (<<req-ssr-binding-iceoryx2-check-metadata-limit,check 6 meta limit>>).
+* *First-failure precedence:* A sample with version `01` (check 1) and alignment `1` (check 4) is refused at check 1 and counted once under check 1's layout-refusal cause.
+* *Pull work bound:* With ample route-budget and `H` credit (and no pending return holding the last credit of either), three refused samples followed by one valid sample deliver the valid sample inside the same call (3 + 1 = 4 ≤ `K`); four consecutive refused samples consume all `K = 4` units and return without peeking at a fifth sample (<<req-ssr-binding-iceoryx2-refused-sample-one-work-unit,one work unit>>).
+* *Owner capacity premise:* With `H = 1` and `K = 4`, one refused sample whose return is still pending consumes `1` work unit and holds the only `H` credit. Even though three work units remain (`4 - 1 = 3`), the binding makes no second acquisition until that capacity returns, so the valid sample is not delivered in this call and—on iceoryx2's selected return realization—the blocked second acquisition triggers the dedicated genuine-`H`-exhaustion refusal outcome (a `UCode` error rather than a fabricated empty result, distinct from the already-exhausted-at-entry control in <<activation-and-arrival-reporting.adoc#case-ei5,EI5>>; <<activation-and-arrival-reporting.adoc#req-ssr-binding-iceoryx2-genuine-h-exhaustion-refused,genuine H exhaustion is refused separately>>).
+====
+
+=== Fixed-order physical checks (1–7)
+
+On this page, "the seven physical checks" means checks 1 to 7 in the fixed order of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, whose individual rules are indexed in <<sample-layout-slots.adoc#sec-scope-ssr-iceoryx2-frame-checks,iceoryx2 receive frame and mapped-alignment checks>>.
+Items below link that ordering rule once instead of repeating that index.
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-frame-checks,[req&#126;ssr-binding-iceoryx2-frame-checks&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-frame-checks]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-frame-checks~1",oft-title="On iceoryx2, a received sample is checked in a fixed order",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* make its seven checks of a received sample in their fixed numbered order 1 through 7 (<<req-ssr-binding-iceoryx2-check-version,Check 1 refuses header version other than 00>>, <<req-ssr-binding-iceoryx2-check-reserved,Check 2 refuses non-zero reserved header byte>>, <<req-ssr-binding-iceoryx2-check-addressable,Check 3 refuses header numbers exceeding addressable size>>, <<req-ssr-binding-iceoryx2-check-alignment-zero,Check 4 refuses zero header alignment>>, <<req-ssr-binding-iceoryx2-check-alignment-pow2,Check 4 refuses non-power-of-two header alignment>>, <<req-ssr-binding-iceoryx2-check-alignment-min,Check 4 refuses alignment below route payload alignment>>, <<req-ssr-binding-iceoryx2-check-payload-offset,Check 5 refuses payload overlapping metadata end>>, <<req-ssr-binding-iceoryx2-check-metadata-limit,Check 6 refuses metadata exceeding route limit>>, <<req-ssr-binding-iceoryx2-check-payload-limit,Check 6 refuses payload exceeding route limit>>, <<req-ssr-binding-iceoryx2-check-region-largest,Check 6 refuses byte region exceeding largest frame>>, <<req-ssr-binding-iceoryx2-check-payload-overflow,Check 6 refuses overflowing payload offset and length>>, <<req-ssr-binding-iceoryx2-check-payload-end,Check 6 refuses payload extending past byte region>>, and <<req-ssr-binding-iceoryx2-check-mapped-alignment,Check 7 refuses misaligned payload starting byte>>).
+Refusal at the first check that fails is stated in <<req-ssr-binding-iceoryx2-frame-checks-first-failure,Received sample refused at first failed check>>. The element's metadata checks 1–5 follow the seven physical checks (<<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-admission,Element admits frame metadata once in fixed order>>): in metadata check 1 the element first asks the selected wire to decode the metadata, and decode failure ends admission. On this page, "checks 1–7" without qualification always means the physical checks, and element checks are always written as "metadata check _n_".
+
+*The byte region's length, and a route's largest frame.*
+A route's _largest frame_ is the length of the byte region that the route's longest frame needs: its declared limit for metadata, plus its declared limit for a payload, plus one less than its declared payload alignment.
+When the byte region's length may be relied on is stated in <<req-ssr-binding-iceoryx2-region-length-not-relied,Byte-region length used only after largest-frame comparison>>.
+
+*Before any of it is used.*
+The arithmetic of the physical checks, and what is read before they pass, are bound by <<req-ssr-binding-iceoryx2-checks-overflow-safe,overflow-safe header arithmetic>>, <<req-ssr-binding-iceoryx2-checks-before-range,checks before forming header ranges>> and <<req-ssr-binding-iceoryx2-no-read-before-checks,region reads after physical checks>>.
+These checks stand beside the binding's duty to keep a held frame at an address with the route's alignment (xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-aligned[held frame storage is route-aligned]).
+
+*What a refusal becomes.*
+What a refusal becomes is stated in all requirements on this page except <<req-ssr-binding-iceoryx2-frame-checks,fixed physical check order>> through <<req-ssr-binding-iceoryx2-no-read-before-checks,no early region reads>> and <<req-ssr-binding-iceoryx2-refused-sample-one-work-unit,refused sample pull work unit>> (which is reached via <<req-ssr-binding-iceoryx2-next-sample,next sample after refusal>>).
+
+The element first asks the selected wire to decode the metadata. Decode failure ends admission. In full sequence: after checks 1–7 pass, the iceoryx2 binding hands on only the metadata's extent and header payload length (<<req-ssr-binding-iceoryx2-adopts-handover,binding adopts shared metadata transfer contract>>), without knowing whether the metadata will decode; the element then asks the selected wire to decode the metadata as the first step of its admission (metadata check 1, <<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-admission,element admits frame metadata once in fixed order>>), and may refuse the sample; such a refused sample is transferred and returned once (<<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-refused-transferred,element-refused sample transferred once and kept charged>>), and the binding does not increment its own refusal counter for it (<<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-refused-no-recount,binding never recounts an element-refused frame>>).
+That a refusal causes no panic is stated in xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-no-panic[binding code never panics on peer input].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc1,SC1>>, <<case-sc2,SC2>>, <<case-sc3,SC3>>, <<case-sc4,SC4>>, <<case-sc5,SC5>>)
+
+*Rationale.*
+A peer writes the whole sample, header included (xref:../../peers/faulty-peer-model.adoc#req-ssr-peer-fault-model[the requirements hold against a faulty peer]), so every length in it is input that is checked against a bound that the binding holds before it is trusted as a bound.
+The binding checks the header before it reads the byte region, so that no range is formed from a field that has not passed; on the copy route, only the element's raw acquisition of the header and the metadata comes before that check, and it decodes nothing (_The copy route_, below).
+The byte region's length is input from the peer as well: iceoryx2 writes it into its own header of the sample at the sender's transmit slot (source: the code of iceoryx2, release 0.9.3, https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/publisher.rs#L848-L854[`+iceoryx2/src/port/publisher.rs+`, lines 848 to 854], where a transmit slot writes that header), and a receiver takes it from there (source: the code of iceoryx2, release 0.9.3, https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/subscriber.rs#L462-L484[`+iceoryx2/src/port/subscriber.rs+`, lines 462 to 484], where a received sample takes its length).
+The receive path uses that count as the length of a raw slice pointer without checking it against a bound, and access to the sample's payload then makes a slice reference from that pointer without a further check (source: the code of iceoryx2, release 0.9.3, https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/sample.rs#L93-L124[`+iceoryx2/src/sample.rs+`, lines 93 to 124], where a received sample's payload is accessed; https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/raw_sample.rs#L66-L71[`+iceoryx2/src/raw_sample.rs+`, lines 66 to 71], where the stored pointer becomes a reference).
+So the receiving route's largest frame, which the route declares, is what bounds it.
+
+_Two limits and an alignment._
+The bound on the byte region admits a frame of the route's largest size, so a frame can stay within it while its metadata or its payload exceeds the limit that the route declares for it; each length is therefore compared with its own limit as well.
+The route's readers need the payload at the route's declared alignment, so a header that gives a smaller one is refused.
+
+_The copy route._
+Where a writer is below the reader's level, the element acquires the header and the metadata before the binding's checks, so that every check reads one stable copy.
+The acquisition is a raw copy that hands on no frame, so a refused sample still keeps the binding's cause and count, and its metadata is never decoded.
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-frame-checks-first-failure,[req&#126;ssr-binding-iceoryx2-frame-checks-first-failure&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-frame-checks-first-failure]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-frame-checks-first-failure~1",oft-title="On iceoryx2, a received sample is refused at the first of the binding's seven checks that it fails",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* refuse a received sample at the first of its seven checks (<<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>) that the sample fails.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc2,SC2>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-version,[req&#126;ssr-binding-iceoryx2-check-version&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-version]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-version~1",oft-title="On iceoryx2, check 1 refuses a received sample whose header version is not `00`",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 1 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample whose header's version is not `00`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc1,SC1>>, <<case-sc5,SC5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-reserved,[req&#126;ssr-binding-iceoryx2-check-reserved&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-reserved]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-reserved~1",oft-title="On iceoryx2, check 2 refuses a received sample with a non-zero reserved header byte",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 2 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample where one of its header's reserved bytes is not `00`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc1,SC1>>, <<case-sc5,SC5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-addressable,[req&#126;ssr-binding-iceoryx2-check-addressable&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-addressable]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-addressable~1",oft-title="On iceoryx2, check 3 refuses a received sample with a header number exceeding the largest addressable size",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 3 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample where one of the four numbers of its header is greater than the largest size that the binding can address.
+The largest size that the binding can address is the largest value of the target's `usize` (`usize::MAX`); check 3 is therefore the lossless conversion of each 8-byte unsigned header field to `usize`, while slice and range validity are checks 5 and 6. On the 64-bit target ABI that the profile requires (<<profile-identity.adoc#req-ssr-binding-iceoryx2-profile,definition: iceoryx2 binding release-specific profile scope>>), `usize::MAX` equals the largest 8-byte field value, so no received value fails check 3 there and its failing branch is shown by a range proof rather than a stimulus.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc1,SC1>>, <<case-sc5,SC5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-alignment-zero,[req&#126;ssr-binding-iceoryx2-check-alignment-zero&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-alignment-zero]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-alignment-zero~1",oft-title="On iceoryx2, check 4 refuses a received sample whose header alignment is zero",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 4 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample whose header alignment is zero.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc1,SC1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-alignment-pow2,[req&#126;ssr-binding-iceoryx2-check-alignment-pow2&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-alignment-pow2]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-alignment-pow2~1",oft-title="On iceoryx2, check 4 refuses a received sample whose header alignment is not a power of two",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 4 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample whose header alignment is not a power of two.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc1,SC1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-alignment-min,[req&#126;ssr-binding-iceoryx2-check-alignment-min&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-alignment-min]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-alignment-min~1",oft-title="On iceoryx2, check 4 refuses a received sample whose header alignment is less than the route's declared payload alignment",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 4 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample whose header alignment is less than the receiving route's declared payload alignment.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc1,SC1>>, <<case-sc4,SC4>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-payload-offset,[req&#126;ssr-binding-iceoryx2-check-payload-offset&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-payload-offset]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-payload-offset~1",oft-title="On iceoryx2, check 5 refuses a received sample whose payload offset is before the end of its metadata",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 5 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample whose payload's offset is before the end of its metadata, which ends at the metadata length that its header gives.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc1,SC1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-metadata-limit,[req&#126;ssr-binding-iceoryx2-check-metadata-limit&#126;2]>>~
+
+[[req-ssr-binding-iceoryx2-check-metadata-limit]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-metadata-limit~2",oft-title="On iceoryx2, check 6 refuses a received sample whose metadata length is outside the route's admissible metadata-length range",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 6 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample whose metadata length is outside the receiving route's admissible metadata-length range, also where its byte region is within the receiving route's largest frame.
+That range has an upper bound equal to the receiving route's declared limit for metadata. Its lower bound is `1` where the route's selected contract requires metadata and `0` otherwise, matching the route-limits condition of the valid received envelope (xref:../../../../../../up-l1/bindings/iceoryx2.adoc#def-up-transport-iceoryx2-receive-envelope[valid received iceoryx2 envelope]).
+A zero metadata length on a route that requires metadata is therefore refused here, before any metadata transfer, even when every other physical check passes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc1,SC1>>, <<case-sc3,SC3>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-payload-limit,[req&#126;ssr-binding-iceoryx2-check-payload-limit&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-payload-limit]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-payload-limit~1",oft-title="On iceoryx2, check 6 refuses a received sample whose payload length exceeds the route's declared payload limit",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 6 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample whose payload length is greater than the receiving route's declared limit for a payload, also where its byte region is within the receiving route's largest frame.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc1,SC1>>, <<case-sc3,SC3>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-region-largest,[req&#126;ssr-binding-iceoryx2-check-region-largest&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-region-largest]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-region-largest~1",oft-title="On iceoryx2, check 6 refuses a received sample whose byte region is longer than the route's largest frame",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 6 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample whose byte region is longer than the receiving route's largest frame (the route's declared limit for metadata, plus its declared limit for a payload, plus one less than its declared payload alignment).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc1,SC1>>, <<case-sc5,SC5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-payload-overflow,[req&#126;ssr-binding-iceoryx2-check-payload-overflow&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-payload-overflow]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-payload-overflow~1",oft-title="On iceoryx2, check 6 refuses a received sample whose payload offset plus payload length overflows",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 6 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample where its payload's offset plus its payload's length overflows.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc1,SC1>>, <<case-sc5,SC5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-payload-end,[req&#126;ssr-binding-iceoryx2-check-payload-end&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-payload-end]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-payload-end~1",oft-title="On iceoryx2, check 6 refuses a received sample whose payload offset plus payload length ends past the byte region",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 6 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample where its payload's offset plus its payload's length ends past the end of its byte region.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc1,SC1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-check-mapped-alignment,[req&#126;ssr-binding-iceoryx2-check-mapped-alignment&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-check-mapped-alignment]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-check-mapped-alignment~1",oft-title="On iceoryx2, check 7 refuses a received sample whose payload first byte is not aligned to the header alignment",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+As check 7 of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>, the iceoryx2 binding *MUST* refuse a received sample whose payload's first byte is not at an address, where the binding maps the sample, that is a multiple of the alignment that its header gives.
+The address checked is the computed mapped start address of the payload (the mapped base of the byte region plus the header's payload offset), whether or not a byte exists there: for an absent or present-empty payload of length zero, including one whose offset equals the end of the byte region, the same computed address is checked and nothing is dereferenced.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc1,SC1>>)
+
+*Rationale.*
+Zero is a multiple of every permitted alignment, so the divisibility test alone would pass a null start, whereas the envelope also requires that computed start to be non-null (xref:../../../../../../up-l1/bindings/iceoryx2.adoc#def-up-transport-iceoryx2-receive-envelope[valid received iceoryx2 envelope], aligned payload start). On iceoryx2 that property follows from an invariant rather than from an extra runtime test or logging: the mapped base of a live mapping is non-null, the byte-region end `base + region length` is representable without wrapping inside that live mapping, and check 6 bounds the payload offset `o` within `[0, region length]` (including the one-past zero-length end-of-region case where `o` equals the region length). Consequently the checked sum `base + o` lies in the non-wrapping closed range `[base, base + region length]` and cannot contain the null address. Verification evidence for <<case-sc1,SC1>> establishes this invariant without adding logging or a new runtime check.
+
+=== Pre-range safety, refusal disposition and pull work units
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-region-length-not-relied,[req&#126;ssr-binding-iceoryx2-region-length-not-relied&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-region-length-not-relied]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-region-length-not-relied~1",oft-title="On iceoryx2, the binding relies on a sample's byte-region length only after comparing it with the receiving route's largest frame",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*The byte region's length, and a route's largest frame.*
+The byte region's length is the one that iceoryx2 gives for the sample, and the iceoryx2 binding *MUST NOT* rely on it until check 6 has compared it with the receiving route's largest frame (<<req-ssr-binding-iceoryx2-check-region-largest,check 6: byte region within the largest frame>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection (<<case-sc5,SC5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-checks-overflow-safe,[req&#126;ssr-binding-iceoryx2-checks-overflow-safe&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-checks-overflow-safe]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-checks-overflow-safe~1",oft-title="On iceoryx2, the binding makes its seven checks with arithmetic that cannot overflow",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Before any of it is used.*
+Each of <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>> that the iceoryx2 binding makes *MUST* be made with arithmetic that cannot overflow.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: fault-injection, review (<<case-sc5,SC5>>, <<case-sc6,SC6>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-checks-before-range,[req&#126;ssr-binding-iceoryx2-checks-before-range&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-checks-before-range]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-checks-before-range~1",oft-title="On iceoryx2, the binding makes its seven checks before it forms any range from the header",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Before any of it is used.*
+Each of <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>> that the iceoryx2 binding makes *MUST* come before it forms any range from the header.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sc6,SC6>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-sample-range-before-use[Sample bounds before use]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-no-read-before-checks,[req&#126;ssr-binding-iceoryx2-no-read-before-checks&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-no-read-before-checks]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-no-read-before-checks~1",oft-title="On iceoryx2, the binding reads no byte of a sample's byte region before its seven checks pass",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Before any of it is used.*
+The iceoryx2 binding *MUST* read no byte of a received sample's byte region before <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>> pass.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sc7,SC7>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-sample-range-before-use[Sample bounds before use]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-refusal-immediate,[req&#126;ssr-binding-iceoryx2-refusal-immediate&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-refusal-immediate]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-refusal-immediate~1",oft-title="On iceoryx2, the refusal decision for a refused sample completes immediately",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a sample that one of <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>> refuses, or whose frame the element refuses in its admission of the metadata (<<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-admission,Element admits frame metadata once in fixed order>>), the iceoryx2 binding *MUST* complete the refusal decision immediately.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc8,SC8>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-refusal-no-allocation,[req&#126;ssr-binding-iceoryx2-refusal-no-allocation&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-refusal-no-allocation]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-refusal-no-allocation~1",oft-title="On iceoryx2, each refusal decision for a refused sample is completed without allocating",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a sample that one of <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>> refuses, or whose frame the element refuses in its admission of the metadata (<<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-admission,Element admits frame metadata once in fixed order>>), the iceoryx2 binding *MUST* ensure that each refusal decision that it completes for such a sample is completed without allocating.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc8,SC8>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-refusal-no-wait,[req&#126;ssr-binding-iceoryx2-refusal-no-wait&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-refusal-no-wait]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-refusal-no-wait~1",oft-title="On iceoryx2, each refusal decision for a refused sample is completed without waiting",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a sample that one of <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>> refuses, or whose frame the element refuses in its admission of the metadata (<<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-admission,Element admits frame metadata once in fixed order>>), the iceoryx2 binding *MUST* ensure that each refusal decision that it completes for such a sample is completed without waiting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc8,SC8>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-refused-sample-returned,[req&#126;ssr-binding-iceoryx2-refused-sample-returned&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-refused-sample-returned]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-refused-sample-returned~1",oft-title="On iceoryx2, the whole refused sample is returned inline or handed to its reserved return",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a sample that any physical check in <<req-ssr-binding-iceoryx2-frame-checks,fixed receive-check order>> refuses, or whose frame the element refuses in its admission of the metadata, the iceoryx2 binding *MUST* return the whole sample to iceoryx2 inline if non-waiting or hand the whole sample immediately into its already pre-reserved return representation under the return items listed below.
+
+Physical check requirements:
+
+* <<sample-layout-slots.adoc#sec-scope-ssr-iceoryx2-frame-checks,iceoryx2 receive frame and mapped-alignment checks>>
+
+Element metadata admission: <<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-admission,Element admits frame metadata once in fixed order>>.
+
+Pre-reserved return representation items:
+
+* xref:../lifecycle/README.adoc#sec-scope-ssr-binding-prereserved-return[binding pre-reserved return and charge requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc9,SC9>>, <<case-sc29,SC29>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-refusal-owner-return[Whole owner return on pre-lease refusal]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-refused-sample-charged,[req&#126;ssr-binding-iceoryx2-refused-sample-charged&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-refused-sample-charged]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-refused-sample-charged~1",oft-title="On iceoryx2, a refused sample stays charged until its return to iceoryx2 completes",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a sample that one of <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>> refuses, or whose frame the element refuses in its admission of the metadata (<<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-admission,Element admits frame metadata once in fixed order>>), the iceoryx2 binding *MUST* keep the refused sample charged until actual return to iceoryx2 completes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-scp1,SCP1>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-metadata-charged[Refused sample charges through physical return]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-layout-refusal-counted,[req&#126;ssr-binding-iceoryx2-layout-refusal-counted&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-layout-refusal-counted]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-layout-refusal-counted~1",oft-title="On iceoryx2, a refusal by one of the binding's seven checks is counted",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* count each refusal by one of <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc11,SC11>>, <<case-sc2,SC2>>, <<case-sc5,SC5>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-layout-refusal-counted-once,[req&#126;ssr-binding-iceoryx2-layout-refusal-counted-once&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-layout-refusal-counted-once]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-layout-refusal-counted-once~1",oft-title="On iceoryx2, a refusal by one of the binding's seven checks is counted at most once",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* count each refusal by one of <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>> at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc12,SC12>>, <<case-sc13,SC13>>, <<case-sc14,SC14>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-layout-refusal-counted-as-layout,[req&#126;ssr-binding-iceoryx2-layout-refusal-counted-as-layout&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-layout-refusal-counted-as-layout]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-layout-refusal-counted-as-layout~1",oft-title="On iceoryx2, a refusal by one of the binding's seven checks is counted as a refused layout",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+Each count that the iceoryx2 binding makes of a refusal by one of <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>> *MUST* be a count of a refused layout.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc15,SC15>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-element-refusal-not-counted,[req&#126;ssr-binding-iceoryx2-element-refusal-not-counted&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-element-refusal-not-counted]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-element-refusal-not-counted~1",oft-title="On iceoryx2, the binding does not increment its own refusal counter for a sample whose frame the element refuses",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST NOT* increment its own refusal counter for a sample whose frame the element refuses.
+That prohibition applies solely to refusal-cause counting: it leaves intact the binding's pull-route work-unit charge (<<req-ssr-binding-iceoryx2-refused-sample-one-work-unit,Refused sample counts as one pull work unit>>) and retained sample-budget charges until actual return completes (<<req-ssr-binding-iceoryx2-refused-sample-charged,Refused sample stays charged until return completes>>).
+Refusal accounting for that frame belongs strictly to the element under <<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-admission,Element admits frame metadata once in fixed order>> and xref:../storage/metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-refusal-accounted[metadata refusals are returned or counted once]: unconditional single counting on pull routes and on metadata check 3 (`+payload_presence_extent_mismatch+`), and either an error return or a single count on non-pull metadata checks 1, 2, 4, and 5.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sc16,SC16>>, <<case-sc17,SC17>>, <<case-sc18,SC18>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-next-sample,[req&#126;ssr-binding-iceoryx2-next-sample&#126;2]>>~
+
+[[req-ssr-binding-iceoryx2-next-sample]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-next-sample~2",oft-title="On iceoryx2, after a refused sample the binding takes the next sample within the receive call's allowed work",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+Within a pull receive call, after either refuser (the binding through <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>>, or the element through its metadata admission) refuses a sample, the iceoryx2 binding *MUST* take the next sample when a sample is queued, the call's allowed work has a unit left, and genuine owner capacity remains to acquire it (xref:../lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-receive-per-call-bound[pull receive call yields at most its bound], xref:../lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-receive-progress[pull receive makes progress while traffic remains]).
+That each refused sample counts as one unit of that work is stated in <<req-ssr-binding-iceoryx2-refused-sample-one-work-unit,Refused sample counts as one pull work unit>>.
+
+The call's result then follows the ordinary pull contract (xref:../lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-receive-ordinary-result[pull receive returns ordinary results, never fabricated]): while queued traffic, work and genuine owner capacity all remain, the call returns its ordinary result and never a fabricated busy, empty or error result; when the work bound is used up, the call returns within its bound; and while a refused sample whose return is still pending holds the last `H` credit, no owner capacity remains, so the binding makes no second acquisition until that capacity returns and the call reports genuine exhaustion as <<activation-and-arrival-reporting.adoc#req-ssr-binding-iceoryx2-genuine-h-exhaustion-refused,genuine H exhaustion is refused separately>> states.
+
+The work bound is checked before any further acquisition is attempted. So where the work bound is used up while a pending refused return also holds the last `H` credit (for example `K = 1`, `H = 1`, a refused sample whose return is pending, and a valid successor still queued), the pass ends on the work bound. No second acquisition is attempted, the genuine-`H`-exhaustion refusal is not reached, and the call returns its ordinary bounded result (the empty outcome on a single-outcome API, or `0` frames on a batched API, with no error). The successor stays queued for a later call.
+That ordering holds on iceoryx2's selected per-cell return realization and on any admissible alternative alike. The dedicated genuine-`H`-exhaustion error result is specific to the selected realization and is reached only when a work unit remains, as in the `K = 2`, `H = 1` control of <<case-sc8,SC8>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc8,SC8>>, <<case-sc5,SC5>>, <<case-sc19,SC19>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-refused-sample-one-work-unit,[req&#126;ssr-binding-iceoryx2-refused-sample-one-work-unit&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-refused-sample-one-work-unit]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-refused-sample-one-work-unit~1",oft-title="On iceoryx2, the binding counts each refused sample as one unit of the pull receive call's allowed work",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On a pull receive route, the iceoryx2 binding *MUST* count each refused sample, whether refused by one of the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> or by the element, as one unit of the work that the pull receive call is allowed (xref:../lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-receive-per-call-bound[pull receive call yields at most its bound]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-sc19,SC19>>, <<case-sc20,SC20>>, <<case-sc29,SC29>>)
+
+=== Non-reach, copy-route isolation and shared contract adoption
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-refused-no-reach,[req&#126;ssr-binding-iceoryx2-refused-no-reach&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-refused-no-reach]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-refused-no-reach~1",oft-title="On iceoryx2, no part of a sample that the binding's checks refuse reaches the element, except the copy route's raw acquisition",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST NOT* let any part of a sample that one of the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> refuses reach the element.
+On a receive route that takes the copy route, one thing is excepted from that rule: the element's bounded raw acquisition of the sample's header and metadata within the frame's extent into storage of its own, before the physical checks, as xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-extent[copy-route binding supplies frame's enclosing extent], xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-binding-checks[copy route runs binding physical checks], xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-binding-shared-contract[shared-procedure copy binding follows shared physical contract], xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-binding-own-contract[non-shared copy binding applies own physical contract], xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-stops-on-refusal[refused copy-route frame skips metadata decoding] and xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-metadata[copy route admits metadata before payload bounds], "Admission on the copy route"; xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-no-reread-element[element never rereads acquired shared metadata] and xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-no-decision-element[element makes no post-acquisition shared-memory decisions], xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-no-reread-binding[Zero-Copy binding never rereads acquired shared metadata] and xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-no-decision-binding[Zero-Copy binding makes no post-acquisition shared decisions] state.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sc21,SC21>>, <<case-sc22,SC22>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-refused-no-reach-wire,[req&#126;ssr-binding-iceoryx2-refused-no-reach-wire&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-refused-no-reach-wire]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-refused-no-reach-wire~1",oft-title="On iceoryx2, no part of a sample that the binding's checks refuse reaches a wire",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST NOT* let any part of a sample that one of the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> refuses reach a wire.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc21,SC21>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-refused-sample-isolation[Downstream exclusion after final refusal]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-refused-no-reach-application,[req&#126;ssr-binding-iceoryx2-refused-no-reach-application&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-refused-no-reach-application]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-refused-no-reach-application~1",oft-title="On iceoryx2, no part of a sample that the binding's checks refuse reaches an application",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST NOT* let any part of a sample that one of the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> refuses reach an application.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc21,SC21>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-copy-no-decode-before-checks,[req&#126;ssr-binding-iceoryx2-copy-no-decode-before-checks&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-copy-no-decode-before-checks]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-copy-no-decode-before-checks~1",oft-title="On iceoryx2's copy route, nothing of the acquired sample is decoded before the binding's seven checks pass",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On a receive route that takes the copy route, the iceoryx2 binding *MUST* ensure that nothing of the acquired sample is decoded before the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> have passed on the acquired header.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sc21,SC21>>, <<case-sc22,SC22>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-copy-envelope-gate[Physical checks before copy admission]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-copy-no-admit-before-checks,[req&#126;ssr-binding-iceoryx2-copy-no-admit-before-checks&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-copy-no-admit-before-checks]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-copy-no-admit-before-checks~1",oft-title="On iceoryx2's copy route, nothing of the acquired sample is admitted before the binding's seven checks pass",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On a receive route that takes the copy route, the iceoryx2 binding *MUST* ensure that nothing of the acquired sample is admitted before the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> have passed on the acquired header.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sc21,SC21>>, <<case-sc22,SC22>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-copy-envelope-gate[Physical checks before copy admission]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-copy-no-deliver-before-checks,[req&#126;ssr-binding-iceoryx2-copy-no-deliver-before-checks&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-copy-no-deliver-before-checks]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-copy-no-deliver-before-checks~1",oft-title="On iceoryx2's copy route, nothing of the acquired sample is delivered before the binding's seven checks pass",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On a receive route that takes the copy route, the iceoryx2 binding *MUST* ensure that nothing of the acquired sample is delivered before the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> have passed on the acquired header.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sc21,SC21>>, <<case-sc22,SC22>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-copy-no-forward-before-checks,[req&#126;ssr-binding-iceoryx2-copy-no-forward-before-checks&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-copy-no-forward-before-checks]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-copy-no-forward-before-checks~1",oft-title="On iceoryx2's copy route, nothing of the acquired sample is forwarded before the binding's seven checks pass",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On a receive route that takes the copy route, the iceoryx2 binding *MUST* ensure that nothing of the acquired sample is forwarded before the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> have passed on the acquired header.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sc21,SC21>>, <<case-sc22,SC22>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-refused-sample-isolation[Downstream exclusion after final refusal] (physical refusal on copy routes)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-copy-refusal-cause-kept,[req&#126;ssr-binding-iceoryx2-copy-refusal-cause-kept&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-copy-refusal-cause-kept]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-copy-refusal-cause-kept~1",oft-title="On iceoryx2's copy route, a refusal by one of the binding's seven checks keeps its cause",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On a receive route that takes the copy route, when one of the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> refuses a sample on its acquired header, the iceoryx2 binding *MUST* keep that check's refusal cause.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc21,SC21>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-copy-refusal-counted-once,[req&#126;ssr-binding-iceoryx2-copy-refusal-counted-once&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-copy-refusal-counted-once]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-copy-refusal-counted-once~1",oft-title="On iceoryx2's copy route, a refusal by one of the binding's seven checks keeps its one count",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On a receive route that takes the copy route, when one of the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> refuses a sample on its acquired header, the iceoryx2 binding *MUST* keep its one count for that refusal.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc21,SC21>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-copy-refusal-ends-admission,[req&#126;ssr-binding-iceoryx2-copy-refusal-ends-admission&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-copy-refusal-ends-admission]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-copy-refusal-ends-admission~1",oft-title="On iceoryx2's copy route, a refusal by one of the binding's seven checks ends the sample's admission before metadata decoding",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On a receive route that takes the copy route, when one of the physical checks of <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>> refuses a sample on its acquired header, the iceoryx2 binding *MUST* end the sample's admission before its metadata is decoded (xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-stops-on-refusal[refused copy-route frame skips metadata decoding]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc21,SC21>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-copy-envelope-gate[Physical checks before copy admission]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-adopts-handover,[req&#126;ssr-binding-iceoryx2-adopts-handover&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-adopts-handover]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-adopts-handover~1",oft-title="On iceoryx2, once its checks pass, the binding adopts the shared metadata transfer contract and hands on only the metadata's extent and the payload length",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+Once all physical checks in <<req-ssr-binding-iceoryx2-frame-checks,fixed receive-check order>> have passed, the iceoryx2 binding *MUST* follow the shared metadata transfer contract of xref:../storage/metadata-transfer-and-refused-samples.adoc#req-ssr-binding-metadata-handover[binding passes verified metadata extent after checks], xref:../storage/metadata-transfer-and-refused-samples.adoc#req-ssr-binding-metadata-handover-payload-length[binding passes verified physical payload length] and xref:../storage/metadata-transfer-and-refused-samples.adoc#req-ssr-binding-metadata-handover-only[binding passes only verified metadata and payload length], handing on only the metadata's extent and the payload length that the header gives for the element's admission of the metadata (<<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-handover-content,metadata extent after physical checks>>, <<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-handover-payload-length,payload length after physical checks>>, <<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-handover-no-payload-bytes,Post-check metadata transfer passes no payload bytes>> and <<sample-layout-metadata.adoc#req-ssr-binding-iceoryx2-element-admission,Element admits frame metadata once in fixed order>>).
+
+Physical check requirements:
+
+* <<sample-layout-slots.adoc#sec-scope-ssr-iceoryx2-frame-checks,iceoryx2 receive frame and mapped-alignment checks>>
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc17,SC17>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-metadata-handover-extent[Verified metadata extent handover] +
+xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-metadata-handover-length[Verified payload byte count handover]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-adopts-physical-checks,[req&#126;ssr-binding-iceoryx2-adopts-physical-checks&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-adopts-physical-checks]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-adopts-physical-checks~1",oft-title="On iceoryx2, the binding adopts the shared physical-check contract",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For its pre-transfer checks under <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>>, the iceoryx2 binding *MUST* invoke and follow the shared physical-check contract of xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-physical-checks[invoking binding runs physical checks before transfer ranges], xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-physical-checks-no-overflow[invoking binding uses overflow-free physical check arithmetic].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection, review (<<case-scp1,SCP1>>, <<case-sc5,SC5>>, <<case-sc6,SC6>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-adopts-refused-no-reach,[req&#126;ssr-binding-iceoryx2-adopts-refused-no-reach&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-adopts-refused-no-reach]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-adopts-refused-no-reach~1",oft-title="On iceoryx2, the binding adopts the shared refused-sample non-reach contract",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For samples refused by the physical checks in <<sample-layout-slots.adoc#sec-scope-ssr-iceoryx2-frame-checks,iceoryx2 receive frame and mapped-alignment checks>>, the iceoryx2 binding *MUST* invoke and follow the shared refused-sample non-reach contract (with its copy-route exception preserved).
+
+The following requirements state that contract.
+
+* xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-refused-sample-no-reach[Physically refused samples never reach the element]
+* xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-refused-sample-no-reach-wire[Physically refused samples never reach a wire]
+* xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-refused-sample-no-reach-app[Physically refused samples never reach an application]
+* xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-copy-route-refusal-cause[Copy-route physical refusal preserves binding refusal cause]
+* xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-copy-route-refusal-count[Copy-route physical refusal preserves binding refusal count]
+* xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-copy-route-refusal-count-once[Copy-route physical refusal is counted at most once]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-scp1,SCP1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-adopts-copy-route-checks,[req&#126;ssr-binding-iceoryx2-adopts-copy-route-checks&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-adopts-copy-route-checks]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-adopts-copy-route-checks~1",oft-title="On iceoryx2, the binding adopts the shared copy-route physical-check contract",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On a copy route under <<req-ssr-binding-iceoryx2-frame-checks,the seven physical checks>>, the iceoryx2 binding *MUST* invoke and follow the shared copy-route physical-check contract of xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-copy-route-physical-checks[copy-route binding checks acquired control data physically].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc25,SC25>>, <<case-sc29,SC29>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-metadata-copy-input[Control validation from acquired copy]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-handover-no-admission,[req&#126;ssr-binding-iceoryx2-handover-no-admission&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-handover-no-admission]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-handover-no-admission~1",oft-title="On iceoryx2, the post-check metadata transfer admits no frame",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST NOT* treat the post-check metadata transfer of <<req-ssr-binding-iceoryx2-adopts-handover,Binding adopts shared metadata transfer contract>> as admitting a frame.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc26,SC26>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-admission-decision-authority[Admission decision authority]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-element-refused-no-reach,[req&#126;ssr-binding-iceoryx2-element-refused-no-reach&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-element-refused-no-reach]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-element-refused-no-reach~1",oft-title="On iceoryx2, no part of a sample whose frame the element refuses reaches a wire's decoding of the payload",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST NOT* let any part of a sample whose frame the element refuses reach a wire's decoding of the payload.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc27,SC27>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-refused-sample-isolation[Downstream exclusion after final refusal]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-element-refused-no-reach-application,[req&#126;ssr-binding-iceoryx2-element-refused-no-reach-application&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-element-refused-no-reach-application]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-element-refused-no-reach-application~1",oft-title="On iceoryx2, no part of a sample whose frame the element refuses reaches an application",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST NOT* let any part of a sample whose frame the element refuses reach an application.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sc28,SC28>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-refused-sample-isolation[Downstream exclusion after final refusal]
+
+[[sec-iox2-sample-checks-verification]]
+=== Verification cases
+
+*Shared fixtures for physical-check verification:*
+
+* *Fixture SC-SevenChecks:* Construct one failing sample for each sub-check of physical checks 1–7 plus one passing checks 1–7 whose metadata fails decode at metadata check 1, pairing each failing sample with an adjacent well-formed sample. For check 3, where the target's `usize` represents every 8-byte header value (the profile's 64-bit ABI), no failing sample is constructible; record instead a range proof that no field exceeds `usize::MAX`, as <<setup-envelope.adoc#case-se29,SE29>> does for unreachable sums. For check 6, include a zero metadata length on a route whose selected contract requires metadata (refused) and on a route that allows zero metadata (passes check 6). For check 7, include a zero-length payload whose computed start (one-past offset at the end of the byte region) is aligned and one whose computed start is misaligned; verify that the aligned end passes and the misaligned end is refused without dereferencing either address. Alongside check 7, require verification evidence for a live non-null mapped base, a representable non-wrapping byte-region end, and an in-range payload offset including the one-past zero-length case, per the rationale of <<req-ssr-binding-iceoryx2-check-mapped-alignment,check 7>>, without adding logging or a new runtime test.
+* *Fixture SC-PullProgress:* On a pull receive route, queue one sample refused by checks 1–7 (and separately one refused by the element) immediately followed by a valid sample within the call's work bound.
+* *Fixture SC-ElementRefusal:* Feed a sample that passes checks 1–7 and whose metadata fails decoding at the element.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-sc1]]SC1
+| test
+a|
+* *Stimulus:* Run Fixture SC-SevenChecks on a pull route (one failing sample for each reachable check among checks 1–7—including for check 7 both aligned and misaligned one-past zero-length end-of-region payload starts—the 64-bit ABI range proof for check 3 and the check-7 non-null invariant evidence per Fixture SC-SevenChecks, and one sample passing checks 1–7 that fails metadata decode at metadata check 1, each paired with an adjacent well-formed sample).
+* *Expected observation:* Each reachable check 1–7 failure is refused by the binding under its own cause and counted once as refused layout (with check 3 covered by its range proof); for check 7, the aligned one-past zero-length end passes and the misaligned end is refused with neither address dereferenced, and the verification evidence establishes a live non-null mapped base, a representable non-wrapping region end, and an in-range offset including the one-past zero-length case per the rationale of <<req-ssr-binding-iceoryx2-check-mapped-alignment,check 7>> (without adding logging or a new runtime test); on this pull route the metadata check 1 failure is refused and counted once by the element as refused metadata (never incrementing the binding's refusal counter); and every adjacent well-formed admissible sample passes checks 1–7 and is admitted.
+a|
+* <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>
+* <<req-ssr-binding-iceoryx2-check-version,Check 1 refuses header version other than 00>>
+* <<req-ssr-binding-iceoryx2-check-reserved,Check 2 refuses non-zero reserved header byte>>
+* <<req-ssr-binding-iceoryx2-check-addressable,Check 3 refuses header numbers exceeding addressable size>>
+* <<req-ssr-binding-iceoryx2-check-alignment-zero,Check 4 refuses zero header alignment>>
+* <<req-ssr-binding-iceoryx2-check-alignment-pow2,Check 4 refuses non-power-of-two header alignment>>
+* <<req-ssr-binding-iceoryx2-check-alignment-min,Check 4 refuses alignment below route payload alignment>>
+* <<req-ssr-binding-iceoryx2-check-payload-offset,Check 5 refuses payload overlapping metadata end>>
+* <<req-ssr-binding-iceoryx2-check-metadata-limit,Check 6 refuses metadata exceeding route limit>>
+* <<req-ssr-binding-iceoryx2-check-payload-limit,Check 6 refuses payload exceeding route limit>>
+* <<req-ssr-binding-iceoryx2-check-region-largest,Check 6 refuses byte region exceeding largest frame>>
+* <<req-ssr-binding-iceoryx2-check-payload-overflow,Check 6 refuses overflowing payload offset and length>>
+* <<req-ssr-binding-iceoryx2-check-payload-end,Check 6 refuses payload extending past byte region>>
+* <<req-ssr-binding-iceoryx2-check-mapped-alignment,Check 7 refuses misaligned payload starting byte>>
+
+| [[case-sc2]]SC2
+| test
+a|
+* *Stimulus:* Feed a sample that violates two of the seven physical checks simultaneously (for example, check 1 bad version and check 6 oversized metadata).
+* *Expected observation:* The binding stops at the earlier check, refuses the sample under the first failing check's cause, and counts the layout refusal.
+a|
+* <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>
+* <<req-ssr-binding-iceoryx2-frame-checks-first-failure,Received sample refused at first failed check>>
+* <<req-ssr-binding-iceoryx2-layout-refusal-counted,Seven-check layout refusal is always counted>>
+
+| [[case-sc3]]SC3
+| test
+a|
+* *Stimulus:* On a route with metadata limit `64`, feed (a) a sample with metadata length `80` in an `80`-byte region within the route's largest frame, and (b) a sample whose payload length exceeds the route's payload limit inside a byte region within the route's largest frame. Then (c), on a route whose selected contract requires metadata, with payload alignment `8`, feed a sample with version `00`, cleared reserved bytes, an 8-aligned mapped base, header alignment `8`, metadata length `0`, payload offset `0` and an eight-byte payload in an eight-byte byte region (every other check passes); and (d) feed the same sample on a route whose selected contract allows zero metadata.
+* *Expected observation:* Samples (a) and (b) are refused at check 6 despite fitting inside the route's largest frame. Sample (c) is refused at check 6 with one binding refusal counted as refused layout and zero metadata transfers. Sample (d) passes check 6, so a route that allows zero metadata is not refused for it.
+a|
+* <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>
+* <<req-ssr-binding-iceoryx2-check-metadata-limit,Check 6 refuses metadata exceeding route limit>>
+* <<req-ssr-binding-iceoryx2-check-payload-limit,Check 6 refuses payload exceeding route limit>>
+
+| [[case-sc4]]SC4
+| test
+a|
+* *Stimulus:* On a route declaring payload alignment `8`, feed a sample whose header declares alignment `1`.
+* *Expected observation:* The sample is refused at check 4.
+a|
+* <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>
+* <<req-ssr-binding-iceoryx2-check-alignment-min,Check 4 refuses alignment below route payload alignment>>
+
+| [[case-sc5]]SC5
+| fault-injection
+a|
+* *Stimulus:* Inject independent faulty-peer sample vectors whose earlier checks stay valid so each target check is actually reached: (a) non-`00` header version (check 1); (b) non-zero reserved byte (check 2); (c) check-3 64-bit ABI range proof per Fixture SC-SevenChecks; (d) an iceoryx2 sample byte-region length exceeding the route's largest frame (check 6 largest-frame guard); (e) `payload_offset = usize::MAX` and `payload_len = 1` on a route with a positive declared payload limit so checks 1–5 and per-field limits pass and checked addition `payload_offset + payload_len` overflows (check 6 overflow guard); and (f) undecodable metadata passing checks 1–7—each paired with a following well-formed sample. Trace the earliest failed check for each vector separately.
+* *Expected observation:* Each malformed vector fails at its targeted earliest check with zero panics and overflow-safe arithmetic, is refused and accounted once by the refusing part, byte-region length is never trusted before largest-frame comparison, and the following well-formed sample is received.
+a|
+* <<req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>
+* <<req-ssr-binding-iceoryx2-check-version,Check 1 refuses header version other than 00>>
+* <<req-ssr-binding-iceoryx2-check-reserved,Check 2 refuses non-zero reserved header byte>>
+* <<req-ssr-binding-iceoryx2-check-addressable,Check 3 refuses header numbers exceeding addressable size>>
+* <<req-ssr-binding-iceoryx2-check-region-largest,Check 6 refuses byte region exceeding largest frame>>
+* <<req-ssr-binding-iceoryx2-check-payload-overflow,Check 6 refuses overflowing payload offset and length>>
+* <<req-ssr-binding-iceoryx2-region-length-not-relied,Byte-region length used only after largest-frame comparison>>
+* <<req-ssr-binding-iceoryx2-checks-overflow-safe,Seven header checks use overflow-safe arithmetic>>
+* <<req-ssr-binding-iceoryx2-layout-refusal-counted,Seven-check layout refusal is always counted>>
+* <<req-ssr-binding-iceoryx2-next-sample,Binding takes next sample after refused sample>>
+* <<req-ssr-binding-iceoryx2-adopts-physical-checks,Binding adopts shared physical-check contract>>
+
+| [[case-sc6]]SC6
+| review
+a|
+* *Artifact:* The binding's receive header-validation function and slice/range construction sites.
+* *Accept when:* All seven physical checks use overflow-safe arithmetic and complete before any slice or byte range is formed from header offsets or lengths.
+a|
+* <<req-ssr-binding-iceoryx2-checks-overflow-safe,Seven header checks use overflow-safe arithmetic>>
+* <<req-ssr-binding-iceoryx2-checks-before-range,Seven checks run before forming header ranges>>
+* <<req-ssr-binding-iceoryx2-adopts-physical-checks,Binding adopts shared physical-check contract>>
+
+| [[case-sc7]]SC7
+| review
+a|
+* *Artifact:* The binding's receive path before physical-check completion.
+* *Accept when:* The binding reads zero bytes from the sample's byte region before all seven physical checks pass.
+a|
+* <<req-ssr-binding-iceoryx2-no-read-before-checks,Binding reads no region bytes before seven checks>>
+
+| [[case-sc8]]SC8
+| test
+a|
+* *Stimulus:* Run Fixture SC-PullProgress (a sample refused by the binding or element followed by a valid sample within the call's work bound).
+* *Expected observation:* In the positive trace the route's own retained budget and the receiver's aggregate `H` both have headroom for the second acquisition, return capacity is available, the call has enough work for both samples, and no competing receive fault is pending. Under those conditions the refusal decision completes immediately without allocating or waiting, produces one refusal and one return, and the same receive call advances to deliver the following valid sample within its allowed work. Control with per-call work bound `K = 2`, `H = 1`, and the first refused sample's return still pending: one work unit remains (`2 - 1 = 1`), yet no second acquisition occurs until capacity returns, and on iceoryx2's selected return realization the blocked second acquisition triggers the dedicated genuine-`H`-exhaustion refusal outcome (its exhaustion `UCode` error, distinct from the already-exhausted-at-entry control in <<activation-and-arrival-reporting.adoc#case-ei5,EI5>> and from a fabricated empty result) instead of delivering the valid sample. Headroom in `H` alone does not suffice: where the route's own budget is full, the call makes no second acquisition on that route (the exhausted-route controls are <<case-sc19,SC19>> case (e) and the route-limit control of <<activation-and-arrival-reporting.adoc#case-ei1,EI1>>).
+a|
+* <<req-ssr-binding-iceoryx2-refusal-immediate,Refused-sample refusal decision completes immediately>>
+* <<req-ssr-binding-iceoryx2-refusal-no-allocation,Refused-sample refusal decision allocates no memory>>
+* <<req-ssr-binding-iceoryx2-refusal-no-wait,Refused-sample refusal decision never waits>>
+* <<req-ssr-binding-iceoryx2-next-sample,Binding takes next sample after refused sample>>
+
+| [[case-sc9]]SC9
+| test
+a|
+* *Stimulus:* Run Fixture SC-PullProgress while tracing sample custody on refusal.
+* *Expected observation:* The whole refused sample is returned inline or handed to its pre-reserved return path.
+a|
+* <<req-ssr-binding-iceoryx2-refused-sample-returned,Whole refused sample returned inline or via reservation>>
+
+| [[case-sc11]]SC11
+| test
+a|
+* *Stimulus:* Run Fixture SC-SevenChecks across every sub-check of checks 1–7.
+* *Expected observation:* Every binding-refused sample increments the layout-refusal counter (while adjacent well-formed samples are admitted without incrementing it).
+a|
+* <<req-ssr-binding-iceoryx2-layout-refusal-counted,Seven-check layout refusal is always counted>>
+
+| [[case-sc12]]SC12
+| test
+a|
+* *Stimulus:* Run Fixture SC-SevenChecks across every sub-check of checks 1–7.
+* *Expected observation:* Each refused sample increments the layout-refusal counter at most once.
+a|
+* <<req-ssr-binding-iceoryx2-layout-refusal-counted-once,Seven-check layout refusal counted at most once>>
+
+| [[case-sc13]]SC13
+| test
+a|
+* *Stimulus:* Feed a sample failing two physical checks simultaneously.
+* *Expected observation:* The layout-refusal counter increments exactly once under the first failing check's cause.
+a|
+* <<req-ssr-binding-iceoryx2-layout-refusal-counted-once,Seven-check layout refusal counted at most once>>
+
+| [[case-sc14]]SC14
+| fault-injection
+a|
+* *Stimulus:* Inject the faulty-peer malformed-sample suite of <<case-sc5,SC5>>.
+* *Expected observation:* Each refused sample is counted at most once by the refusing part, with zero panics.
+a|
+* <<req-ssr-binding-iceoryx2-layout-refusal-counted-once,Seven-check layout refusal counted at most once>>
+
+| [[case-sc15]]SC15
+| test
+a|
+* *Stimulus:* Run Fixture SC-SevenChecks on a pull route across every sub-check of checks 1–7.
+* *Expected observation:* Each refusal by one of the seven physical checks is classified and counted specifically under the refused-layout cause. Control (on this pull route): the fixture's metadata check 1 sample (metadata decode failure) is not a layout refusal; it adds zero to the binding's refused-layout count and exactly one to the element's refused-metadata count.
+a|
+* <<req-ssr-binding-iceoryx2-layout-refusal-counted-as-layout,Seven-check refusal counted as refused layout>>
+
+| [[case-sc16]]SC16
+| test
+a|
+* *Stimulus:* On a pull route, feed a sample passing all seven physical checks whose metadata fails metadata check 1 (element metadata decode), alongside an adjacent well-formed sample.
+* *Expected observation:* The element refuses and counts the sample once as refused metadata, the binding adds zero counts for it, and the adjacent well-formed sample is admitted.
+a|
+* <<req-ssr-binding-iceoryx2-element-refusal-not-counted,Binding does not count element-refused samples>>
+
+| [[case-sc17]]SC17
+| test
+a|
+* *Stimulus:* Run Fixture SC-ElementRefusal on a pull route (sample passes checks 1–7, fails metadata decode at element).
+* *Expected observation:* The binding hands on only the metadata extent and header payload length per the shared metadata-transfer contract, the element refuses and counts it once, the binding adds zero counts, and nothing reaches payload decoding or delivery.
+a|
+* <<req-ssr-binding-iceoryx2-element-refusal-not-counted,Binding does not count element-refused samples>>
+* <<req-ssr-binding-iceoryx2-adopts-handover,Binding adopts shared metadata transfer contract>>
+
+| [[case-sc18]]SC18
+| review
+a|
+* *Artifact:* The binding's post-check transfer and refusal-accounting paths.
+* *Accept when:* On every element-refusal return path, the binding increments no refusal counter of its own.
+a|
+* <<req-ssr-binding-iceoryx2-element-refusal-not-counted,Binding does not count element-refused samples>>
+
+| [[case-sc19]]SC19
+| test
+a|
+* *Stimulus:* On a pull route with per-call work bound `K`, queue (a) `K` binding-refused samples + 1 valid sample, (b) `K` element-refused samples + 1 valid sample, and (c) `K - 1` refused samples + 1 valid sample. Run (a) to (c) with `K = 1` and with `K = 4`. For the success runs, give both the route budget and the receiver's aggregate `H` headroom for every sample the call acquires. Add two capacity controls with `K = 4`: (d) `H = 1` with the first refused sample's return held pending, then one valid sample; (e) a route whose own budget is full while the receiver still has unused `H` credit, then one valid sample. Add a coincident-limit control (f): `K = 1`, `H = 1`, one refused sample whose return is held pending, then one valid successor.
+* *Expected observation:* With headroom, in (a) and (b) the call stops after `K` refused samples without exceeding `K`, and in (c) the valid sample is delivered inside the same call (for `K = 1`, (c) holds no refusal and simply delivers the valid sample). In (d) the call makes no second acquisition and, on iceoryx2's selected return realization, reports the dedicated genuine-`H`-exhaustion refusal outcome (distinct from the already-exhausted-at-entry control in <<activation-and-arrival-reporting.adoc#case-ei5,EI5>>). In (e) the valid sample is not acquired on that route despite the unused receiver credit, and the route's own budget, not `H`, is the reported limit. In (f) the single work unit is spent on the refused sample, so the pass ends on the work bound: no second acquisition is attempted, the genuine-`H`-exhaustion error is not reported, the call returns its ordinary bounded result with no error, and the successor stays queued until a later call after the pending return completes.
+a|
+* <<req-ssr-binding-iceoryx2-refused-sample-one-work-unit,Refused sample counts as one pull work unit>>
+* <<req-ssr-binding-iceoryx2-next-sample,Binding takes next sample after refused sample>>
+
+| [[case-sc20]]SC20
+| fault-injection
+a|
+* *Stimulus:* Inject a continuous stream of faulty-peer samples failing checks 1–7 or element metadata decode on a pull route with work bound `K`.
+* *Expected observation:* Each refused sample consumes one work unit so each receive call returns after at most `K` units with no unbounded loop.
+a|
+* <<req-ssr-binding-iceoryx2-refused-sample-one-work-unit,Refused sample counts as one pull work unit>>
+
+| [[case-sc21]]SC21
+| test
+a|
+* *Stimulus:* On both a direct (non-copy) receive route and a copy-route receive path, feed a sample failing one of checks 1–7 (on the acquired header for copy routes) while instrumenting element decode, admission, delivery, forwarding, wire, and application hooks.
+* *Expected observation:* On the direct route, nothing of the sample reaches the element, any wire, or any application. On the copy route, nothing beyond the element's bounded raw acquisition occurs (acquired metadata is never decoded, admitted, delivered, or forwarded), and the sample is refused under the binding's failing-check cause and counted once as refused layout.
+a|
+* <<req-ssr-binding-iceoryx2-refused-no-reach,Check-refused sample never reaches element beyond raw acquisition>>
+* <<req-ssr-binding-iceoryx2-refused-no-reach-wire,Check-refused sample never reaches any wire>>
+* <<req-ssr-binding-iceoryx2-refused-no-reach-application,Check-refused sample never reaches an application>>
+* <<req-ssr-binding-iceoryx2-copy-no-decode-before-checks,Copy-route sample not decoded before seven checks>>
+* <<req-ssr-binding-iceoryx2-copy-no-admit-before-checks,Copy-route sample not admitted before seven checks>>
+* <<req-ssr-binding-iceoryx2-copy-no-deliver-before-checks,Copy-route sample not delivered before seven checks>>
+* <<req-ssr-binding-iceoryx2-copy-no-forward-before-checks,Copy-route sample not forwarded before seven checks>>
+* <<req-ssr-binding-iceoryx2-copy-refusal-cause-kept,Copy-route seven-check refusal preserves its cause>>
+* <<req-ssr-binding-iceoryx2-copy-refusal-counted-once,Copy-route seven-check refusal preserves its single count>>
+* <<req-ssr-binding-iceoryx2-copy-refusal-ends-admission,Copy-route seven-check refusal ends admission before decode>>
+
+| [[case-sc22]]SC22
+| review
+a|
+* *Artifact:* The binding's copy-route receive path and element raw-acquisition hook.
+* *Accept when:* Only the element's bounded raw acquisition of header and metadata runs before checks 1–7; decode, admission, delivery, and forwarding all execute strictly after checks 1–7 pass.
+a|
+* <<req-ssr-binding-iceoryx2-refused-no-reach,Check-refused sample never reaches element beyond raw acquisition>>
+* <<req-ssr-binding-iceoryx2-copy-no-decode-before-checks,Copy-route sample not decoded before seven checks>>
+* <<req-ssr-binding-iceoryx2-copy-no-admit-before-checks,Copy-route sample not admitted before seven checks>>
+* <<req-ssr-binding-iceoryx2-copy-no-deliver-before-checks,Copy-route sample not delivered before seven checks>>
+* <<req-ssr-binding-iceoryx2-copy-no-forward-before-checks,Copy-route sample not forwarded before seven checks>>
+
+| [[case-sc25]]SC25
+| test
+a|
+* *Stimulus:* On a copy-route receive path, hold the mapped byte-region base and the iceoryx2 sample-header byte-region count fixed and admissible and, for each reachable header-dependent predicate among checks 1–7 in fixed order (applying Fixture SC-SevenChecks's 64-bit ABI range proof for check 3 rather than an unreachable failing sample; for check 7, varying the captured `payload_offset` against the fixed mapped base with all prior checks valid), run two capture/mutation cases: (a) seed the specific failing field in the shared-memory header before the element captures the bounded raw copy, then repair shared memory immediately after the capture; (b) capture a header that passes all seven checks, then corrupt the same field in shared memory immediately after the capture. Run a separate check-6 control with an otherwise valid header, varying the shared iceoryx2 sample-header byte-region count across the capture: (c) seed an excessive count before the capture and repair it to an admissible count immediately after; (d) leave an admissible count at capture and raise it to an excessive count immediately after.
+* *Expected observation:* The physical verdict follows the captured header fields, including the captured byte-region count, plus the mapped base: in (a) the binding refuses at the seeded check with the binding's cause counted once and halts before metadata decode or payload copy, even though shared memory now holds a valid header; in (b) the sample passes checks 1–7 even though shared memory now holds the failing value; and in the check-6 control the captured count decides: (c) is refused at check 6 despite the post-capture repair, and (d) passes check 6 despite the post-capture excessive count. The binding never re-reads shared memory for a physical check.
+a|
+* <<req-ssr-binding-iceoryx2-adopts-copy-route-checks,Binding adopts shared copy-route physical-check contract>>
+
+| [[case-sc26]]SC26
+| test
+a|
+* *Stimulus:* Run Fixture SC-ElementRefusal.
+* *Expected observation:* Post-check metadata transfer itself performs no frame admission; admission remains exclusively with the element.
+a|
+* <<req-ssr-binding-iceoryx2-handover-no-admission,Post-check metadata transfer performs no frame admission>>
+
+| [[case-sc27]]SC27
+| test
+a|
+* *Stimulus:* Run Fixture SC-ElementRefusal with payload-decoder instrumentation.
+* *Expected observation:* Zero bytes of the element-refused sample reach payload decoding.
+a|
+* <<req-ssr-binding-iceoryx2-element-refused-no-reach,Element-refused sample never reaches payload decoding>>
+
+| [[case-sc28]]SC28
+| test
+a|
+* *Stimulus:* Run Fixture SC-ElementRefusal with application-delivery instrumentation.
+* *Expected observation:* Zero bytes or notifications of the element-refused sample reach the application.
+a|
+* <<req-ssr-binding-iceoryx2-element-refused-no-reach-application,Element-refused sample never reaches an application>>
+
+| [[case-scp1]]SCP1
+| test
+a|
+* *Stimulus:* Feed failing samples for each reachable check among checks 1–7 (applying Fixture SC-SevenChecks's 64-bit ABI range proof for check 3) and one sample passing checks 1–7 whose metadata the selected wire cannot decode, so that the element refuses it at metadata check 1, while monitoring wire/application reach and sample budget charges. The arithmetic and range-formation properties of the shared contract are observed by <<case-sc5,SC5>> and <<case-sc6,SC6>>.
+* *Expected observation:* For a physical refusal (checks 1–7), no wire is entered at all: no metadata decode and no payload decode. For the metadata refusal at element admission, the selected wire's metadata decoder is entered (that decode is the refusing check), but the payload is never decoded. In both branches the application is never reached, each refused sample is charged exactly once to the route's budget, and it stays charged until iceoryx2 confirms its return.
+a|
+* <<req-ssr-binding-iceoryx2-refused-sample-charged,Refused sample stays charged until return completes>>
+* <<req-ssr-binding-iceoryx2-adopts-physical-checks,Binding adopts shared physical-check contract>>
+* <<req-ssr-binding-iceoryx2-adopts-refused-no-reach,Binding adopts shared refused-sample non-reach contract>>
+
+| [[case-sc29]]SC29
+| test
+a|
+* *Stimulus:* On a copy-route pull receive path, feed (a) a sample whose middleware-given enclosing extent is shorter than the `40`-byte frame header, and (b) a sample whose enclosing extent holds the full header but whose actual acquired byte count ends before the metadata extent that the captured header declares (for example a captured metadata length of `21` with only `10` metadata bytes acquired). Pair each with a following well-formed sample, and trace raw acquisition, field interpretation, metadata transfer, refusal counters, sample return and work units.
+* *Expected observation:* (a) is refused at the pre-acquisition bound with zero bytes acquired. (b) passes the pre-acquisition bound and is refused at step 3 on the conveyed acquired byte count, before any metadata field absent from the capture is interpreted and before any metadata transfer. Each refusal is counted once as a refused layout under the binding's cause, the whole sample is returned and stays charged until that return completes, each consumes one work unit, nothing is decoded or transferred, and the following well-formed sample is received.
+a|
+* <<req-ssr-binding-iceoryx2-adopts-copy-route-checks,Binding adopts shared copy-route physical-check contract>>
+* <<req-ssr-binding-iceoryx2-refused-sample-returned,Whole refused sample returned inline or via reservation>>
+* <<req-ssr-binding-iceoryx2-refused-sample-one-work-unit,Refused sample counts as one pull work unit>>
+|===

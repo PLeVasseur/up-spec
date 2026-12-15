@@ -1,0 +1,800 @@
+= Platform Services, Clocks, Entropy and Atomics: Platform backend contract, waits and clocks
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+In runtime mode, the safety crate reaches the operating system exclusively through a platform backend that never uses heap memory, panics, creates threads, or initializes lazy global state.
+Each platform backend guarantees that its wait primitive loses no wake occurring after the caller observed the expected value.
+Whenever a backend wait returns spuriously, after an interruption, or late, the element rechecks both the awaited condition and the time before waiting again or returning.
+When a required clock read fails—or when the element detects a monotonic rollback—the element fails closed, ends affected still-pending bounded operations as expired, and never lets an unreadable clock cause the refusal of an operation needing no clock reading (recovery, counting, and controls appear in the decision table below).
+During initialization, prefaulting makes startup memory resident before placement, and every configuration package states its clock sources, wake protocol, memory ordering, and callable execution contexts.
+
+Part of xref:README.adoc[Platform Services, Clocks, Entropy and Atomics].
+
+[[sec-platform-backend-contract]]
+== Platform backend contract
+
+[[sec-platform-backend-rules]]
+=== Custom and outside backend adoption and core runtime rules
+
+[[sec-platform-backend-rules-rationale]]
+A runtime backend that allocated heap memory, panicked, spawned threads, or triggered lazy global initialization would break the element's runtime guarantees from below — including the native heap bans (xref:../../up-l1/payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none[native heap ban], xref:../../up-l1/payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-release[element no release], xref:../../up-l1/payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-wire-declares-none[wire class none], xref:../../up-l1/payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-wire-no-acquire[wire no acquire], xref:../../up-l1/payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-wire-no-release[wire no release], xref:../../up-l1/payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-provider-no-acquire[provider no acquire], xref:../../up-l1/payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-provider-no-release[provider no release], xref:../../up-l1/payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-no-backing-release[no backing release], xref:../../up-l1/payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-no-adapter[no runtime adapter]) and runtime panic/abort/overflow rules (xref:../error_model/serialized-release-and-error-format.adoc#req-ssr-refuse-no-panic[no panic], xref:../error_model/serialized-release-and-error-format.adoc#req-ssr-refuse-no-abort[no abort], xref:../error_model/serialized-release-and-error-format.adoc#req-ssr-runtime-no-overflow-panic[no overflow panic]).
+Confining OS access to the platform backend — and requiring integrator-supplied and outside backends to satisfy the same backend rules — preserves these invariants across every target.
+
+.Platform backend boundary and adoption rules
+[cols="2,3,3",options="header"]
+|===
+| Boundary | Constraint | Governing rules
+
+| Element OS access
+| In runtime mode, the safety crate reaches the OS only through a platform backend.
+| <<req-ssr-platform-os-through-backend,Runtime element reaches OS only through platform backend>>
+
+| Runtime backend invariants
+| No heap use, no panic, no thread creation, and no lazy global setup in runtime mode.
+| <<req-ssr-platform-backend-no-heap,A runtime platform backend uses no heap>>; <<req-ssr-platform-backend-no-panic,A runtime platform backend does not panic>>; <<req-ssr-platform-backend-no-thread,A runtime platform backend creates no thread>>; <<req-ssr-platform-backend-no-lazy-global,Runtime platform backend avoids lazy global state>>
+
+| Integrator-supplied and outside backends
+| Keep the identical platform backend rules while the element keeps its companion rules.
+| <<req-ssr-platform-contract,Integrator platform backend keeps platform backend rules>>; <<req-ssr-platform-outside-backend-rules,Outside platform backend keeps platform backend rules>>
+|===
+
+[.rule-id]
+~<<req-ssr-platform-contract,[req&#126;ssr-platform-contract&#126;1]>>~
+
+[[req-ssr-platform-contract]]
+[.specitem,oft-sid="req~ssr-platform-contract~1",oft-title="An integrator-supplied platform backend keeps the platform backend rules",oft-needs="impl,utest,uman",oft-tags="SafetyUpRustCore"]
+--
+*A custom platform.*
+A platform backend that an integrator supplies is no part of the element.
+Each such backend *MUST* keep the rules that the items below give a platform backend of the element:
+
+* Every requirement in <<narrowed-windows-and-sets.adoc#sec-scope-ssr-platform-backend-duties,platform backend duties>>
+
+With such a backend, the element keeps the rules that the items below give the element:
+
+* <<req-ssr-platform-os-through-backend,Runtime element reaches OS only through platform backend>>
+* <<req-ssr-platform-wait-recheck,Element rechecks awaited condition after backend wait>>
+* <<req-ssr-platform-wait-recheck-time,Element rechecks time after backend wait returns>>
+* <<req-ssr-platform-monotonic-rollback,Monotonic clock rollback counts as failed read>>
+* <<req-ssr-platform-clock-fail-closed-expired,Bounded operation with failed clock ends as expired>>
+* <<req-ssr-platform-clock-fail-closed-no-unknown-time,Clock-dependent operation never succeeds on unknown time>>
+* <<req-ssr-platform-clock-fail-closed-not-left-pending,Later clock recovery leaves no expired operation pending>>
+* <<req-ssr-platform-clock-fail-closed-no-late-success,Clock recovery never lets expired operation succeed>>
+* <<req-ssr-platform-clock-fail-closed-counted,Bounded operation ended by failed clock gets counted>>
+* <<req-ssr-platform-clockless-not-refused,Clockless operation not refused on unreadable clock>>
+* <<req-ssr-platform-startup-prefaulted,Element startup memory prefaulted resident before use>>
+
+*Integrator qualification (a different actor).*
+The integrator's duties for such a backend, its qualification and the evidence that it keeps these rules are stated in these assumptions of use:
+
+* Keeping the rules: xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-integrator-platform[a custom platform keeps the platform's rules] and xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-runtime-platform[custom runtime platform keeps documented backend rules];
+* Startup services: xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-init-platform[custom platform provides startup prefault] and xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-init-platform-entropy[custom platform provides declared-source entropy];
+* Synchronization and contract test: xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-sync-argument[custom platform argues its synchronization] and xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-contract-test[custom platform passes the contract test on target];
+* Declaration, qualification and evidence: xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-declared[custom platform is declared in the complete-image declaration], xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-qualified[custom platform qualified for platform backend rules], xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-qualified-entropy[custom platform qualified for initialization-entropy rules], xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-qualified-atomic[custom platform qualified for atomic mechanism rules], xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-qualified-before-graph[custom platform joins the claimed graph once qualified] and xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-evidence-named[integrator names custom platform contract-test evidence].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend that an integrator supplies, for keeping every requirement in <<narrowed-windows-and-sets.adoc#sec-scope-ssr-platform-backend-duties,platform backend duties>> (the element retains its own OS-mediation, wait-recheck, clock-failure and startup-prefault duties—<<req-ssr-platform-os-through-backend,OS through backend>>, <<req-ssr-platform-wait-recheck,wait condition recheck>>, <<req-ssr-platform-wait-recheck-time,wait time recheck>>, <<req-ssr-platform-monotonic-rollback,monotonic rollback>>, <<req-ssr-platform-clock-fail-closed-expired,failed-clock expiry>>, <<req-ssr-platform-clock-fail-closed-no-unknown-time,no unknown-time success>>, <<req-ssr-platform-clock-fail-closed-not-left-pending,no expired left pending>>, <<req-ssr-platform-clock-fail-closed-no-late-success,no late success>>, <<req-ssr-platform-clock-fail-closed-counted,failed-clock counting>>, <<req-ssr-platform-clockless-not-refused,clockless not refused>>, and <<req-ssr-platform-startup-prefaulted,startup prefault>>—without addition; integrator qualification duties stay in xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-integrator-platform[a custom platform keeps the platform's rules] and xref:../../../../elements/up-rust/assumptions-of-use/application-reactions-and-platforms.adoc#aou-seooc-custom-qualified[custom platform qualified for platform backend rules])
+Verification:: test, review (<<case-pb1,PB1>>, <<case-pb2,PB2>>)
+
+[.rule-id]
+~<<req-ssr-platform-outside-backend-rules,[req&#126;ssr-platform-outside-backend-rules&#126;1]>>~
+
+[[req-ssr-platform-outside-backend-rules]]
+[.specitem,oft-sid="req~ssr-platform-outside-backend-rules~1",oft-title="A platform backend that neither the element ships nor an integrator supplies keeps the platform backend rules",oft-needs="impl,utest,uman",oft-tags="SafetyUpRustCore"]
+--
+*Another backend outside the element.*
+Each platform backend that is not shipped with the element and that no integrator supplies (including one that an explicit extension composer provides with its explicit extension package) *MUST* keep the rules that the items below give a platform backend of the element:
+
+* Every requirement in <<narrowed-windows-and-sets.adoc#sec-scope-ssr-platform-backend-duties,platform backend duties>>
+
+With such a backend, the element keeps the rules that the items below give the element:
+
+* <<req-ssr-platform-os-through-backend,Runtime element reaches OS only through platform backend>>
+* <<req-ssr-platform-wait-recheck,Element rechecks awaited condition after backend wait>>
+* <<req-ssr-platform-wait-recheck-time,Element rechecks time after backend wait returns>>
+* <<req-ssr-platform-monotonic-rollback,Monotonic clock rollback counts as failed read>>
+* <<req-ssr-platform-clock-fail-closed-expired,Bounded operation with failed clock ends as expired>>
+* <<req-ssr-platform-clock-fail-closed-no-unknown-time,Clock-dependent operation never succeeds on unknown time>>
+* <<req-ssr-platform-clock-fail-closed-not-left-pending,Later clock recovery leaves no expired operation pending>>
+* <<req-ssr-platform-clock-fail-closed-no-late-success,Clock recovery never lets expired operation succeed>>
+* <<req-ssr-platform-clock-fail-closed-counted,Bounded operation ended by failed clock gets counted>>
+* <<req-ssr-platform-clockless-not-refused,Clockless operation not refused on unreadable clock>>
+* <<req-ssr-platform-startup-prefaulted,Element startup memory prefaulted resident before use>>
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend that neither the element ships nor an integrator supplies (including an explicit-extension backend), for keeping every requirement in <<narrowed-windows-and-sets.adoc#sec-scope-ssr-platform-backend-duties,platform backend duties>> (the element retains its own OS-mediation, wait-recheck, clock-failure and startup-prefault duties—<<req-ssr-platform-os-through-backend,OS through backend>>, <<req-ssr-platform-wait-recheck,wait condition recheck>>, <<req-ssr-platform-wait-recheck-time,wait time recheck>>, <<req-ssr-platform-monotonic-rollback,monotonic rollback>>, <<req-ssr-platform-clock-fail-closed-expired,failed-clock expiry>>, <<req-ssr-platform-clock-fail-closed-no-unknown-time,no unknown-time success>>, <<req-ssr-platform-clock-fail-closed-not-left-pending,no expired left pending>>, <<req-ssr-platform-clock-fail-closed-no-late-success,no late success>>, <<req-ssr-platform-clock-fail-closed-counted,failed-clock counting>>, <<req-ssr-platform-clockless-not-refused,clockless not refused>>, and <<req-ssr-platform-startup-prefaulted,startup prefault>>—without addition)
+Verification:: test, review (<<case-pb3,PB3>>, <<case-pb4,PB4>>)
+
+[.rule-id]
+~<<req-ssr-platform-backend-no-heap,[req&#126;ssr-platform-backend-no-heap&#126;1]>>~
+
+[[req-ssr-platform-backend-no-heap]]
+[.specitem,oft-sid="req~ssr-platform-backend-no-heap~1",oft-title="A runtime platform backend uses no heap",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Every runtime platform backend of the element *MUST NOT* use the heap.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each runtime platform backend of the element (part E4), for not using the heap
+Verification:: test, review (<<case-pb1,PB1>>, <<case-pb2,PB2>>)
+
+[.rule-id]
+~<<req-ssr-platform-backend-no-panic,[req&#126;ssr-platform-backend-no-panic&#126;1]>>~
+
+[[req-ssr-platform-backend-no-panic]]
+[.specitem,oft-sid="req~ssr-platform-backend-no-panic~1",oft-title="A runtime platform backend does not panic",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Every runtime platform backend of the element *MUST NOT* panic.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each runtime platform backend of the element (part E4), for not panicking
+Verification:: test, review (<<case-pb1,PB1>>, <<case-pb2,PB2>>)
+
+[.rule-id]
+~<<req-ssr-platform-backend-no-thread,[req&#126;ssr-platform-backend-no-thread&#126;1]>>~
+
+[[req-ssr-platform-backend-no-thread]]
+[.specitem,oft-sid="req~ssr-platform-backend-no-thread~1",oft-title="A runtime platform backend creates no thread",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Every runtime platform backend of the element *MUST NOT* create a thread.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each runtime platform backend of the element (part E4), for not creating a thread
+Verification:: test, review (<<case-pb1,PB1>>, <<case-pb2,PB2>>)
+
+[.rule-id]
+~<<req-ssr-platform-backend-no-lazy-global,[req&#126;ssr-platform-backend-no-lazy-global&#126;1]>>~
+
+[[req-ssr-platform-backend-no-lazy-global]]
+[.specitem,oft-sid="req~ssr-platform-backend-no-lazy-global~1",oft-title="A runtime platform backend needs no global state with first-use setup",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Every runtime platform backend of the element *MUST NOT* need global state that requires first-use setup.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each runtime platform backend of the element (part E4), for needing no global state that requires first-use setup
+Verification:: review (<<case-pb2,PB2>>)
+
+[.rule-id]
+~<<req-ssr-platform-os-through-backend,[req&#126;ssr-platform-os-through-backend&#126;1]>>~
+
+[[req-ssr-platform-os-through-backend]]
+[.specitem,oft-sid="req~ssr-platform-os-through-backend~1",oft-title="In runtime mode the element reaches the operating system only through a platform backend",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Only through a backend.*
+In runtime mode, the element *MUST* reach the operating system from the safety crate only through a platform backend.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for reaching the operating system from the safety crate, in runtime mode, only through a platform backend
+Verification:: gate (<<case-pb5,PB5>>)
+
+[[sec-platform-backend-rules-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-pb1]]PB1
+| test
+a|
+* Run the platform backend runtime contract suite inside heap windows with panic and thread-creation hooks for each backend (including integrator-supplied backends) on every target its configuration names.
+* Expect zero heap allocations/releases, zero panics, and zero thread creations across all runtime backend calls.
+a|
+* <<req-ssr-platform-contract,Integrator platform backend keeps platform backend rules>>
+* <<req-ssr-platform-backend-no-heap,A runtime platform backend uses no heap>>
+* <<req-ssr-platform-backend-no-panic,A runtime platform backend does not panic>>
+* <<req-ssr-platform-backend-no-thread,A runtime platform backend creates no thread>>
+
+| [[case-pb2]]PB2
+| review
+a|
+* Artifact: each element and integrator-supplied backend's runtime source code, runtime call graph, and configuration-package contracts.
+* Accept when runtime-reachable paths contain no heap calls, panicking constructs, thread spawns, or runtime paths that can perform first-use global initialization on demand.
+* *Proof condition for on-demand initializers:* the rule concerns first-use setup actually being needed, not particular APIs. A runtime-path call to an on-demand initializer (such as `OnceLock::get_or_init`, a `LazyLock` dereference, or lazy-static access) passes only when the review shows that (1) the cell is initialized during initialization, before runtime-mode entry, on every path that reaches runtime mode, and (2) no reachable path resets, takes or replaces the cell afterwards—so the initializer cannot run in runtime mode. Otherwise it fails.
+* *Contrast:* reading an `OnceLock` via `.get()` after it was populated during initialization passes; calling `+.get_or_init(...)+` on a runtime path for a cell that initialization populated before runtime-mode entry and that no reachable path resets passes under the proof condition; dereferencing a `LazyLock` first on a runtime path because nothing forces it during initialization fails, as does `+.get_or_init(...)+` on a cell that a runtime path can `take()` or that some start-up path leaves unpopulated.
+a|
+* <<req-ssr-platform-contract,Integrator platform backend keeps platform backend rules>>
+* <<req-ssr-platform-backend-no-heap,A runtime platform backend uses no heap>>
+* <<req-ssr-platform-backend-no-panic,A runtime platform backend does not panic>>
+* <<req-ssr-platform-backend-no-thread,A runtime platform backend creates no thread>>
+* <<req-ssr-platform-backend-no-lazy-global,Runtime platform backend avoids lazy global state>>
+
+| [[case-pb3]]PB3
+| test
+a|
+* Exercise each outside-element platform backend (including any explicit-extension backend) against the platform backend suite covering no-heap, no-panic, no-thread, no-lazy-global, wait, clock-failure, and prefault rules.
+* Expect full conformance on every target named by its configuration.
+a|
+* <<req-ssr-platform-outside-backend-rules,Outside platform backend keeps platform backend rules>>
+
+| [[case-pb4]]PB4
+| review
+a|
+* Artifact: each outside-element platform backend's package contract statements and integration boundary code.
+* Accept when all cited platform backend rules are satisfied and documented.
+a|
+* <<req-ssr-platform-outside-backend-rules,Outside platform backend keeps platform backend rules>>
+
+| [[case-pb5]]PB5
+| gate
+a|
+* Build-time dependency and symbol gate over the safety crate in runtime mode.
+* Pass when zero direct OS calls or OS-crate imports exist outside the platform backend boundary.
+a|
+* <<req-ssr-platform-os-through-backend,Runtime element reaches OS only through platform backend>>
+|===
+
+[[sec-waits-and-clocks]]
+=== Waits and clock reads
+
+[[sec-waits-and-clocks-rationale]]
+Because any OS clock call can fail in runtime mode even after succeeding during initialization, treating a failed read as satisfied or passing a TTL check on unknown time would turn a platform fault into a silent timing error.
+Backends therefore report clock failures cleanly without panicking or substituting another time base, while the element treats monotonic rollbacks as failed reads, fails closed and counts affected bounded operations, and never refuses an operation that needs no clock reading because of the failed read.
+
+.Wait and clock-failure decision table
+[cols="2,3,3",options="header"]
+|===
+| Event | Required element and backend response | Governing rules
+
+| Wake arrives after expected value observed
+| Backend loses no post-observation wake (preventing lost-wake races before wait entry).
+| <<req-ssr-platform-wait-no-lost-wake,Backend wait loses no wake after observation>>
+
+| Backend wait returns spuriously, after an interruption, or late
+| Element rechecks both the awaited condition and the clock before waiting again or returning.
+| <<req-ssr-platform-wait-recheck,Element rechecks awaited condition after backend wait>>; <<req-ssr-platform-wait-recheck-time,Element rechecks time after backend wait returns>>
+
+| Backend OS clock read fails (monotonic or wall clock)
+| Backend reports the failed read without panicking or substituting another time base; element fails closed for operations depending on that failed read.
+| <<req-ssr-platform-clock-failure-reported,A backend reports a failed clock read>>; <<req-ssr-platform-clock-failure-no-panic,Backend never panics on failed clock read>>; <<req-ssr-platform-clock-failure-no-substitute,Backend never substitutes time base for failed clock>>
+
+| Monotonic read returns earlier than a held reading of the same clock instance (element-detected rollback) or required clock read fails
+| Element treats rollback as a failed read, ends still-pending bounded operations depending on that failed read as expired, counts them, and blocks unknown-time or post-recovery late success (while leaving independent operations holding their own valid reading unaffected).
+| <<req-ssr-platform-monotonic-rollback,Monotonic clock rollback counts as failed read>>; <<req-ssr-platform-clock-fail-closed-expired,Bounded operation with failed clock ends as expired>>; <<req-ssr-platform-clock-fail-closed-no-unknown-time,Clock-dependent operation never succeeds on unknown time>>; <<req-ssr-platform-clock-fail-closed-not-left-pending,Later clock recovery leaves no expired operation pending>>; <<req-ssr-platform-clock-fail-closed-no-late-success,Clock recovery never lets expired operation succeed>>; <<req-ssr-platform-clock-fail-closed-counted,Bounded operation ended by failed clock gets counted>>
+
+| Clock read fails during an operation needing no clock (or ordinary wall-clock adjustment occurs)
+| An unreadable clock cannot cause the refusal of a clockless operation (every other check, such as capacity, stays in effect); ordinary wall-clock adjustment is not treated as monotonic rollback.
+| <<req-ssr-platform-clockless-not-refused,Clockless operation not refused on unreadable clock>>; xref:../../up-l1/runtime/allocation-waits-clocks-and-qos.adoc#req-ssr-clock-wall-adjustment-not-rollback[wall-clock adjustment is not a monotonic rollback]
+|===
+
+The transport observation rules that specialize message-TTL expiry and unreadable-clock refusal causes for the items below are xref:../../up-l1/route-observation/ttl-judgement-and-rounding.adoc[TTL judgement and rounding] and xref:../../up-l1/runtime/allocation-waits-clocks-and-qos.adoc#sec-wait-clocks[waits, clocks and failed reads].
+
+[.rule-id]
+~<<def-ssr-platform-comparable-monotonic-readings,[def&#126;ssr-platform-comparable-monotonic-readings&#126;2]>>~
+
+[[def-ssr-platform-comparable-monotonic-readings]]
+[.specitem,oft-sid="def~ssr-platform-comparable-monotonic-readings~2",oft-title="Comparable monotonic readings and held-reading order",oft-tags="SafetyUpRustCore"]
+--
+[[sec-platform-comparable-readings]]A monotonic reading is compared only with readings of the same clock instance.
+A reading that the element _already holds_, for this comparison, is one whose read completed strictly before the new read began; readings whose reads overlap in time are not compared with each other, regardless of the order in which the operations that obtained them consume them.
+Every successful reading of a clock instance stays held for this comparison until that clock instance ends, so a new reading is compared with the latest of all held readings of the instance, not only with the last sample; a reading treated as a failed read (including a detected rollback) does not become a held reading.
+A clock instance ends, and a new one starts with no held readings, only where the backend's statement of its clock sources (<<req-ssr-platform-clock-contract-stated,backend states its clock sources per configuration>>) says one does, such as a new process start; a rollback never starts a new instance.
+--
+
+.Concurrent reads versus rollback
+====
+Two threads read the same monotonic clock concurrently (overlapping in time) and obtain `100` and `101`; even if the operation holding `101` consumes it first, no rollback occurred because neither read completed before the other began.
+By contrast, when a completed read returned `200` and a new read that starts strictly after that completion returns `150`, the element detects a monotonic rollback and treats it as a failed read.
+If a later read of the same instance then returns `180`, it is compared with the held `200` (the rolled-back `150` was never held) and is also a rollback; a following read returning `210` is a good reading.
+====
+
+[.rule-id]
+~<<req-ssr-platform-wait-no-lost-wake,[req&#126;ssr-platform-wait-no-lost-wake&#126;1]>>~
+
+[[req-ssr-platform-wait-no-lost-wake]]
+[.specitem,oft-sid="req~ssr-platform-wait-no-lost-wake~1",oft-title="A backend wait loses no wake after the expected value was observed",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend *MUST NOT* let its wait lose a wake that happens after the caller observed the expected value.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend, for not letting its wait lose a wake that happens after the caller observed the expected value
+Verification:: test, review (<<case-wc1,WC1>>, <<case-wc2,WC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-wait-recheck,[req&#126;ssr-platform-wait-recheck&#126;1]>>~
+
+[[req-ssr-platform-wait-recheck]]
+[.specitem,oft-sid="req~ssr-platform-wait-recheck~1",oft-title="After a backend wait returns, the element rechecks the awaited condition",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+After a backend wait returns spuriously, after an interruption or late, the element *MUST* recheck the awaited condition before waiting again or returning.
+Deliberate-idle eligibility and bounded-wait deadline rules: xref:../../up-l1/runtime/bounded-work-and-waits.adoc#req-ssr-bound-wait[every bounded wait has a logical deadline], xref:../../up-l1/runtime/bounded-work-and-waits.adoc#req-ssr-wait-deadline[each non-idle wait has a finite deadline], xref:../../up-l1/runtime/bounded-work-and-waits.adoc#req-ssr-idle-not-substitute[idle wait never replaces a bounded operation].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for rechecking the awaited condition before waiting again or returning, after a backend wait returns spuriously, after an interruption or late
+Verification:: test (<<case-wc3,WC3>>)
+
+[.rule-id]
+~<<req-ssr-platform-wait-recheck-time,[req&#126;ssr-platform-wait-recheck-time&#126;1]>>~
+
+[[req-ssr-platform-wait-recheck-time]]
+[.specitem,oft-sid="req~ssr-platform-wait-recheck-time~1",oft-title="After a backend wait returns, the element rechecks the time",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+After a backend wait returns spuriously, after an interruption or late, the element *MUST* recheck the time before waiting again or returning.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for rechecking the time before waiting again or returning, after a backend wait returns spuriously, after an interruption or late
+Verification:: test (<<case-wc3,WC3>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-failure-reported,[req&#126;ssr-platform-clock-failure-reported&#126;1]>>~
+
+[[req-ssr-platform-clock-failure-reported]]
+[.specitem,oft-sid="req~ssr-platform-clock-failure-reported~1",oft-title="A backend reports a failed clock read",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* report a failed clock read.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for reporting a failed clock read
+Verification:: review (<<case-wc2,WC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-failure-no-panic,[req&#126;ssr-platform-clock-failure-no-panic&#126;1]>>~
+
+[[req-ssr-platform-clock-failure-no-panic]]
+[.specitem,oft-sid="req~ssr-platform-clock-failure-no-panic~1",oft-title="A backend does not panic on a failed clock read",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST NOT* panic on a failed clock read.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for not panicking on a failed clock read
+Verification:: review (<<case-wc2,WC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-failure-no-substitute,[req&#126;ssr-platform-clock-failure-no-substitute&#126;1]>>~
+
+[[req-ssr-platform-clock-failure-no-substitute]]
+[.specitem,oft-sid="req~ssr-platform-clock-failure-no-substitute~1",oft-title="A backend substitutes no other time base for a failed clock read",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST NOT* substitute, for a failed read of a clock, a time base other than that clock.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for not substituting, for a failed read of a clock, a time base other than that clock
+Verification:: review (<<case-wc2,WC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-monotonic-rollback,[req&#126;ssr-platform-monotonic-rollback&#126;1]>>~
+
+[[req-ssr-platform-monotonic-rollback]]
+[.specitem,oft-sid="req~ssr-platform-monotonic-rollback~1",oft-title="A monotonic reading earlier than one held is a failed read",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* treat a monotonic reading earlier than one it already holds of the same clock instance, under <<def-ssr-platform-comparable-monotonic-readings,comparable monotonic readings>>, as a failed read (this rollback condition applies to monotonic clock reads and does not reinterpret ordinary wall-clock adjustment as monotonic rollback).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for treating a monotonic reading earlier than one it already holds as a failed read
+Verification:: test (<<case-wc4,WC4>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-fail-closed-expired,[req&#126;ssr-platform-clock-fail-closed-expired&#126;1]>>~
+
+[[req-ssr-platform-clock-fail-closed-expired]]
+[.specitem,oft-sid="req~ssr-platform-clock-fail-closed-expired~1",oft-title="A pending bounded operation whose required clock read failed ends as expired",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* have a still-pending bounded operation that depends on a failed read of its required clock—whether monotonic or wall time—end as expired.
+Message-TTL expiry and unreadable-clock refusal causes are specialized by the transport observation rules.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for having a still-pending bounded operation that depends on a failed read of its required clock, monotonic or wall time, end as expired
+Verification:: test (<<case-wc4,WC4>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-fail-closed-no-unknown-time,[req&#126;ssr-platform-clock-fail-closed-no-unknown-time&#126;1]>>~
+
+[[req-ssr-platform-clock-fail-closed-no-unknown-time]]
+[.specitem,oft-sid="req~ssr-platform-clock-fail-closed-no-unknown-time~1",oft-title="No operation depending on a failed clock reading succeeds on an unknown time",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* treat a failed clock read as fail-closed so that no operation depending on that clock reading succeeds on an unknown time.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for treating a failed clock read as fail-closed so that no operation depending on that clock reading succeeds on an unknown time
+Verification:: test (<<case-wc4,WC4>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-fail-closed-not-left-pending,[req&#126;ssr-platform-clock-fail-closed-not-left-pending&#126;1]>>~
+
+[[req-ssr-platform-clock-fail-closed-not-left-pending]]
+[.specitem,oft-sid="req~ssr-platform-clock-fail-closed-not-left-pending~1",oft-title="Later clock recovery leaves no expired operation pending",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+After the element has a still-pending bounded operation that depends on a failed read of its required clock—whether monotonic or wall time—end as expired, it *MUST* let no later clock recovery leave that operation pending.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for letting no later clock recovery leave pending an operation that has ended as expired because a read of its required clock failed
+Verification:: test (<<case-wc4,WC4>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-fail-closed-no-late-success,[req&#126;ssr-platform-clock-fail-closed-no-late-success&#126;1]>>~
+
+[[req-ssr-platform-clock-fail-closed-no-late-success]]
+[.specitem,oft-sid="req~ssr-platform-clock-fail-closed-no-late-success~1",oft-title="Later clock recovery lets no later completion of an expired operation succeed",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+After the element has a still-pending bounded operation that depends on a failed read of its required clock—whether monotonic or wall time—end as expired, it *MUST* let no later clock recovery allow a later completion of that operation to succeed.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for letting no later clock recovery allow a later completion of an operation that has ended as expired because a read of its required clock failed to succeed
+Verification:: test (<<case-wc4,WC4>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-fail-closed-counted,[req&#126;ssr-platform-clock-fail-closed-counted&#126;1]>>~
+
+[[req-ssr-platform-clock-fail-closed-counted]]
+[.specitem,oft-sid="req~ssr-platform-clock-fail-closed-counted~1",oft-title="A pending bounded operation ended by a failed clock read is counted",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* count each still-pending bounded operation that depends on a failed read of its required clock, whether monotonic or wall time, and that ends as expired because of that failed read.
+Message-TTL expiry and unreadable-clock refusal causes are specialized by the transport observation rules.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for counting each still-pending bounded operation that depends on a failed read of its required clock and that ends as expired because of that failed read
+Verification:: test (<<case-wc4,WC4>>)
+
+[.rule-id]
+~<<req-ssr-platform-clockless-not-refused,[req&#126;ssr-platform-clockless-not-refused&#126;1]>>~
+
+[[req-ssr-platform-clockless-not-refused]]
+[.specitem,oft-sid="req~ssr-platform-clockless-not-refused~1",oft-title="An operation that needs no clock reading is not refused for an unreadable clock",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* refuse, for an unreadable clock, an operation whose contract requires no clock reading.
+Message-TTL expiry and unreadable-clock refusal causes are specialized by the transport observation rules.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for not refusing, for an unreadable clock, an operation whose contract requires no clock reading
+Verification:: test (<<case-wc4,WC4>>)
+
+[[sec-waits-and-clocks-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-wc1]]WC1
+| test
+a|
+* Run the backend wait-protocol test suite inside heap windows for each backend on every target named by its configuration, racing wake publication against wait entry after observing the expected value.
+* Expect zero lost wakes and zero runtime heap allocations.
+a|
+* <<req-ssr-platform-wait-no-lost-wake,Backend wait loses no wake after observation>>
+
+| [[case-wc2]]WC2
+| review
+a|
+* Artifact: each backend's wait and clock-read implementation plus its configuration-package contract statements.
+* Accept when the wait primitive cannot lose a post-observation wake, and every OS clock-read error path returns a reported failure without panicking or substituting another time base.
+a|
+* <<req-ssr-platform-wait-no-lost-wake,Backend wait loses no wake after observation>>
+* <<req-ssr-platform-clock-failure-reported,A backend reports a failed clock read>>
+* <<req-ssr-platform-clock-failure-no-panic,Backend never panics on failed clock read>>
+* <<req-ssr-platform-clock-failure-no-substitute,Backend never substitutes time base for failed clock>>
+
+| [[case-wc3]]WC3
+| test
+a|
+* Run element wait loops against a fault-injected backend returning spuriously, interrupted, or late.
+* Expect the element to recheck both the awaited condition and the clock before waiting again or returning.
+a|
+* <<req-ssr-platform-wait-recheck,Element rechecks awaited condition after backend wait>>
+* <<req-ssr-platform-wait-recheck-time,Element rechecks time after backend wait returns>>
+
+| [[case-wc4]]WC4
+| test
+a|
+* Run against a fault-injected backend exercising two distinct failure paths—(a) a backend-reported OS clock read error on monotonic or wall time and (b) a successful monotonic read returning a timestamp earlier than a held reading (element-detected rollback)—then restore valid clock readings. Include a pending bounded operation depending on that failed read, a non-pending operation depending on the failed read, a control operation with an independent valid reading, and a clockless operation, and verify separately that:
+** *Unknown-time fail-closed (every dependent operation):* no operation depending on the failed clock reading succeeds on an unknown time (<<req-ssr-platform-clock-fail-closed-no-unknown-time,clock-dependent operation never succeeds on unknown time>>);
+** *Terminal expiry, counting, and late-completion rejection (affected still-pending bounded operation):* the affected still-pending bounded operation ends as expired and increments the clock-failure expiry counter (<<req-ssr-platform-clock-fail-closed-expired,ends as expired>>, <<req-ssr-platform-clock-fail-closed-counted,counted>>); after valid clock readings resume, the expired operation is no longer pending (<<req-ssr-platform-clock-fail-closed-not-left-pending,not left pending>>), and injecting a late completion that arrives after clock recovery observes that completion rejected rather than succeeding (<<req-ssr-platform-clock-fail-closed-no-late-success,no late success>>);
+** *Independence and clockless controls:* the control operation holding an independent valid reading is unaffected by the unrelated failed read, ordinary wall-clock adjustments are not misclassified as monotonic rollbacks, and the unreadable clock causes no refusal of the clockless operation (<<req-ssr-platform-clockless-not-refused,clockless operation not refused>>);
+** *Adjacent observation rules:* the expired operation exposes its terminal outcome when it next runs (xref:../../up-l1/runtime/allocation-waits-clocks-and-qos.adoc#req-ssr-clock-failure-outcome-exposed[clock-failure expiry exposed when operation next runs]), a result committed before the failure is kept (xref:../../up-l1/runtime/allocation-waits-clocks-and-qos.adoc#req-ssr-clock-failure-committed-kept[failed clock read keeps already committed results]), and no frame is counted as refused merely because of the failed read outside the transport observation rules.
+* *Concurrent-read control:* two threads read the same monotonic clock with overlapping reads, obtaining `100` and `101`, and the operation holding `101` consumes it first; expect no rollback and no failed read. Then complete a read returning `200` and start a new read that returns `150`; expect a rollback treated as a failed read (<<req-ssr-platform-monotonic-rollback,monotonic rollback>>). Then, on the same instance, complete a read returning `180`; expect a second rollback, because `180` is compared with the held `200` under <<def-ssr-platform-comparable-monotonic-readings,comparable monotonic readings>> (an implementation comparing only with the last sample `150` would wrongly accept it), and a following read returning `210` to be a good reading.
+a|
+* <<req-ssr-platform-monotonic-rollback,Monotonic clock rollback counts as failed read>>
+* <<req-ssr-platform-clock-fail-closed-expired,Bounded operation with failed clock ends as expired>>
+* <<req-ssr-platform-clock-fail-closed-no-unknown-time,Clock-dependent operation never succeeds on unknown time>>
+* <<req-ssr-platform-clock-fail-closed-not-left-pending,Later clock recovery leaves no expired operation pending>>
+* <<req-ssr-platform-clock-fail-closed-no-late-success,Clock recovery never lets expired operation succeed>>
+* <<req-ssr-platform-clock-fail-closed-counted,Bounded operation ended by failed clock gets counted>>
+* <<req-ssr-platform-clockless-not-refused,Clockless operation not refused on unreadable clock>>
+|===
+
+[[sec-prefault-and-stated-contracts]]
+=== Startup prefault and stated backend contracts
+
+[[sec-prefault-and-stated-contracts-rationale]]
+Prefaulting during initialization ensures first-touch page faults happen before startup memory holds runtime structures.
+Packaging each backend's clock-source properties, wake protocol, memory ordering, and callable execution contexts gives integrators the exact facts needed to select a supported configuration without re-deriving platform assumptions (xref:../../../../elements/up-rust/claims-and-scope.adoc#claims[claims]).
+
+.Startup prefault and packaged backend contracts
+[cols="2,3,3",options="header"]
+|===
+| Contract area | What is enforced or stated | Governing rules
+
+| Startup prefault
+| Backend prefault makes given memory resident before return; element prefaults startup memory before placing anything in it.
+| <<req-ssr-platform-prefault-resident,Backend prefault service makes given memory resident>>; <<req-ssr-platform-startup-prefaulted,Element startup memory prefaulted resident before use>>
+
+| Clock-source contract
+| Clock sources, units, resolution, monotonicity, adjustment behaviour, and failure behaviour stated and packaged per configuration.
+| <<req-ssr-platform-clock-contract-stated,Backend states its clock sources per configuration>>; <<req-ssr-platform-clock-units-stated,Backend states clock units per configuration>>; <<req-ssr-platform-clock-resolution-stated,Backend states clock resolution per configuration>>; <<req-ssr-platform-clock-monotonicity-stated,Backend states clock monotonicity per configuration>>; <<req-ssr-platform-clock-adjustment-stated,Backend states clock adjustment behaviour per configuration>>; <<req-ssr-platform-clock-failure-behaviour-stated,Backend states clock failure behaviour per configuration>>; <<req-ssr-platform-clock-contract-in-package,Backend clock-source statements appear in configuration package>>
+
+| Wake protocol and memory ordering
+| Wake protocol and memory ordering stated and packaged per configuration.
+| <<req-ssr-platform-wake-contract-stated,Backend states wake protocol per configuration>>; <<req-ssr-platform-memory-ordering-stated,Backend states memory ordering per configuration>>; <<req-ssr-platform-wake-contract-in-package,Wake-protocol and ordering statements appear in package>>
+
+| Callable execution contexts
+| Valid call contexts stated per backend operation.
+| <<req-ssr-platform-contexts-stated,Backend states valid call contexts per operation>>
+|===
+
+[.rule-id]
+~<<req-ssr-platform-prefault-resident,[req&#126;ssr-platform-prefault-resident&#126;1]>>~
+
+[[req-ssr-platform-prefault-resident]]
+[.specitem,oft-sid="req~ssr-platform-prefault-resident~1",oft-title="A backend's prefault service makes the memory it is given resident",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend *MUST* have its prefault service make the memory that the service is given resident before it returns.
+The service gives no guarantee for memory that it was not given, such as memory that a serialized route obtains in runtime mode.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend, for having its prefault service make the memory that the service is given resident before it returns
+Verification:: test, review (<<case-pc1,PC1>>, <<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-startup-prefaulted,[req&#126;ssr-platform-startup-prefaulted&#126;1]>>~
+
+[[req-ssr-platform-startup-prefaulted]]
+[.specitem,oft-sid="req~ssr-platform-startup-prefaulted~1",oft-title="The element's startup memory is made resident by the prefault service before use",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* have its startup memory made resident by the prefault service of the platform backend that it uses before it places anything in it.
+Prefault residency ensures the startup pages are backed in physical memory before placement; avoiding write page faults in runtime mode additionally depends on deployment conditions—writable, non-copy-on-write page backing (e.g., write-touched writable private mappings so no copy-on-write fault remains) and the region staying resident for the instance lifetime—locking its pages is one mechanism on a paging target, and a target that does not page meets it without locking (xref:../../../../elements/up-rust/assumptions-of-use/target-and-toolchain.adoc#aou-seooc-startup-memory-resident[startup memory stays resident for the instance lifetime]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for having its startup memory made resident by the prefault service of the platform backend that it uses before placing anything in it
+Verification:: test (<<case-pc3,PC3>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-contract-stated,[req&#126;ssr-platform-clock-contract-stated&#126;1]>>~
+
+[[req-ssr-platform-clock-contract-stated]]
+[.specitem,oft-sid="req~ssr-platform-clock-contract-stated~1",oft-title="A backend states its clock sources for each configuration that uses it",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* state, for each supported configuration that uses it, its clock sources.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for stating, for each supported configuration that uses it, its clock sources
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-units-stated,[req&#126;ssr-platform-clock-units-stated&#126;1]>>~
+
+[[req-ssr-platform-clock-units-stated]]
+[.specitem,oft-sid="req~ssr-platform-clock-units-stated~1",oft-title="A backend states its clock sources' units for each configuration that uses it",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* state, for each supported configuration that uses it, the units of its clock sources.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for stating, for each supported configuration that uses it, the units of its clock sources
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-resolution-stated,[req&#126;ssr-platform-clock-resolution-stated&#126;1]>>~
+
+[[req-ssr-platform-clock-resolution-stated]]
+[.specitem,oft-sid="req~ssr-platform-clock-resolution-stated~1",oft-title="A backend states its clock sources' resolution for each configuration that uses it",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* state, for each supported configuration that uses it, the resolution of its clock sources.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for stating, for each supported configuration that uses it, the resolution of its clock sources
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-monotonicity-stated,[req&#126;ssr-platform-clock-monotonicity-stated&#126;1]>>~
+
+[[req-ssr-platform-clock-monotonicity-stated]]
+[.specitem,oft-sid="req~ssr-platform-clock-monotonicity-stated~1",oft-title="A backend states its clock sources' monotonicity for each configuration that uses it",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* state, for each supported configuration that uses it, the monotonicity of its clock sources.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for stating, for each supported configuration that uses it, the monotonicity of its clock sources
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-adjustment-stated,[req&#126;ssr-platform-clock-adjustment-stated&#126;1]>>~
+
+[[req-ssr-platform-clock-adjustment-stated]]
+[.specitem,oft-sid="req~ssr-platform-clock-adjustment-stated~1",oft-title="A backend states its clock sources' adjustment behaviour for each configuration that uses it",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* state, for each supported configuration that uses it, the adjustment behaviour of its clock sources.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for stating, for each supported configuration that uses it, the adjustment behaviour of its clock sources
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-failure-behaviour-stated,[req&#126;ssr-platform-clock-failure-behaviour-stated&#126;1]>>~
+
+[[req-ssr-platform-clock-failure-behaviour-stated]]
+[.specitem,oft-sid="req~ssr-platform-clock-failure-behaviour-stated~1",oft-title="A backend states its clock sources' failure behaviour for each configuration that uses it",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* state, for each supported configuration that uses it, the failure behaviour of its clock sources.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for stating, for each supported configuration that uses it, the failure behaviour of its clock sources
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-clock-contract-in-package,[req&#126;ssr-platform-clock-contract-in-package&#126;1]>>~
+
+[[req-ssr-platform-clock-contract-in-package]]
+[.specitem,oft-sid="req~ssr-platform-clock-contract-in-package~1",oft-title="A backend's clock-source statements are in each configuration's package",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* give the statements that it makes, for each supported configuration that uses it, of its clock sources and of their units, resolution, monotonicity, adjustment and failure behaviour in the package of that configuration.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for giving its statements of its clock sources and of their units, resolution, monotonicity, adjustment and failure behaviour in the package of each supported configuration that uses it
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-wake-contract-stated,[req&#126;ssr-platform-wake-contract-stated&#126;1]>>~
+
+[[req-ssr-platform-wake-contract-stated]]
+[.specitem,oft-sid="req~ssr-platform-wake-contract-stated~1",oft-title="A backend states its wake protocol for each configuration that uses it",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* state, for each supported configuration that uses it, its wake protocol.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for stating, for each supported configuration that uses it, its wake protocol
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-memory-ordering-stated,[req&#126;ssr-platform-memory-ordering-stated&#126;1]>>~
+
+[[req-ssr-platform-memory-ordering-stated]]
+[.specitem,oft-sid="req~ssr-platform-memory-ordering-stated~1",oft-title="A backend states its memory ordering for each configuration that uses it",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* state, for each supported configuration that uses it, its memory ordering.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for stating, for each supported configuration that uses it, its memory ordering
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-wake-contract-in-package,[req&#126;ssr-platform-wake-contract-in-package&#126;1]>>~
+
+[[req-ssr-platform-wake-contract-in-package]]
+[.specitem,oft-sid="req~ssr-platform-wake-contract-in-package~1",oft-title="A backend's wake-protocol and memory-ordering statements are in each configuration's package",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* give the statements that it makes, for each supported configuration that uses it, of its wake protocol and of its memory ordering in the package of that configuration.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for giving its statements of its wake protocol and of its memory ordering in the package of each supported configuration that uses it
+Verification:: review (<<case-pc2,PC2>>)
+
+[.rule-id]
+~<<req-ssr-platform-contexts-stated,[req&#126;ssr-platform-contexts-stated&#126;1]>>~
+
+[[req-ssr-platform-contexts-stated]]
+[.specitem,oft-sid="req~ssr-platform-contexts-stated~1",oft-title="A backend states the contexts from which each operation may be called",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+Each platform backend of the element *MUST* state, in the package of each supported configuration that uses it, the execution contexts from which each operation may be called.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each platform backend of the element (part E4), for stating, in the package of each supported configuration that uses it, the execution contexts from which each operation may be called
+Verification:: review (<<case-pc2,PC2>>)
+
+[[sec-prefault-and-stated-contracts-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-pc1]]PC1
+| test
+a|
+* Invoke each backend's prefault service on every target named by its configuration over a fresh writable startup region (under the deployment's stated writable, non-copy-on-write mapping conditions, including a private anonymous mapping case that would fault on write if only read-touched).
+* *Service result (credited to this case's item):* immediately upon prefault return, the full supplied region is resident (via OS residency query where available).
+* *Deployment result (recorded separately, not credited to the prefault service):* a subsequent runtime-mode write pass across every page of the prefaulted region incurs zero minor or major page faults. This pass also depends on preconditions that the integrator establishes for the deployment before runtime mode: writable, non-copy-on-write page backing, and the region staying resident for the instance lifetime, by locking its pages or any other mechanism, or inherently on a target that does not page (xref:../../../../elements/up-rust/assumptions-of-use/target-and-toolchain.adoc#aou-seooc-startup-memory-resident[startup memory stays resident for the instance lifetime]; see also <<req-ssr-platform-startup-prefaulted,element startup memory prefaulted resident before use>>). A fault in this pass with those preconditions unmet is a deployment finding, not a prefault-service failure.
+a|
+* <<req-ssr-platform-prefault-resident,Backend prefault service makes given memory resident>>
+
+| [[case-pc2]]PC2
+| review
+a|
+* Artifact: each backend's prefault implementation and configuration-package contract statements.
+* Accept when prefault residency matches target paging semantics and every configuration package states clock sources, units, resolution, monotonicity, adjustment behaviour, failure behaviour, wake protocol, memory ordering, and valid call contexts per operation.
+a|
+* <<req-ssr-platform-prefault-resident,Backend prefault service makes given memory resident>>
+* <<req-ssr-platform-clock-contract-stated,Backend states its clock sources per configuration>>
+* <<req-ssr-platform-clock-units-stated,Backend states clock units per configuration>>
+* <<req-ssr-platform-clock-resolution-stated,Backend states clock resolution per configuration>>
+* <<req-ssr-platform-clock-monotonicity-stated,Backend states clock monotonicity per configuration>>
+* <<req-ssr-platform-clock-adjustment-stated,Backend states clock adjustment behaviour per configuration>>
+* <<req-ssr-platform-clock-failure-behaviour-stated,Backend states clock failure behaviour per configuration>>
+* <<req-ssr-platform-clock-contract-in-package,Backend clock-source statements appear in configuration package>>
+* <<req-ssr-platform-wake-contract-stated,Backend states wake protocol per configuration>>
+* <<req-ssr-platform-memory-ordering-stated,Backend states memory ordering per configuration>>
+* <<req-ssr-platform-wake-contract-in-package,Wake-protocol and ordering statements appear in package>>
+* <<req-ssr-platform-contexts-stated,Backend states valid call contexts per operation>>
+
+| [[case-pc3]]PC3
+| test
+a|
+* Instrument startup-memory initialization with a tracing prefault service and placement recorder.
+* Expect the element to invoke prefault across its startup memory and make it resident strictly before placing any object into it.
+a|
+* <<req-ssr-platform-startup-prefaulted,Element startup memory prefaulted resident before use>>
+|===

@@ -1,0 +1,475 @@
+= Inner wire wrapping, E2E headers, and wire identity
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+The end-to-end protection wire (`+E2e<W>+`) wraps an ordinary wire `+W+` that independently meets its contract for the same message type. Each wire keeps its own contract. The wrapper preserves the inner encoding and places a 32-byte topic header or 48-byte RPC header before it in the frame.
+
+Native wrapping uses the native protection composition. For serialized framing, including the permitted header write order, see <<serialized-inner-wire.adoc#sec-e2e-serialized-inner-wire-duties,serialized-wire E2E duties>>.
+
+Part of xref:README.adoc[E2E wire safety requirements].
+
+== End-to-end protection wire
+
+[[sec-e2e-wrapping-and-serialized-inner]]
+=== Wrapping inner wires, header placement and serialized-wire rules
+
+For a native value of size `N` and alignment `A`, round header length `H` up to a multiple of `A` to get `I`. Compute both `I` and `E = I + N` with checked arithmetic. The gap is empty when `I = H`.
+Checked arithmetic is not the only bound: the native profile also admits at most 8192 outer octets, and setup refuses a route whose `E` overflows or exceeds that limit, naming the route and the type (xref:../../../../../../up-l1/wires/e2e-profile-v1/native-profile-v1.adoc#req-wire-e2e-native-extent-limit[routes over 8192 outer octets are refused], xref:../../../../../../up-l1/wires/e2e-profile-v1/native-profile-v1.adoc#req-wire-e2e-native-extent-refusal-route-named[oversized outer extent refusal names the route], xref:../../../../../../up-l1/wires/e2e-profile-v1/native-profile-v1.adoc#req-wire-e2e-native-extent-refusal-type-named[oversized outer extent refusal names the type]).
+
+....
+Serialized frame with inner payload   [header H][unchanged inner encoding]
+Native topic, request or Value        [header H][gap H..I][value I..E]
+Native Control or Failed response     [method header H = 48]
+....
+
+A native Value can have extent `H` when `N = 0` and `I = H`. On a topic or request route, the shape selector always chooses the value branch after extent admission without reading a result or status field (a topic header has neither, and on a 32-byte zero-sized topic octets 29–31 are stored CRC bytes; <<native-protection-and-sets.adoc#req-ssr-e2e-native-shape-selector-topic-request-value,topic and request routes take value branch>>); on a request route, the subsequent method-row check still reads and validates the request's result and status fields (<<rpc-method-headers.adoc#req-ssr-e2e-request-result,request result>>, <<rpc-method-headers.adoc#req-ssr-e2e-request-status,request status>>) and refuses a malformed request as corrupt even when the CRC is valid (<<native-protection-and-sets.adoc#case-np5,NP5>>). Only on a response route where `P = E = H` (= 48) does the <<native-protection-and-sets.adoc#req-ssr-e2e-native-shape-selector-equal-value,Value result and status>> pair `(0, 0)` select the value checks while <<native-protection-and-sets.adoc#req-ssr-e2e-native-shape-selector-equal-header-only,other result and status pairs>> select the header-only checks. These native shapes place no header-only requirement on serialized refusals.
+
+_Numerical geometry examples:_ `(H, A, N) = (48, 64, 64)` gives `I = 64`, `E = 128`, and a 16-byte initialized alignment gap `[48, 64)` excluded from the CRC; `(H, A, N) = (48, 1, 0)` gives `I = 48` and `E = 48 = H`, so `(result, status)` disambiguates a zero-sized Value from a Control or Failed response; `(H, A, N) = (48, 16, 8160)` gives `I = 48` and `E = 8208`, which checked arithmetic computes without overflow but which exceeds 8192, so setup refuses the route by name.
+
+.E2E wrapping, framing, and identity overview
+[cols="2,4,3",options="header"]
+|===
+| Aspect | Required E2E wire behavior | Governing rules
+
+| Inner wire wrapping and native geometry
+| Wrap an independently conforming ordinary wire for the same message type and preserve its encoded bytes. Use only the native protection composition for a native wire, with checked calculations for `I` and `E`.
+| <<req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>; <<req-ssr-e2e-wraps-native-only-as-composition,native protection composition>>; <<req-ssr-e2e-native-inner-offset-checked-arithmetic,checked inner offset I>>; <<req-ssr-e2e-native-value-extent-checked-arithmetic,checked value extent E>>; <<req-ssr-e2e-inner-bytes-unchanged,inner bytes unchanged>>
+
+| E2E headers and CRC
+| Both headers carry the data ID, counter, incarnation, length and CRC. Topics and RPC requests carry the sender's data ID, counter, and incarnation; RPC responses carry the server/method data ID while echoing the request's counter and incarnation. The topic header covers publications and notifications; the RPC header adds method fields. The CRC covers every other header field and the inner payload; under the native protection composition a value-carrying frame adds only the value's meaningful spans, and a Control or Failed response adds nothing after the method-header prefix `[0,40)`.
+| <<req-ssr-e2e-header-added,Header added>>; <<req-ssr-e2e-header-topic-size,32-byte topic header>>; <<req-ssr-e2e-header-rpc-size,48-byte RPC header>>; <<req-ssr-e2e-header-documented-formats,documented header formats>>; <<req-ssr-e2e-header-fields,data ID>>, <<req-ssr-e2e-header-carries-counter,counter>>, <<req-ssr-e2e-header-carries-incarnation,topic and request incarnation>>, <<rpc-method-headers.adoc#req-ssr-e2e-response-incarnation-echoed,response incarnation echo>>, <<req-ssr-e2e-header-carries-length,length>>, <<req-ssr-e2e-header-carries-crc,CRC>>, and <<req-ssr-e2e-header-method-extra-fields,RPC fields>>
+
+| Self-identity, max length, and heap claims
+| State the wrapper’s identity, private-use encoding and the inner wire’s heap claims by direction. The wrapper adds no heap use. On a serialized route, the E2E wire maps a finite inner largest encoding `M` to mathematical `M + H` (exact when the inner one is) and maps no finite inner largest encoding to no finite maximum (with the route's configured payload bound `B` sizing the frame); separately, the element refuses route setup for a bounded serialized inner wire whose checked `M + H` overflows declared extent arithmetic or exceeds `2^32 − 1` octets (header `Length` field capacity) or the serialized composition's physical `P_max`. Under the native protection composition, the maximum is exact at `E = round_up(H, A) + N` (distinct from actual response extents: `E` for `Value` and `H` for `Control` or `Failed`).
+| <<req-ssr-e2e-self-identity-stated,Self-identity>>; <<req-ssr-e2e-self-encoding-stated,private-use encoding>>; <<req-ssr-e2e-max-length-stated,max length includes header>>; <<req-ssr-e2e-serialized-maximum-setup-refused,bounded serialized maximum setup refusal>>; <<req-ssr-e2e-native-max-length-e,native max length E>>; <<req-ssr-e2e-max-length-exact,exact max length>>; <<req-ssr-e2e-no-own-heap,no own heap>>; <<req-ssr-e2e-inner-heap-stated,inner heap claims stated>>
+
+| Sequenced contract and serialized-inner-wire duties
+| Meets the sequenced wire contract; on serialized routes meets the serialized-wire duties with two replacements (state-driven acceptance and optional post-payload header write order) detailed in <<serialized-inner-wire.adoc#sec-e2e-serialized-inner-wire-duties,serialized-wire E2E duties>>.
+| <<req-ssr-e2e-sequenced-contract,Sequenced wire contract>>; <<serialized-inner-wire.adoc#req-ssr-e2e-serialized-duties,serialized-wire duties with two replacements>>; <<serialized-inner-wire.adoc#req-ssr-e2e-header-after-payload-permitted,post-payload header write order>>
+|===
+
+=== Inner wire wrapping and native geometry
+
+[.rule-id]
+~<<req-ssr-e2e-wraps-any-wire,[req&#126;ssr-e2e-wraps-any-wire&#126;1]>>~
+
+[[req-ssr-e2e-wraps-any-wire]]
+[.specitem,oft-sid="req~ssr-e2e-wraps-any-wire~1",oft-title="The E2E wire wraps any conforming ordinary wire of the same message type",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire, `+E2e<W>+`, *MUST* wrap any ordinary wire `+W+` that meets its wire contract on its own, for the same message type.
+Wrapping of the native wire only as the native protection composition is stated in <<req-ssr-e2e-wraps-native-only-as-composition,E2E wraps native wires via native protection composition>>.
+
+*Two wires, two contracts.*
+
+* The selected inner wire is an ordinary wire, and the two wires are a composition, in which each keeps its own wire contract (xref:../wire-contract-and-safety.adoc#req-ssr-wire-scope[what a wire is, and the wire contract]).
+A requirement on a wire's heap class applies to each wire separately, under that requirement's own condition, as the xref:../heap-claims-and-wire-boundary.adoc[heap-free claims, wire disclosures and memory-safety boundary] chapter states; the individual heap-class items are listed in the trace list at the end of this item.
+* A duty that an item gives the E2E wire is no duty of the inner wire.
+
+*The native protection composition.*
+The native protection composition is the E2E wire wrapping the native wire.
+On a route that selects it:
+
+* *Extents.* With H the header's length, and A and N the inner type's alignment and size, the inner offset I is H rounded up to a multiple of A, and the value extent E is I + N (each computed with checked arithmetic under <<req-ssr-e2e-native-inner-offset-checked-arithmetic,protected-native inner offset I uses checked arithmetic>> and <<req-ssr-e2e-native-value-extent-checked-arithmetic,protected-native value extent E uses checked arithmetic>>).
+P is the payload length that a frame's physical header declares.
+N stays the type's size wherever a native type's size is declared or reported (xref:../../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-size-declared[native type size declared as its memory size] and xref:../../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-size-exact[native type size is declared exactly], "Size").
+* *The gap.* In a value-carrying frame (a topic or request frame, or a Value response, each of outer extent E), the inner alignment gap — the bytes from H to I — exists only where A does not divide H; an H-only Control or Failed response has outer extent H and contains no inner alignment gap.
+* *A value of size zero.* Where N is 0, E is I: the outer payload is present, and its extent is never zero.
+A view of a value of size zero still needs an address that is not null and is a multiple of A (enforced on the value branch by xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-inner-address[invalid inner value address refused as native shape]).
+* *The admitted set.* The outer extents that a route admits are E on a topic's or a request's route, and E and H on a response route.
+
+_Heap-class items that each wire keeps under its own condition:_
+
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-operations[under a heap-free claim, describing allocates nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-describing-frees-nothing[under a heap-free claim, describing frees nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-sizing-allocates-nothing[under a heap-free claim, sizing allocates nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-sizing-frees-nothing[under a heap-free claim, sizing frees nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-encoding-allocates-nothing[under a heap-free claim, encoding allocates nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-encoding-frees-nothing[under a heap-free claim, encoding frees nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-decoding-allocates-nothing[under a heap-free claim, decoding allocates nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-decoding-frees-nothing[under a heap-free claim, decoding frees nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-claim-tested[heap-free decode replacement allocates no heap memory]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-destroy-allocates-nothing[heap-free decoded value destruction allocates nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-replace-frees-nothing[heap-free decode replacement frees no memory]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-destroy-frees-nothing[heap-free decoded value destruction frees nothing]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-exact-size[heap-free reported exact size matches written bytes]
+* xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-input-only[heap-free decode ignores prior slot contents]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test, heap-window (<<serialized-inner-wire.adoc#case-wr1,WR1>>, <<serialized-inner-wire.adoc#case-wr2,WR2>>, <<serialized-inner-wire.adoc#case-wr3,WR3>>, <<serialized-inner-wire.adoc#case-wr4,WR4>>, <<serialized-inner-wire.adoc#case-wr5,WR5>>)
+
+*Rationale.*
+Wrapping preserves the inner wire as a separate choice, and the wrapper can claim only the heap behavior and size guarantees that the combined encoding supports.
+
+_The native protection composition._
+A native route gives an owner-bound view and takes no staged copy, so the serialized duties of an owned decode do not fit it.
+The composition keeps the capability: the value is initialized once in its final storage and checked in place, and its padding, which has no meaning, is left out of the CRC.
+A type whose coverage cannot be established is refused for this composition only, and stays an ordinary native type.
+
+[.rule-id]
+~<<req-ssr-e2e-wraps-native-only-as-composition,[req&#126;ssr-e2e-wraps-native-only-as-composition&#126;1]>>~
+
+[[req-ssr-e2e-wraps-native-only-as-composition]]
+[.specitem,oft-sid="req~ssr-e2e-wraps-native-only-as-composition~1",oft-title="Where the inner wire is the native wire, the E2E wire wraps it only as the native protection composition",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+Where the inner wire `+W+` is the native wire, the E2E wire, `+E2e<W>+`, *MUST* wrap the native wire only as the native protection composition of <<req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition".
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr4,WR4>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-inner-offset-checked-arithmetic,[req&#126;ssr-e2e-native-inner-offset-checked-arithmetic&#126;1]>>~
+
+[[req-ssr-e2e-native-inner-offset-checked-arithmetic]]
+[.specitem,oft-sid="req~ssr-e2e-native-inner-offset-checked-arithmetic~1",oft-title="Under the native protection composition, the inner offset I is computed with checked arithmetic",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), whenever the E2E wire computes the inner offset I (the header's length H rounded up to a multiple of the inner type's alignment A), the E2E wire *MUST* perform that computation with checked arithmetic.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr4,WR4>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-value-extent-checked-arithmetic,[req&#126;ssr-e2e-native-value-extent-checked-arithmetic&#126;1]>>~
+
+[[req-ssr-e2e-native-value-extent-checked-arithmetic]]
+[.specitem,oft-sid="req~ssr-e2e-native-value-extent-checked-arithmetic~1",oft-title="Under the native protection composition, the value extent E is computed with checked arithmetic",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), whenever the E2E wire computes the value extent E (the inner offset I plus the inner type's size N), the E2E wire *MUST* perform that computation with checked arithmetic.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr4,WR4>>)
+
+[.rule-id]
+~<<req-ssr-e2e-inner-bytes-unchanged,[req&#126;ssr-e2e-inner-bytes-unchanged&#126;1]>>~
+
+[[req-ssr-e2e-inner-bytes-unchanged]]
+[.specitem,oft-sid="req~ssr-e2e-inner-bytes-unchanged~1",oft-title="The E2E wire leaves the inner wire's encoded bytes unchanged",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The inner wire.*
+The E2E wire *MUST* leave the inner wire's encoded bytes unchanged.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr2,WR2>>)
+
+=== E2E headers and fields
+
+[.rule-id]
+~<<req-ssr-e2e-header-added,[req&#126;ssr-e2e-header-added&#126;1]>>~
+
+[[req-ssr-e2e-header-added]]
+[.specitem,oft-sid="req~ssr-e2e-header-added~1",oft-title="The E2E wire adds a header",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* add a header.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-topic-size,[req&#126;ssr-e2e-header-topic-size&#126;1]>>~
+
+[[req-ssr-e2e-header-topic-size]]
+[.specitem,oft-sid="req~ssr-e2e-header-topic-size~1",oft-title="On a topic, the header that the E2E wire adds is 32 bytes",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+Each header that the E2E wire adds on a topic *MUST* be 32 bytes.
+In this E2E protection contract, a topic is a route of published messages or of notifications.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-rpc-size,[req&#126;ssr-e2e-header-rpc-size&#126;1]>>~
+
+[[req-ssr-e2e-header-rpc-size]]
+[.specitem,oft-sid="req~ssr-e2e-header-rpc-size~1",oft-title="On an RPC route, the header that the E2E wire adds is 48 bytes",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+Each header that the E2E wire adds on an RPC route *MUST* be 48 bytes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-documented-formats,[req&#126;ssr-e2e-header-documented-formats&#126;1]>>~
+
+[[req-ssr-e2e-header-documented-formats]]
+[.specitem,oft-sid="req~ssr-e2e-header-documented-formats~1",oft-title="The header that the E2E wire adds is in the formats of the documented header format",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+Each header that the E2E wire adds *MUST* be in the formats of xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-header-format[the E2E header has one documented format], xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-header-format-method[RPC routes use a fixed 48-byte method header].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-fields,[req&#126;ssr-e2e-header-fields&#126;1]>>~
+
+[[req-ssr-e2e-header-fields]]
+[.specitem,oft-sid="req~ssr-e2e-header-fields~1",oft-title="The E2E header carries a data ID",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* carry a data ID in the header that it adds (<<req-ssr-e2e-header-added,the E2E wire adds a header>>, <<req-ssr-e2e-header-topic-size,E2E topic headers are 32 bytes long>>, <<req-ssr-e2e-header-rpc-size,E2E RPC route headers are 48 bytes long>> and <<req-ssr-e2e-header-documented-formats,E2E wire headers follow documented header formats>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-carries-counter,[req&#126;ssr-e2e-header-carries-counter&#126;1]>>~
+
+[[req-ssr-e2e-header-carries-counter]]
+[.specitem,oft-sid="req~ssr-e2e-header-carries-counter~1",oft-title="The E2E header carries a counter",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* carry a counter in the header that it adds (<<req-ssr-e2e-header-added,the E2E wire adds a header>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-carries-incarnation,[req&#126;ssr-e2e-header-carries-incarnation&#126;1]>>~
+
+[[req-ssr-e2e-header-carries-incarnation]]
+[.specitem,oft-sid="req~ssr-e2e-header-carries-incarnation~1",oft-title="On a topic or RPC request route, the E2E header carries the sender's incarnation",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a topic or RPC request route, the E2E wire *MUST* carry the sender's incarnation in the header that it adds (<<req-ssr-e2e-header-added,the E2E wire adds a header>>); on an RPC response, the server carries its own server/method data ID while echoing the request's counter and incarnation, a separate rule (*response echo:* <<rpc-method-headers.adoc#req-ssr-e2e-response-incarnation-echoed,E2E responses echo the request incarnation>> and xref:../../../../../../up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-profile-v1[E2E wire uses one header and CRC record]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-carries-length,[req&#126;ssr-e2e-header-carries-length&#126;1]>>~
+
+[[req-ssr-e2e-header-carries-length]]
+[.specitem,oft-sid="req~ssr-e2e-header-carries-length~1",oft-title="The E2E header carries the frame's length",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* carry the frame's length in the header that it adds (<<req-ssr-e2e-header-added,the E2E wire adds a header>>).
+Here, _the frame's length_ is the value of the header Length field, the complete outer extent P (xref:../../../../../../up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-length-value[Length field carries outer extent P]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-carries-crc,[req&#126;ssr-e2e-header-carries-crc&#126;1]>>~
+
+[[req-ssr-e2e-header-carries-crc]]
+[.specitem,oft-sid="req~ssr-e2e-header-carries-crc~1",oft-title="The E2E header carries a CRC over every other header field and the protected inner bytes",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* carry in the header that it adds (<<req-ssr-e2e-header-added,the E2E wire adds a header>>) a CRC over every other header field and the inner payload, or under the native protection composition over every other header field and, on a value-carrying frame only, the inner value's meaningful spans in place of the inner payload (<<native-protection-and-sets.adoc#req-ssr-e2e-native-crc-coverage,protected-native CRC covers non-CRC header and meaningful spans>>).
+A Control or Failed response carries no value, so it adds no spans and its CRC covers only the method-header prefix `[0,40)` (<<protected-native-responses.adoc#req-ssr-e2e-native-response-crc-input,protected-native response shapes hash closed-table CRC spans>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-method-extra-fields,[req&#126;ssr-e2e-header-method-extra-fields&#126;1]>>~
+
+[[req-ssr-e2e-header-method-extra-fields]]
+[.specitem,oft-sid="req~ssr-e2e-header-method-extra-fields~1",oft-title="A method header also carries the additional fields of the documented header format",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route, the E2E wire *MUST* also carry in the method header that it adds (<<req-ssr-e2e-header-added,the E2E wire adds a header>>) the additional method-header fields that xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-header-format[the E2E header has one documented format] and xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-header-format-method[RPC routes use a fixed 48-byte method header] add.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>)
+
+=== Wire self-identity, maximum length, and sequenced contract
+
+[.rule-id]
+~<<req-ssr-e2e-self-identity-stated,[req&#126;ssr-e2e-self-identity-stated&#126;1]>>~
+
+[[req-ssr-e2e-self-identity-stated]]
+[.specitem,oft-sid="req~ssr-e2e-self-identity-stated~1",oft-title="The E2E wire states its own wire identity",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* state its own wire identity.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr7,WR7>>)
+
+[.rule-id]
+~<<req-ssr-e2e-self-encoding-stated,[req&#126;ssr-e2e-self-encoding-stated&#126;1]>>~
+
+[[req-ssr-e2e-self-encoding-stated]]
+[.specitem,oft-sid="req~ssr-e2e-self-encoding-stated~1",oft-title="The E2E wire states its own payload encoding from the private-use range",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* state its own payload encoding from the private-use range.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr8,WR8>>)
+
+[.rule-id]
+~<<req-ssr-e2e-max-length-stated,[req&#126;ssr-e2e-max-length-stated&#126;3]>>~
+
+[[req-ssr-e2e-max-length-stated]]
+[.specitem,oft-sid="req~ssr-e2e-max-length-stated~3",oft-title="The E2E wire's maximum encoded length includes the header",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a serialized route, the E2E wire *MUST* declare its maximum encoded length by mapping a finite inner largest encoding `M` to the mathematical sum `M + H` (`H = 32` bytes on a topic route and `H = 48` bytes on an RPC route) and mapping an inner wire that states no finite largest encoding to no finite maximum.
+
+* *Serialized inner wire with a finite largest encoding `M`:* The wire declaration maps `M` to mathematical `M + H` (exact when the inner wire's maximum is exact, governed separately by <<req-ssr-e2e-max-length-exact,Exact inner wires yield exact E2E maximum lengths>>).
+Separately from that wire declaration, route-setup refusal when checked `M + H` overflows the declared extent arithmetic or exceeds the four-octet header `Length` field capacity (`2^32 − 1` octets; xref:../../../../../../up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-length-value[header Length carries complete outer extent P]) or the serialized composition's physical `P_max` (xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#sec-e2e-serialized-record[serialized composition record] and xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-record-hamming-distance[CRC Hamming distance and physical `P_max`]) is an independent element requirement (<<req-ssr-e2e-serialized-maximum-setup-refused,bounded serialized maximum setup refusal>>).
+* *Serialized inner wire with no finite largest encoding:* Where the inner wire states that it has no finite largest encoding (xref:../serialized/format-and-encoding.adoc#req-ssr-wire-largest-encoding-stated[serialized wire states largest encoding or none]), the E2E wire states no finite maximum either; the route's configured outer payload bound `B`—distinct from the format's grammar maximum, the local writer's output maximum, evolved-reader admissible input, and the composition's physical `P_max`, while counting the header like every other byte and staying within the four-octet header `Length` field capacity (`2^32 − 1` octets; xref:../../../../../../up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-length-value[header Length carries complete outer extent P]) and the serialized composition's physical `P_max` (xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#sec-e2e-serialized-record[serialized composition record] and xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-record-hamming-distance[CRC Hamming distance and physical `P_max`])—sizes the frame (xref:../../runtime/mode-entry.adoc#req-ssr-mode-entry-unbounded-wire[route without encoding or payload bound refused]).
+* *Native protection composition (imported separately):* Under the native protection composition (<<req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the serialized formula `M + H` does not apply where alignment `A` does not divide `H`; the native maximum encoded length `E = round_up(H, A) + N` and its exactness are imported separately from <<req-ssr-e2e-native-max-length-e,protected-native E2E wire maximum encoded length is E>> and <<req-ssr-e2e-max-length-exact,Exact inner wires yield exact E2E maximum lengths>>.
+Separate from that maximum encoded length, actual outer extents on a native response route are `E` for a `Value` response and `H` for a `Control` or `Failed` response.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr9,WR9>>)
+
+[.rule-id]
+~<<req-ssr-e2e-serialized-maximum-setup-refused,[req&#126;ssr-e2e-serialized-maximum-setup-refused&#126;1]>>~
+
+[[req-ssr-e2e-serialized-maximum-setup-refused]]
+[.specitem,oft-sid="req~ssr-e2e-serialized-maximum-setup-refused~1",oft-title="Bounded serialized E2E route setup is refused when M + H overflows or exceeds Length capacity or composition P_max",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For a bounded serialized inner wire, the element *MUST* refuse route setup if checked `M + H` overflows the declared extent arithmetic or the sum exceeds either `2^32 − 1` octets or the serialized composition’s physical `P_max`.
+
+Here `M` is the inner serialized wire's stated finite largest encoding and `H` is the E2E header length (`32` octets on a topic route and `48` octets on an RPC route; <<req-ssr-e2e-max-length-stated,max length includes header>>), `2^32 − 1` octets is the four-octet header `Length` field capacity (xref:../../../../../../up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-length-value[header Length carries complete outer extent P]), and `P_max` is the selected serialized composition's physical outer-extent bound (xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#sec-e2e-serialized-record[serialized composition record] and xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-record-hamming-distance[CRC Hamming distance and physical `P_max`]).
+This setup guard is distinct from the route's configured outer payload bound `B`, the format's grammar maximum, and evolved-reader admissible input.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<serialized-inner-wire.adoc#case-wr9a,WR9A>>)
+
+[NOTE]
+====
+*Four distinct length quantities explained.*
+On routes selecting the E2E wire, keep four length quantities separate (and distinct from the serialized composition's physical `P_max` and the four-octet header `Length` field capacity):
+
+* *Grammar maximum:* the longest encoding permitted by the declared format specification for the route's type (which may be unbounded, including under schema evolution or unknown fields).
+* *Writer output maximum:* the largest encoding the local wire's encoder can emit (`M + H` for a bounded serialized inner wire of largest encoding `M`, or `E = round_up(H, A) + N` under the native protection composition); an evolved peer writer using a larger compatible schema can emit frames longer than a local writer's own output maximum.
+* *Reader admissible input:* the outer extents the receiver accepts on the wire—on a serialized route, bounded by the header `Length` field capacity (`2^32 − 1` octets; xref:../../../../../../up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-length-value[header Length carries complete outer extent P]), the serialized composition's physical `P_max` (xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#sec-e2e-serialized-record[serialized composition record] and xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-record-hamming-distance[CRC Hamming distance and physical `P_max`]), and the route's configured payload bound `B` (not artificially capped at a local writer's smaller output maximum when `B` permits evolved inputs); on a native route, restricted to the closed admitted extent set (`+{E}+` on topics and requests, `{E, H}` on responses, capped at 8192 octets).
+* *Route limit (configured payload bound `B`):* the route's configured outer payload bound (counting the E2E header and any inner alignment gap), distinct from the serialized composition's physical `P_max`, which sizes framing and storage when the wire states no finite maximum and caps admitted outer extents on the route.
+====
+
+[.rule-id]
+~<<req-ssr-e2e-native-max-length-e,[req&#126;ssr-e2e-native-max-length-e&#126;1]>>~
+
+[[req-ssr-e2e-native-max-length-e]]
+[.specitem,oft-sid="req~ssr-e2e-native-max-length-e~1",oft-title="Under the native protection composition, the E2E wire's maximum encoded length is E",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*What it states about itself.*
+Under the native protection composition (<<req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* make its maximum encoded length E.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wrh1,WRH1>>, <<serialized-inner-wire.adoc#case-wr10,WR10>>)
+
+[.rule-id]
+~<<req-ssr-e2e-max-length-exact,[req&#126;ssr-e2e-max-length-exact&#126;1]>>~
+
+[[req-ssr-e2e-max-length-exact]]
+[.specitem,oft-sid="req~ssr-e2e-max-length-exact~1",oft-title="The E2E wire's maximum encoded length is exact when the inner wire's is",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* make its maximum encoded length exact when the inner wire's maximum encoded length is.
+
+The native maximum `E` is a separate item (<<req-ssr-e2e-native-max-length-e,protected-native E2E wire maximum encoded length is E>>).
+Under the native protection composition (<<req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the maximum encoded length is exact at `E = round_up(H, A) + N` (<<req-ssr-e2e-native-max-length-e,protected-native E2E wire maximum encoded length is E>>); distinct from that maximum, actual outer extents on a native response route are `E` for a `Value` response and `H` for a `Control` or `Failed` response.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr11,WR11>>, <<serialized-inner-wire.adoc#case-wr12,WR12>>)
+
+[.rule-id]
+~<<req-ssr-e2e-no-own-heap,[req&#126;ssr-e2e-no-own-heap&#126;1]>>~
+
+[[req-ssr-e2e-no-own-heap]]
+[.specitem,oft-sid="req~ssr-e2e-no-own-heap~1",oft-title="The E2E wire adds no heap use of its own",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST NOT* add heap use of its own.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<serialized-inner-wire.adoc#case-wrh3,WRH3>>)
+
+[.rule-id]
+~<<req-ssr-e2e-inner-heap-stated,[req&#126;ssr-e2e-inner-heap-stated&#126;1]>>~
+
+[[req-ssr-e2e-inner-heap-stated]]
+[.specitem,oft-sid="req~ssr-e2e-inner-heap-stated~1",oft-title="The E2E wire states the inner wire's heap claim for each direction",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* state the inner wire's heap claim for each direction.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr13,WR13>>)
+
+[.rule-id]
+~<<req-ssr-e2e-sequenced-contract,[req&#126;ssr-e2e-sequenced-contract&#126;1]>>~
+
+[[req-ssr-e2e-sequenced-contract]]
+[.specitem,oft-sid="req~ssr-e2e-sequenced-contract~1",oft-title="The E2E wire meets the wire contract as a sequenced wire meets it",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The E2E wire *MUST* meet the wire contract as a sequenced wire meets it, because it is a sequenced wire (xref:../wire-contract-and-safety.adoc#req-ssr-wire-scope[what a wire is, and the wire contract]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<serialized-inner-wire.adoc#case-wr1,WR1>>, <<serialized-inner-wire.adoc#case-wr14,WR14>>)

@@ -2,116 +2,712 @@
 :toc: preamble
 :sectnums:
 
-The key words "*MUST*", "*MUST NOT*", "*REQUIRED*", "*SHALL*", "*SHALL NOT*", "*SHOULD*", "*SHOULD NOT*", "*RECOMMENDED*", "*MAY*", and "*OPTIONAL*" in this document are to be interpreted as described in https://www.rfc-editor.org/info/bcp14[IETF BCP14 (RFC2119 & RFC8174)]
+// SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
 
-----
-SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+Dispatchers (used synonymously with _routers_ in this chapter) forward xref:../../basics/umessage.adoc[uProtocol messages (`UMessage`)] between uEntities using header `source` and `sink` attributes without needing to inspect message payloads.
+Four composable roles—uBus, uStreamer, Cloud Gateway, and Device Proxy Router (DPR)—cover single-transport switching, cross-transport bridging, cloud edge routing, and indirect device proxying.
 
-See the NOTICE file(s) distributed with this work for additional
-information regarding copyright ownership.
+A dispatcher answers for one hop at a time.
+For each message it admits, it either hands the message over to the next hop through xref:../../up-l1/utransport.adoc#send[`UTransport::send`], keeps it for a bounded number of retries, or ends its journey at this hop.
+A message that ends here is _lost_ from this dispatcher's point of view: the dispatcher accounts for the loss with exactly one cause and, for an RPC request, tries to tell the caller why.
+The chapter follows that path: <<sec-dispatcher-forwarding,forwarding>>, <<sec-dispatcher-retry,retention and retry>>, <<sec-dispatcher-ttl,time-to-live at the hop>>, <<sec-dispatcher-loss,loss and its selected cause>> and <<sec-dispatcher-rpc-errors,error responses for RPC requests>>.
 
-This program and the accompanying materials are made available under
-the terms of the Apache License Version 2.0 which is available at
-https://www.apache.org/licenses/LICENSE-2.0
- 
-SPDX-FileType: DOCUMENTATION
-SPDX-License-Identifier: Apache-2.0
-----
+== Dispatcher Roles
 
-== Overview
+A single component or uEntity can fulfill one or more of the roles below depending on deployment topology.
 
-Like IP packets, xref:../../basics/umessage.adoc[uProtocol messages] (UMessage) have a source and a sink attribute which indicate the origin and the destination of the message respectively. These attributes are used to route UMessages from one uProtocol Entity (uEntity) to the next if the destination is not the receiving uEntity.
-
-NOTE: The terms _dispatcher_ and _router_ will be used synonymously in the remainder of the document.
-
-A UMessage contains data (the payload) as well as meta data describing the nature of the payload. One of the core principles of uProtocol is that the data portion of a UMessage does not need to be examined by message routers, this is very similar to how most Internet standards work today. Only the source uEntity that originally created the message and the sink uEntity(s) which will eventually consume the message need to understand/analyze the payload of the UMessage.
-
-To be able to forward/dispatch/route UMessages through the network, we must define specific purpose built uEntities to perform these tasks (ex. Ethernet switches, IP routers, etc...). Platform uEntities that are responsible for event dispatching and implementing the communication layer are described in the sections below. We will elaborate on these specific uEntities in the Platform uEntities section below.
-
-.Types of Dispatchers
-[#dispatcher-types,width=100%",cols="30%,70%"]
+.Dispatcher Roles
+[#dispatcher-types,width="100%",cols="30%,70%"]
 |===
-|Dispatcher uEntities | Description
+|Dispatcher Role | Description
 
 |*uBus*
-|Message bus that dispatches UMessages between uEntities over a common transport. It provides multicast and forwarding functionality (works like a network switch)
+|Message bus role that dispatches UMessages between uEntities over a common transport. It provides multicast and forwarding functionality (works like a network switch) and, when the uP-L1 delivery method is push, per-topic dispatching start/stop control.
 
 |*uStreamer*
-|Provides Device-2-Device UMessage routing either using the same or different transport protocols , i.e. when events need to move form one transport to the next it flows through the streamer (can be equated to an IP router)
+|Device-to-device and cross-transport UMessage routing role that bridges messages between the same or different transport protocols (analogous to an IP router); see xref:../streamer/README.adoc[the uStreamer specification].
 
 |*Cloud Gateway*
-|A uEntity that sits at the edge of the cloud to connect non-cloud devices (ex. vehicles, phones, etc...) to the cloud
+|Edge role sitting at the cloud boundary to connect non-cloud devices (for example, vehicles or phones) to the cloud.
 
 |*Device Proxy Router (DPR)*
-|A uEntity that proxies UMessages between devices that are not able to directly communicate with each other
+|Proxy role that routes UMessages between devices that are not able to communicate directly with each other.
 |===
 
-.Dispatchers
-image::dispatchers.drawio.svg[Dispatchers]
+[.rule-id]
+~<<dsn-up-attributes-publish-sink,[dsn&#126;up-attributes-publish-sink&#126;3]>>~
+
+[[dsn-up-attributes-publish-sink]]
+[.specitem,oft-sid="dsn~up-attributes-publish-sink~3",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A <<dispatcher-types,uStreamer>> *MAY* set the xref:../../basics/uattributes.adoc#publish-attributes[`sink`] property of a Publish message to indicate to an underlying transport implementation the authority of remote uEntities that have subscribed to the message's topic.
+--
+
+The diagram below shows an example deployment combining a uBus and a uStreamer across two transports.
+
+.A uBus and a uStreamer bridging two transports
+image::dispatchers.drawio.svg[Example deployment in which a uBus switches messages on one transport and a uStreamer forwards them to another transport]
+
+The figure illustrates two of the roles above, the uBus and the uStreamer. Its boxes FileStreamer, CE Queue and CE Routing are implementation components of one example deployment (CE stands for CloudEvents); they carry no requirements here.
 
 == Requirements
 
-In this section we will elaborate on the requirements of the platform Dispatchers (uBus, uStreamer, etc...) and their role in message delivery. Dispatchers build upon the transport layer delivery requirement assumptions.
+Every dispatcher role (uBus, uStreamer, Cloud Gateway, and DPR) shares the requirements below for point-to-point communication to and from a dispatcher; the per-topic push start/stop controls apply to the uBus role only.
+A role specification, such as the xref:../streamer/README.adoc[uStreamer] chapter, can narrow these rules for its own checks.
 
-NOTE: These communication layer requirements are still for point-2-point uEntity communication to and from a dispatcher
+[[sec-dispatcher-hop-model]]
+=== One hop, step by step
 
-* *MUST* support At-least-once delivery policy, this means that the dispatcher will make every attempt to dispatch the UMessage to the intended Receiver
-  ** *MUST* queue UMessages not successfully acknowledged (transport level at-least-once delivery confirmation described above)
-  ** *MUST* attempt to retry transmission of the UMessage. Retry policy is specific to the dispatcher implementation
-  ** Dispatcher *MUST NOT* discard UMessages unless either UMessage has expired, or the egress queue is full. UMessages that cannot be delivered are sent to a Dead Letter Office Topic
+A dispatcher decides what happens to an <<term-dispatcher-admitted,admitted>> `UMessage` only at fixed <<term-dispatcher-decision-point,decision points>>: admission, overflow victim selection, each examination of a retained message, the moment immediately before each first transfer or retry starts, and the first post-failure disposition after a transfer completes with a failure.
+The post-failure disposition is a decision of its own, not the failed completion: a gate or clock change between the completion and the disposition counts at the disposition (<<ex-dispatcher-disposition-after-failure,a disposition after a failure>>).
+Between those points a transfer can be _outstanding_: the dispatcher has started `UTransport::send` and is waiting for its completion.
 
-* *MAY* support additional UMessage delivery policies in general or per topic in the future
-* *SHOULD* maintain the (relative) order that messages have been received in, when dispatching messages to receivers
-* *SHOULD* consider a received UMessage's xref:../../basics/upriority.adoc[priority class] in their message dispatching strategy
-* *MAY* batch UMessages when delivering to the Receiver
-* UMessages that cannot be delivered *MUST* be sent to the Dead Letter topic (DLT)
-  ** DLT *MUST* include at least the UMessage header, SHOULD contain the full UMessage
-  ** DLT *MUST* include the reason for the failed delivery attempt using  error codes defined in google.rpc.Code
-  ** uEntities MUST be able to subscribe to the DLT to be notified of message deliver failures
-* *MUST* forward attributes from the UMessage header
+Three facts shape every rule in this chapter:
 
-If the uP-L1 delivery method is push:
+* *A successful completion means handed over, not delivered.* When a transfer completes successfully, the message has been xref:../../up-l1/utransport.adoc#dsn-utransport-send-handed-over[handed over] to the next hop and this dispatcher is done with it. Nothing tells the dispatcher whether the final receiver got it.
+* *A failed completion is not the end yet.* The dispatcher decides afresh whether the message can still be retried. Only when no first transfer and no retry remains is the message <<term-finally-unforwardable,finally unforwardable>>.
+* *An outstanding transfer is never recalled.* If the TTL expires or the route is disabled while a transfer is outstanding, a later successful completion still counts as forwarded, with no loss and no error response.
 
-* *SHALL* provide an API to start/stop dispatching of UMessages per-topic, this is to avoid having to queue UMessages on the Receiver if the Receiver is not ready to receive the UMessages
+.Where a message goes at a decision point
+[cols="3,4,3",options="header"]
+|===
+| Situation at a decision point | What happens | Governing rules
 
+| TTL `0`, or positive and unexpired; no cause bars forwarding
+| The dispatcher starts a transfer. Full retention capacity does not stop a first transfer.
+| <<dsn-dispatcher-bounded-per-hop-forwarding,Bounded per-hop forwarding>>
 
+| A transfer completed successfully
+| Forwarded. No loss and no error response, even if the TTL expired while the transfer was outstanding.
+| <<term-finally-unforwardable,Finally unforwardable>>
+
+| A transfer failed transiently; at the first post-failure disposition the message is retry-eligible, retention capacity is available to it (a free slot, or the slot that it already holds), retry attempts remain, the route is enabled and not unavailable, no per-route admission, authentication, authorization or encoding-filter policy refuses it, and the TTL permits
+| The message is retained for retry and holds one retention slot until a retry of it succeeds or it becomes finally unforwardable. Capacity is checked when it enters retention; a message that already holds its slot never needs a second one, so free capacity is not a retry condition. It is retransmitted only if it still meets every retry condition at the retry decision; if a condition fails first (for example, its positive TTL expires before the next retry), it becomes finally unforwardable under the rows below and releases its slot. The failed attempt is not a loss.
+| <<dsn-dispatcher-queue-unacknowledged,Retain for retry>>, <<dsn-dispatcher-retry,Bounded retry>>
+
+| Positive TTL expired
+| No transfer or retry starts. Finally unforwardable with the selected cause "expired", which wins over every other cause.
+| <<dsn-dispatcher-forward-ttl-bound,No expired transfer>>, <<dsn-dispatcher-retry-ttl-bound,No expired retry>>, <<dsn-dispatcher-selected-cause,Selected cause>>
+
+| Positive TTL cannot be evaluated, for example because no usable clock is available
+| No transfer or retry starts: forwarding is barred. Finally unforwardable with one selected cause chosen among the causes that apply at that decision, which can be "TTL unevaluable" (not an expiry; it maps to `Internal` when selected) or another applicable cause, such as a disabled route.
+| <<dsn-dispatcher-positive-ttl-unevaluable,No transfer without TTL evaluation>>, <<dsn-dispatcher-selected-cause,Selected cause>>
+
+| Forwarding is barred (route disabled, target service or route <<term-dispatcher-route-unavailable,unavailable>> so that no transfer or retry can start, or a policy refuses the message), or a failed transfer cannot be retained or retried
+| Finally unforwardable with one selected cause.
+| <<dsn-dispatcher-selected-cause,Selected cause>>, <<dsn-dispatcher-no-discard,Permitted discard>>
+|===
+
+Every finally unforwardable message is accounted as a loss with its selected cause (<<dsn-dispatcher-loss-cause-reported,loss cause>>). For an `RpcRequest`, the dispatcher also attempts an error response whose `commstatus` follows the same selected cause (<<sec-dispatcher-rpc-errors,RPC error handling>>).
+
+[[sec-dispatcher-forwarding]]
+=== Forwarding
+
+[.rule-id]
+~<<dsn-dispatcher-bounded-per-hop-forwarding,[dsn&#126;dispatcher-bounded-per-hop-forwarding&#126;2]>>~
+
+[[dsn-dispatcher-bounded-per-hop-forwarding]]
+[.specitem,oft-sid="dsn~dispatcher-bounded-per-hop-forwarding~2",oft-title="Dispatcher forwards eligible messages per hop even when retention is full",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MUST* forward each eligible, unexpired admitted UMessage toward its next-hop transport transfer (xref:../../up-l1/utransport.adoc#send[`UTransport::send`]) on a bounded per-hop basis, starting a first transfer even when its egress retention capacity is exhausted. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-additional-delivery-policies,[dsn&#126;dispatcher-additional-delivery-policies&#126;1]>>~
+
+[[dsn-dispatcher-additional-delivery-policies]]
+[.specitem,oft-sid="dsn~dispatcher-additional-delivery-policies~1",oft-title="Dispatcher supports optional additional delivery policies",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MAY* support additional UMessage delivery policies in general or per topic. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-preserve-order,[dsn&#126;dispatcher-preserve-order&#126;1]>>~
+
+[[dsn-dispatcher-preserve-order]]
+[.specitem,oft-sid="dsn~dispatcher-preserve-order~1",oft-title="Dispatcher maintains relative message order",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *SHOULD* maintain the relative order in which messages have been received when dispatching messages to receivers. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-priority-strategy,[dsn&#126;dispatcher-priority-strategy&#126;1]>>~
+
+[[dsn-dispatcher-priority-strategy]]
+[.specitem,oft-sid="dsn~dispatcher-priority-strategy~1",oft-title="Dispatcher considers message priority class",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *SHOULD* consider a received UMessage's xref:../../basics/upriority.adoc[priority class] in its message dispatching strategy. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-batch-delivery,[dsn&#126;dispatcher-batch-delivery&#126;1]>>~
+
+[[dsn-dispatcher-batch-delivery]]
+[.specitem,oft-sid="dsn~dispatcher-batch-delivery~1",oft-title="Dispatcher batching of messages is permitted",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MAY* batch UMessages when delivering them to the receiver. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-forward-header-attributes,[dsn&#126;dispatcher-forward-header-attributes&#126;1]>>~
+
+[[dsn-dispatcher-forward-header-attributes]]
+[.specitem,oft-sid="dsn~dispatcher-forward-header-attributes~1",oft-title="Dispatcher forwards header attributes",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MUST* forward attributes from the UMessage header. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[[sec-dispatcher-retry]]
+=== Retention and bounded retry
+
+A transfer that fails can often succeed a moment later, for example while the next hop restarts.
+The dispatcher's configured per-hop retry policy, declared in its deployment configuration, classifies each failed transfer from the `UCode` that `UTransport::send` reports. Typical classifications follow the xref:../../up-l1/utransport.adoc#send[UTransport::send] guidance:
+
+* *Retryable:* `send` reports `UCode.Unavailable` because the next hop is restarting. This is a failure of a transfer that started; it does not by itself make the route <<term-dispatcher-route-unavailable,unavailable>>, which means that the dispatcher's routing state offers no next hop on which a transfer or retry can start at all. The message is retained if, at its first post-failure disposition, it meets every retention condition, including retention capacity available to it. Once retained it holds its slot, so it is retried while it continues to meet every retry condition at each retry decision (retry-eligible, retry attempts remaining, route enabled and not unavailable, no policy refusal, and TTL `0` or evaluable unexpired positive TTL).
+* *Terminal:* `send` reports `UCode.InvalidArgument`. A retry would fail identically, so the message is not retained and becomes finally unforwardable.
+* *Lost acknowledgment:* `send` reports a failure although the transfer actually reached the next hop. A retry can then deliver a duplicate, which is why recipients process idempotently.
+
+[.rule-id]
+~<<dsn-dispatcher-queue-unacknowledged,[dsn&#126;dispatcher-queue-unacknowledged&#126;4]>>~
+
+[[dsn-dispatcher-queue-unacknowledged]]
+[.specitem,oft-sid="dsn~dispatcher-queue-unacknowledged~4",oft-title="Dispatcher retains a transiently failed retry-eligible message while retry remains possible",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a next-hop transport transfer via xref:../../up-l1/utransport.adoc#send[`UTransport::send`] has completed with a transient failure for a retry-eligible UMessage (both as classified by the dispatcher's configured per-hop retry policy from the `UCode` that the transfer reports), and at the first post-failure disposition of that UMessage (a <<term-dispatcher-decision-point,decision point>>) egress retention capacity is <<term-dispatcher-retention-slot,available>> to it, the per-hop retry bound for that UMessage is not reached, its target route is enabled and not <<term-dispatcher-route-unavailable,unavailable>>, no per-route admission, authentication, authorization or encoding-filter policy refuses it at that disposition, and its TTL is `0` or a positive TTL that the dispatcher can evaluate and has not <<term-dispatcher-ttl-expired,expired>> at that disposition, a dispatcher *MUST* retain that UMessage within the configured capacity bound for bounded per-hop retry. This item applies to point-2-point uEntity communication to and from a dispatcher.
+
+[[term-dispatcher-retention-slot]]A retained UMessage _holds a retention slot_ from the disposition that retains it until a retry of it completes successfully or it becomes <<term-finally-unforwardable,finally unforwardable>>; at either of those it releases the slot. While it holds that slot, including while a retry of it is outstanding and at the disposition after a retry of it fails, it needs no further capacity. Egress retention capacity is _available_ to a UMessage at a decision when that UMessage already holds a retention slot or the configured capacity bound has a free slot. This definition applies to this item and to each item that links to it.
+
+[[term-dispatcher-route-unavailable]]A target route, or the target service behind it, is _unavailable_ at a decision when the dispatcher's routing state at that decision provides no next-hop transport on which a transfer or retry of the UMessage can start (for example, no next hop is bound to the route, or the target service is known to the dispatcher to have been removed). A `UCode.Unavailable` that `UTransport::send` reports for a transfer that started does not by itself make the route unavailable: it is a transfer failure that the configured per-hop retry policy classifies. This definition applies to this item and to each item that links to it.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-retry,[dsn&#126;dispatcher-retry&#126;4]>>~
+
+[[dsn-dispatcher-retry]]
+[.specitem,oft-sid="dsn~dispatcher-retry~4",oft-title="Dispatcher retries a retained message while it remains retry-eligible",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+For each UMessage that it retains under <<dsn-dispatcher-queue-unacknowledged,retain for retry>> and that still <<term-dispatcher-retention-slot,holds its retention slot>>, while at each retry decision (a <<term-dispatcher-decision-point,decision point>>) that UMessage remains retry-eligible, its per-hop retry bound is not reached, its target route is enabled and not <<term-dispatcher-route-unavailable,unavailable>>, no per-route admission, authentication, authorization or encoding-filter policy refuses it at that decision, and its TTL is `0` or a positive TTL that the dispatcher can evaluate and has not <<term-dispatcher-ttl-expired,expired>>, a dispatcher *MUST* attempt to retry next-hop transmission according to its configured per-hop retry policy. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-retry-bounded,[dsn&#126;dispatcher-retry-bounded&#126;1]>>~
+
+[[dsn-dispatcher-retry-bounded]]
+[.specitem,oft-sid="dsn~dispatcher-retry-bounded~1",oft-title="Dispatcher bounds per-hop retry attempts",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MUST* enforce a finite bound on per-hop retry attempts for each retained UMessage. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-retention-capacity-bounded,[dsn&#126;dispatcher-retention-capacity-bounded&#126;1]>>~
+
+[[dsn-dispatcher-retention-capacity-bounded]]
+[.specitem,oft-sid="dsn~dispatcher-retention-capacity-bounded~1",oft-title="Dispatcher bounds egress retention capacity",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MUST* enforce a finite bound on egress retention capacity for UMessages awaiting per-hop retry. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+.A retried request is forwarded
+====
+Request R has `ttl` `500` ms and was created at time `t_id` = 10 000 ms. The dispatcher's retry policy allows 3 retries and classifies `UCode.Unavailable` as transient.
+
+. At 10 010 ms the first transfer of R completes with `UCode.Unavailable`. Retention has room, no retry has been used, the route is enabled and R is unexpired, so R is retained (<<dsn-dispatcher-queue-unacknowledged,retain for retry>>). Nothing is lost yet.
+. At 10 060 ms the first retry completes successfully. R has been forwarded: the transfer handed R over to the next hop.
+
+The dispatcher accounts no loss for R and generates no error response. Whether R reaches the service is outside this hop; R can still be lost further on.
+====
+
+.A retained request keeps its own slot
+====
+Retention capacity is one slot. Request R has `ttl` `1000` ms and `t_id` = 20 000 ms, its route stays enabled and bound to a next hop, and the retry policy allows 3 retries and classifies `UCode.Unavailable` as transient.
+
+. At 20 010 ms R's first transfer completes with `UCode.Unavailable`. At the post-failure disposition the one slot is free, no retry is used and R is unexpired, so R is retained and holds the only slot (1 of 1).
+. At 20 060 ms R is due for a retry. Free capacity is not a retry condition: R already holds its slot, so the retry starts although retention is full.
+. At 20 070 ms that retry completes with `UCode.Unavailable`. At the disposition R still holds its slot, so capacity is <<term-dispatcher-retention-slot,available>> to it; 1 of 3 retries is used, so R stays retained.
+. At 20 080 ms request S arrives. Retention is full with R, yet S's first transfer starts. If it fails transiently, no slot is available to S, so S becomes finally unforwardable.
+. At 20 120 ms R's second retry completes successfully. R is forwarded and releases its slot (0 of 1).
+
+Had R's third retry also failed, the disposition after it would find the retry bound reached: R would become finally unforwardable at that decision and release its slot there.
+====
+
+[[ex-dispatcher-disposition-after-failure]]
+.A disposition after a failure
+====
+Each case is one request whose transfer completes with a failure at one instant and whose first post-failure disposition happens at a later instant. The retry policy classifies `UCode.Unavailable` as transient, retention has free slots and retries remain.
+
+* *A gate closes before the disposition.* Request W's transfer fails with `UCode.Unavailable` at 30 000 ms, and its route is disabled at 30 001 ms. At the disposition at 30 002 ms the route is disabled, so W is not retained: it is finally unforwardable with the selected cause "route disabled", and its error response carries `Unavailable`.
+* *Expiry between failure and disposition.* Request X has `t_id` = 39 900 ms and `ttl` `100` ms, so 40 000 ms is its last unexpired instant. Its transfer fails with `UCode.Unavailable` at 40 000 ms; at the disposition at 40 001 ms X is expired. Expiry wins: the selected cause is "expired" and the error response carries `DeadlineExceeded`.
+* *A send failure is not an unavailable route.* Request U's transfer fails with `UCode.Unavailable` because the next hop is restarting, while the dispatcher's routing state still binds that next hop to U's route. The route is not <<term-dispatcher-route-unavailable,unavailable>>, so U is retained.
+* *An unavailable route ends retry.* Request V is retained like U. Before V's next retry the target service is removed from the dispatcher's routing state, so no next hop remains on which a retry can start. At V's retry decision the route is unavailable, no retry starts and V becomes finally unforwardable with the selected cause "route unavailable", which maps to `Unavailable`.
+====
+
+NOTE: Bounding both the number of retries and the retention capacity keeps a dispatcher's memory and work finite when a next hop stays down. The bounds are configured per deployment, so a dispatcher in front of a slow-restarting device can retry for longer than one on a fast local bus.
+
+[[sec-dispatcher-ttl]]
+=== Time-to-live at the hop
+
+A message's `ttl` tells every hop how long the message stays worth forwarding (xref:../../basics/uattributes.adoc#common-attributes[common message attributes]). A TTL of `0` never expires.
+
+[.rule-id]
+~<<dsn-dispatcher-forward-ttl-bound,[dsn&#126;dispatcher-forward-ttl-bound&#126;2]>>~
+
+[[dsn-dispatcher-forward-ttl-bound]]
+[.specitem,oft-sid="dsn~dispatcher-forward-ttl-bound~2",oft-title="Dispatcher starts no transfer of a message whose positive TTL has expired",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MUST NOT* start a next-hop transfer of a UMessage whose positive time-to-live (TTL) has <<term-dispatcher-ttl-expired,expired>>. This item applies to point-2-point uEntity communication to and from a dispatcher.
+
+[[term-dispatcher-ttl-expired]]A positive TTL is _expired_ for a dispatcher when the dispatcher's current time is after the UMessage's creation time `t_id` plus its TTL, unless the dispatcher's role specification defines its own expiry test for the checks of that role. This definition applies to this item and to each item that links to it. A TTL of `0` is never expired.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-retry-ttl-bound,[dsn&#126;dispatcher-retry-ttl-bound&#126;2]>>~
+
+[[dsn-dispatcher-retry-ttl-bound]]
+[.specitem,oft-sid="dsn~dispatcher-retry-ttl-bound~2",oft-title="Dispatcher starts no retry of a message whose positive TTL has expired",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MUST NOT* start a retry of a retained UMessage whose positive time-to-live (TTL) has <<term-dispatcher-ttl-expired,expired>>. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-positive-ttl-unevaluable,[dsn&#126;dispatcher-positive-ttl-unevaluable&#126;1]>>~
+
+[[dsn-dispatcher-positive-ttl-unevaluable]]
+[.specitem,oft-sid="dsn~dispatcher-positive-ttl-unevaluable~1",oft-title="Dispatcher starts no transfer of a message whose positive TTL it cannot evaluate",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MUST NOT* start a next-hop transfer or a retry of a UMessage that has a positive time-to-live (TTL) which the dispatcher cannot evaluate, for example because no usable clock is available. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+NOTE: An unevaluable TTL is not an expired TTL. The dispatcher does not know whether the message is still worth forwarding, so it cannot forward it, but it also cannot claim that the deadline passed. The <<dsn-dispatcher-selected-cause,selected cause>> keeps the two apart, and so does the error code: "expired" gives `DeadlineExceeded`, and "TTL unevaluable", when it is the selected cause, gives `Internal`.
+
+[[sec-dispatcher-loss]]
+=== Loss and its selected cause
+
+A dispatcher never drops a message silently. When a message cannot go any further from this hop, the dispatcher names one cause for it and uses that cause everywhere the loss shows: in its loss accounting, in an optional Dead Letter Topic entry and in the `commstatus` of an RPC error response.
+
+[.rule-id]
+~<<dsn-dispatcher-selected-cause,[dsn&#126;dispatcher-selected-cause&#126;2]>>~
+
+[[dsn-dispatcher-selected-cause]]
+[.specitem,oft-sid="dsn~dispatcher-selected-cause~2",oft-title="Dispatcher fixes exactly one selected cause for each finally unforwardable message",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+For each <<term-dispatcher-admitted,admitted>> UMessage that becomes <<term-finally-unforwardable,finally unforwardable>> at its hop, a dispatcher *MUST* fix exactly one selected cause, once, at the decision that makes the UMessage finally unforwardable: the expiry of its positive TTL whenever the dispatcher judges that TTL <<term-dispatcher-ttl-expired,expired>> at that decision, and otherwise one of the other causes that apply at that decision, chosen by the dispatcher's policy unless its role specification fixes the choice. This item applies to point-2-point uEntity communication to and from a dispatcher.
+
+[[term-finally-unforwardable]]A UMessage is _finally unforwardable_ at a hop when no next-hop transfer of it is outstanding, no transfer of it has completed successfully, and at a decision point the dispatcher can start neither a first transfer nor a retry, because:
+
+* its positive TTL has <<term-dispatcher-ttl-expired,expired>> ("expired");
+* it has a positive TTL that the dispatcher cannot evaluate ("TTL unevaluable");
+* its target route is disabled, or the target service or the route to it is <<term-dispatcher-route-unavailable,unavailable>>;
+* a per-route admission, authentication, authorization or encoding-filter policy refuses it, or an attribute or its payload does not have the format that forwarding needs;
+* its target egress and egress retention capacity are both full, no eligible first transfer, retention or retry remains for it, and the dispatcher's overflow policy selects it as the discarded victim (whether the arriving message or an evicted retained message); or
+* a next-hop transfer of it completed with a failure and, at its first post-failure disposition, it cannot be retained for retry, because the failure is not transient, the UMessage is not retry-eligible, its per-hop retry bound is reached or egress retention capacity is not <<term-dispatcher-retention-slot,available>> to it; the reasons for this cause are the failure that the transfer reported together with each of those conditions that held at that disposition (a terminal classification, retry ineligibility, a reached retry bound or unavailable retention capacity). A bound or capacity is a reason only when it actually held; a terminal failure with free capacity and retries left has only the reported failure and its classification as reasons.
+
+[[term-dispatcher-decision-point]]The _decision points_ are admission, overflow victim selection, each examination of a retained UMessage, the moment immediately before each first transfer or retry starts, and the first post-failure disposition after a failed transfer completes (including any gate or clock change between completion and that disposition).
+Exhausted egress retention capacity alone does not make a UMessage finally unforwardable while a first transfer of it can still start.
+A UMessage whose transfer completed successfully has been forwarded, even when its TTL expired or its route was disabled while the transfer was outstanding.
+
+[[term-dispatcher-admitted]]A UMessage is _admitted_ at a hop once the dispatcher has received it from an ingress transport as a decoded UMessage and has started its decision process for it; admission is its first decision point. A UMessage that a per-route admission, authentication, authorization or encoding-filter policy refuses at admission, or whose attribute or payload does not have the format that forwarding needs, is admitted and becomes finally unforwardable at that decision: it gets a selected cause, a loss accounting entry and, when it is an `RpcRequest`, an error response attempt. Input that the ingress transport cannot decode into a UMessage is not admitted: no UMessage exists for it, so this chapter's selected-cause, loss accounting and RPC error response rules do not apply to it, and the ingress transport's own receive rules govern it.
+
+These definitions apply to this item and to each item that links to them.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-no-discard,[dsn&#126;dispatcher-no-discard&#126;2]>>~
+
+[[dsn-dispatcher-no-discard]]
+[.specitem,oft-sid="dsn~dispatcher-no-discard~2",oft-title="Dispatcher discards only finally unforwardable messages",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MUST NOT* discard an admitted UMessage unless that UMessage is <<term-finally-unforwardable,finally unforwardable>>. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-no-silent-loss,[dsn&#126;dispatcher-no-silent-loss&#126;1]>>~
+
+[[dsn-dispatcher-no-silent-loss]]
+[.specitem,oft-sid="dsn~dispatcher-no-silent-loss~1",oft-title="Dispatcher accounts for every lost message",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+A dispatcher *MUST* account for every UMessage that it discards or fails to forward by counting or reporting the loss. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-loss-cause-reported,[dsn&#126;dispatcher-loss-cause-reported&#126;2]>>~
+
+[[dsn-dispatcher-loss-cause-reported]]
+[.specitem,oft-sid="dsn~dispatcher-loss-cause-reported~2",oft-title="Dispatcher associates each loss with the selected cause",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When accounting for a discarded or unforwarded UMessage under <<dsn-dispatcher-no-silent-loss,loss accounting>>, a dispatcher *MUST* associate that UMessage's single loss accounting entry with the cause that it selected for the UMessage under <<dsn-dispatcher-selected-cause,selected cause>>. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+NOTE: Loss accounting can be realized through per-cause counters, diagnostic or audit reports, or deterministic RPC error responses according to the dispatcher role and deployment profile, with an optional Dead Letter Topic (DLT) layered in addition when implemented. Failed attempts that are followed by a retry are diagnostic information, not losses.
+
+.When causes compete
+====
+Each case below is one `RpcRequest` at one dispatcher, using the generic <<term-dispatcher-ttl-expired,expiry test>>.
+
+* *Expiry wins.* Request A has `ttl` `100` ms and `t_id` = 50 000 ms, so 50 100 ms is its last unexpired instant. Its transfer completes with `UCode.Unavailable` at 50 102 ms, and retention is also full. At the post-failure disposition at 50 102 ms A is expired, so the selected cause is "expired": one loss with that cause and an error response with `DeadlineExceeded`, not `Unavailable` or `ResourceExhausted`.
+* *Full retention does not block a first transfer.* Retention holds 64 of 64 other messages when request B arrives unexpired with an enabled route. B's first transfer starts. Its completion has one of two mutually exclusive outcomes:
+** It succeeds: B is forwarded.
+** It fails: the next hop is restarting, so the transfer completes with `UCode.Unavailable`, which the retry policy classifies as transient. At the post-failure disposition B's TTL is still unexpired, the route is still enabled, no gate or policy has changed and retention still holds 64 of 64 other messages, so no capacity is available to B and B cannot be retained. B is finally unforwardable with two candidate causes: the `Unavailable` failure of the next hop and exhausted retention capacity. The dispatcher's policy picks one, say exhausted retention, and both the loss entry and the error response (`ResourceExhausted`) use it.
+* *A terminal failure with free capacity.* Request E's transfer completes with `UCode.InvalidArgument`, which the retry policy classifies as terminal. Retention has free slots, no retry has been used and E is unexpired, yet E cannot be retained because the failure is not transient. The reasons are the reported `InvalidArgument` failure and its terminal classification; no bound or capacity is a reason, because none ended retry. The selected cause is the format rejection, so the loss entry and the error response carry `InvalidArgument`.
+* *No clock is not expiry.* After a restart the dispatcher has no usable clock when request C (`ttl` `2000` ms) is due for its first transfer. No transfer starts, the selected cause is "TTL unevaluable", and the error response carries `Internal`, not `DeadlineExceeded`.
+* *Late success is still success.* Request D's transfer starts at 70 000 ms with `ttl` `300` ms and `t_id` = 69 750 ms. 70 050 ms is D's last unexpired instant; on a millisecond clock 70 051 ms is the first instant at which D is expired, which happens while the transfer is outstanding. The transfer completes successfully at 70 080 ms. D has been forwarded: no loss and no error response.
+====
+
+=== uBus push controls
+
+When uP-L1 uses push delivery, a dispatcher in the uBus role also exposes per-topic start and stop dispatching controls.
+
+[.rule-id]
+~<<dsn-dispatcher-push-start-dispatching,[dsn&#126;dispatcher-push-start-dispatching&#126;1]>>~
+
+[[dsn-dispatcher-push-start-dispatching]]
+[.specitem,oft-sid="dsn~dispatcher-push-start-dispatching~1",oft-title="uBus provides per-topic start dispatching under push delivery",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When the uP-L1 delivery method is push, a uBus *SHALL* provide an API to start dispatching UMessages per topic. This item applies to point-2-point uEntity communication to and from a dispatcher acting in the uBus role.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-push-stop-dispatching,[dsn&#126;dispatcher-push-stop-dispatching&#126;1]>>~
+
+[[dsn-dispatcher-push-stop-dispatching]]
+[.specitem,oft-sid="dsn~dispatcher-push-stop-dispatching~1",oft-title="uBus provides per-topic stop dispatching under push delivery",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When the uP-L1 delivery method is push, a uBus *SHALL* provide an API to stop dispatching UMessages per topic. This item applies to point-2-point uEntity communication to and from a dispatcher acting in the uBus role.
+--
+
+NOTE: Providing per-topic start and stop controls avoids having to queue UMessages on the receiver if the receiver is not ready to receive them.
+
+=== Dead Letter Topic (optional)
+
+A dispatcher can supplement mandatory loss accounting with a Dead Letter Topic (DLT).
+When implemented, the DLT has a documented dedicated topic `UUri`, is subscribable by authorized uEntities, and carries at least the lost message's header (and preferably the full message) together with its `UCode` failure reason.
+
+[.rule-id]
+~<<dsn-dispatcher-dead-letter-topic,[dsn&#126;dispatcher-dead-letter-topic&#126;1]>>~
+
+[[dsn-dispatcher-dead-letter-topic]]
+[.specitem,oft-sid="dsn~dispatcher-dead-letter-topic~1",oft-title="Dispatcher publication of undeliverable messages to a Dead Letter Topic is optional",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+In addition to the loss accounting in <<dsn-dispatcher-no-silent-loss,`+dsn~dispatcher-no-silent-loss~1+`>> and <<dsn-dispatcher-loss-cause-reported,`+dsn~dispatcher-loss-cause-reported~2+`>>, a dispatcher *MAY* send UMessages that cannot be delivered to a Dead Letter Topic (DLT). This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-dlt-topic-id,[dsn&#126;dispatcher-dlt-topic-id&#126;1]>>~
+
+[[dsn-dispatcher-dlt-topic-id]]
+[.specitem,oft-sid="dsn~dispatcher-dlt-topic-id~1",oft-title="Dispatcher exposes a dedicated DLT topic UUri",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher implements a Dead Letter Topic (DLT), the dispatcher *MUST* expose a dedicated topic UUri identifying that DLT. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-dlt-topic-id-documented,[dsn&#126;dispatcher-dlt-topic-id-documented&#126;1]>>~
+
+[[dsn-dispatcher-dlt-topic-id-documented]]
+[.specitem,oft-sid="dsn~dispatcher-dlt-topic-id-documented~1",oft-title="Dispatcher documents its DLT topic UUri",oft-needs="uman",oft-tags="Dispatcher"]
+--
+When a dispatcher implements a Dead Letter Topic (DLT), the dispatcher *MUST* state the dedicated topic UUri exposed under <<dsn-dispatcher-dlt-topic-id,`+dsn~dispatcher-dlt-topic-id~1+`>> in its documentation. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-dlt-header,[dsn&#126;dispatcher-dlt-header&#126;1]>>~
+
+[[dsn-dispatcher-dlt-header]]
+[.specitem,oft-sid="dsn~dispatcher-dlt-header~1",oft-title="DLT message includes the UMessage header",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher implements a Dead Letter Topic (DLT) and publishes an undeliverable UMessage to it, the dispatcher *MUST* include at least the UMessage header in the DLT message. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-dlt-full-message,[dsn&#126;dispatcher-dlt-full-message&#126;1]>>~
+
+[[dsn-dispatcher-dlt-full-message]]
+[.specitem,oft-sid="dsn~dispatcher-dlt-full-message~1",oft-title="DLT message includes the full UMessage",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher implements a Dead Letter Topic (DLT) and publishes an undeliverable UMessage to it, the dispatcher *SHOULD* include the full UMessage in the DLT message. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-dlt-reason,[dsn&#126;dispatcher-dlt-reason&#126;2]>>~
+
+[[dsn-dispatcher-dlt-reason]]
+[.specitem,oft-sid="dsn~dispatcher-dlt-reason~2",oft-title="DLT message includes the failure reason as a UCode",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher implements a Dead Letter Topic (DLT) and publishes an undeliverable UMessage to it, the dispatcher *MUST* include, as an error code defined in `google.rpc.Code` (`UCode`), the `UCode` assigned to that UMessage's <<dsn-dispatcher-selected-cause,selected cause>> by <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>>, regardless of message type or whether an RPC error response is generated (including non-RPC messages, losses with no delivery attempt such as expiry, an unevaluable TTL or a policy refusal, and losses with competing causes). This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-dlt-subscribable,[dsn&#126;dispatcher-dlt-subscribable&#126;1]>>~
+
+[[dsn-dispatcher-dlt-subscribable]]
+[.specitem,oft-sid="dsn~dispatcher-dlt-subscribable~1",oft-title="Authorized uEntities can subscribe to the DLT",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher implements a Dead Letter Topic (DLT), the dispatcher *MUST* allow authorized uEntities to subscribe to the DLT to be notified of message delivery failures. This item applies to point-2-point uEntity communication to and from a dispatcher.
+--
+
+[[sec-dispatcher-rpc-errors]]
 == RPC Error Handling
 
-When a dispatcher is unable to dispatch an event for a given reason (queue full, etc...), the dispatcher is responsible to generate an RPC Response message and send it to the originator of the request. The status code is populated in the  link:../messages/v1/README.adoc#_response_message[`commstatus`] attribute of the response message using the <<commstatus-codes>> defined below.
+When an `RpcRequest` becomes <<term-finally-unforwardable,finally unforwardable>>, its caller would otherwise wait for its own deadline. So the dispatcher does two separate things, both best effort:
 
-.commstatus Codes
-[#commstatus-codes]
-[width="100%",cols="30%,60%",options="header",]
-!===
-|*google.rpc.Code* |*Reason*
+. it _generates_ an `RpcResponse` whose `commstatus` follows the request's <<dsn-dispatcher-selected-cause,selected cause>>; then
+. it _attempts to send_ that response back to the caller, without blocking other routes, without unbounded retries and without unbounded resources.
 
-|`*UNAVAILABLE*`
-|The service is not available (at the moment), e.g. because the device that the service is deployed to is being restarted. The client MAY retry the request but SHOULD use an exponential back-off for doing so.
+A failed transfer that is followed by a retry is not a final failure, so it produces no error response. The selected cause is fixed before any check of the reverse path, so a reverse path that is closed or full never changes the code; it only decides whether the generated response is sent or accounted as unsent.
 
-|`*DEADLINE_EXCEEDED*`
-|The time-to-live set in the client's request has expired.
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-response,[dsn&#126;dispatcher-rpc-error-response&#126;2]>>~
 
-|`*PERMISSION_DENIED*`
-|The client is not authorized to invoke the service operation.
+[[dsn-dispatcher-rpc-error-response]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-response~2",oft-title="Dispatcher attempts an error response for a finally unforwardable RPC request",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When an RPC Request message becomes <<term-finally-unforwardable,finally unforwardable>> at a dispatcher, the dispatcher *MUST* attempt to generate an RPC Response message reporting the failure to the originator of the request.
+--
 
-|`*UNAUTHENTICATED*`
-|The credentials provided by the client could not be verified, e.g. because the client's identity does not match the source attribute.
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-response-send,[dsn&#126;dispatcher-rpc-error-response-send&#126;1]>>~
 
-|`*RESOURCE_EXHAUSTED*`
-|The dispatcher ran out of resources, e.g. because a message queue's maximum capacity has been reached.
+[[dsn-dispatcher-rpc-error-response-send]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-response-send~1",oft-title="Dispatcher attempts to send a generated error response",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher generates an RPC error Response message under <<dsn-dispatcher-rpc-error-response,`+dsn~dispatcher-rpc-error-response~2+`>>, the dispatcher *MUST* attempt to send that RPC error Response message to the originator of the request on a best-effort basis.
+--
 
-|`*INVALID_ARGUMENT*`
-|The service can not process the request message, e.g. because an attribute or the payload does not have the expected format.
+Generating an error response means constructing the `RpcResponse` with its `commstatus`. Sending it is a separate attempt, and checks that a role applies before sending, such as an enabled reverse gate or free reverse capacity, belong to that send attempt. If such a check fails, the generated response is not sent and is accounted as an <<dsn-dispatcher-rpc-error-response-unsent-accounted,unsent error response>>. The xref:../streamer/README.adoc[uStreamer] applies its reverse-gate and capacity checks this way.
 
-|`*UNKNOWN*`
-|An unknown (but not critical) error has occurred.
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-response-non-blocking,[dsn&#126;dispatcher-rpc-error-response-non-blocking&#126;1]>>~
 
-|`*INTERNAL*`
-|A serious error has occurred that is not covered by any of the error codes mentioned above.
-!===
+[[dsn-dispatcher-rpc-error-response-non-blocking]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-response-non-blocking~1",oft-title="Error response sending does not block other routes",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a reverse path is unavailable or congested while sending an RPC error Response message under <<dsn-dispatcher-rpc-error-response-send,`+dsn~dispatcher-rpc-error-response-send~1+`>>, a dispatcher *MUST NOT* block message forwarding on other routes.
+--
 
-<<rpc-error-flow>> figure below illustrates the sequence of messages for RPC flows and the role dispatchers play in error handling.
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-response-bounded,[dsn&#126;dispatcher-rpc-error-response-bounded&#126;1]>>~
 
-.RPC Error Flow
+[[dsn-dispatcher-rpc-error-response-bounded]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-response-bounded~1",oft-title="Error response sending uses no unbounded retries",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When attempting to send a generated RPC error Response message under <<dsn-dispatcher-rpc-error-response-send,`+dsn~dispatcher-rpc-error-response-send~1+`>>, a dispatcher *MUST NOT* perform unbounded retries for that error response.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-response-resource-bounded,[dsn&#126;dispatcher-rpc-error-response-resource-bounded&#126;1]>>~
+
+[[dsn-dispatcher-rpc-error-response-resource-bounded]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-response-resource-bounded~1",oft-title="Error responses use no unbounded resources",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When generating or sending an RPC error Response message under <<dsn-dispatcher-rpc-error-response,`+dsn~dispatcher-rpc-error-response~2+`>> or <<dsn-dispatcher-rpc-error-response-send,`+dsn~dispatcher-rpc-error-response-send~1+`>>, a dispatcher *MUST NOT* allocate unbounded resources for that error response.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-response-unsent-accounted,[dsn&#126;dispatcher-rpc-error-response-unsent-accounted&#126;1]>>~
+
+[[dsn-dispatcher-rpc-error-response-unsent-accounted]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-response-unsent-accounted~1",oft-title="Dispatcher accounts for unsent error responses",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher cannot generate or send an RPC error Response message attempted under <<dsn-dispatcher-rpc-error-response,`+dsn~dispatcher-rpc-error-response~2+`>> or <<dsn-dispatcher-rpc-error-response-send,`+dsn~dispatcher-rpc-error-response-send~1+`>>, the dispatcher *MUST* account for the unsent error response as a counted or reported event.
+--
+
 [#rpc-error-flow]
-image::rpc_flow.png[RPC Error Handling]
+.Attributes on the RPC paths
+====
+A client at `up://app.example/8002/1/1/0` sends a request to method `1` at `up://hvac.example/8000/1/1/1` through a dispatcher.
+The dispatcher is never the `source` of a response: the service's response and a dispatcher-generated error response both carry the invoked method as `source` (xref:../../basics/uattributes.adoc#response-attributes[response attributes]).
+
+[cols="2,3,3,3",options="header"]
+|===
+| Attribute | `RpcRequest` | Success `RpcResponse` (sent by the service) | Error `RpcResponse` (generated by the dispatcher)
+
+| `source` | the client's reply-to address `up://app.example/8002/1/1/0` | the request's `sink`, `up://hvac.example/8000/1/1/1` | the request's `sink`, `up://hvac.example/8000/1/1/1`
+| `sink` | the method `up://hvac.example/8000/1/1/1` | the request's `source` | the request's `source`
+| `id` | fresh UUIDv7 | fresh UUIDv7 | fresh UUIDv7
+| `reqid` | not set | the request's `id` | the request's `id`
+| `priority`, `ttl` | `CS4` or higher, positive | copied from the request (xref:../../basics/uattributes.adoc#dsn-up-attributes-response-priority[provider copies `priority`], xref:../../basics/uattributes.adoc#dsn-up-attributes-response-ttl[provider copies `ttl`]) | copied from the request in this example (see the note below the table)
+| `commstatus` | not set | `UCode.Ok` (see the note below the table) | the code for the selected cause (<<commstatus-codes,commstatus codes>>)
+|===
+
+NOTE: The service sets `UCode.Ok` on success (xref:../../basics/error_model.adoc#dsn-service-error-model-success-commstatus[provider sets `UCode.Ok`]); a success response without `commstatus` is a provider error. Only a receiver treats an omitted `commstatus` as `UCode.Ok` (xref:../../basics/uattributes.adoc#response-attributes[receive-side default]). The rules that copy `priority` and `ttl` from the request bind the responding service provider; no rule in this chapter fixes those two attributes for a dispatcher-generated error response, so copying them is this example's choice, not a dispatcher duty.
+
+Suppose the dispatcher's error response for this request cannot be sent. The dispatcher accounts for it as unsent, and the client hears nothing from the dispatcher. If the client's call is still active and no correlated response is accepted at or before the client's deadline `D` derived from the request's `ttl`, the client's own deadline ends the call with `DeadlineExceeded` (xref:../api.adoc#dsn-communication-layer-rpc-client-timeout-deadline-exceeded[client deadline]).
+
+Even with the error response unsent, that timeout is not certain. In a lost-acknowledgment case, the dispatcher's last transfer of the request reported a failure although the request had reached the service. The dispatcher accounts a loss for the request, yet 40 ms later the service's success response is accepted by the client at or before its deadline `D`, and the call commits to the service's result (xref:../api.adoc#dsn-communication-layer-rpc-client-terminal-event[terminal event commitment]); a response first accepted after `D` does not. A call that already ended, for example because an earlier error response was accepted first, is not affected by any later response or timer.
+====
+
+[[sec-dispatcher-commstatus]]
+=== Status codes for the selected cause
+
+Each finally unforwardable UMessage has exactly one <<dsn-dispatcher-selected-cause,selected cause>>. The total mapping below assigns one `UCode` to every selected cause for both RPC error responses and DLT entries.
+
+[.rule-id]
+~<<def-dispatcher-selected-cause-ucode-mapping,[def&#126;dispatcher-selected-cause-ucode-mapping&#126;1]>>~
+
+[[def-dispatcher-selected-cause-ucode-mapping]]
+[.specitem,oft-sid="def~dispatcher-selected-cause-ucode-mapping~1",oft-title="Total mapping from a dispatcher's selected cause to a UCode",oft-tags="Dispatcher"]
+--
+The _selected-cause UCode mapping_ assigns exactly one `UCode` to the <<dsn-dispatcher-selected-cause,selected cause>> of any finally unforwardable UMessage, regardless of message type and regardless of whether an RPC error response is generated:
+
+. If the dispatcher's role specification defines a role-specific `UCode` for that selected cause (for example, xref:../streamer/loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-error-permission-denied[the Streamer's `PermissionDenied` for an encoding filter] or xref:../streamer/workers-and-route-gates.adoc#req-up-streamer-gated-rpc-unavailable[`Unavailable` for a closed gate]), that role-specific `UCode` applies.
+. Otherwise, the named-cause mappings apply:
+  * target service, next hop, or route unavailable, or target route disabled maps to `Unavailable`;
+  * positive TTL <<term-dispatcher-ttl-expired,expired>> maps to `DeadlineExceeded`;
+  * client not authorized to invoke the service operation or send on the route maps to `PermissionDenied`;
+  * credentials cannot be verified maps to `Unauthenticated`;
+  * dispatcher ran out of a needed resource (such as retention capacity or overflow victim drop) maps to `ResourceExhausted`;
+  * attribute or payload does not have the expected format maps to `InvalidArgument`;
+  * unknown error that is not critical maps to `Unknown`.
+. Every remaining selected cause — including an unevaluable positive TTL and any other known cause not covered above (such as a send failure reported as `UCode.OutOfRange` under xref:../../up-l1/utransport.adoc#dsn-utransport-send-error-unrepresentable[unrepresentable message] or a generic per-route admission refusal) — maps to `Internal`.
+
+This definition applies to each item that links to it.
+--
+
+The table below summarizes the default named-cause `UCode` mappings and links each row to its governing RPC error-status rule.
+
+[#commstatus-codes]
+.commstatus codes by selected cause (informative; the default named-cause mapping, which a role-specific mapping overrides; each row links its governing rule)
+[width="100%",cols="25%,55%,20%",options="header"]
+|===
+| `UCode` | Selected cause | Governing rule
+
+| `Unavailable`
+| The target service, the next hop or the route to it is unavailable, or the target route is disabled. Client retry and back-off: <<dsn-dispatcher-rpc-error-unavailable-retry,client retry>> and <<dsn-dispatcher-rpc-error-unavailable-backoff,client back-off>>.
+| <<dsn-dispatcher-rpc-error-commstatus,Unavailable status>>
+
+| `DeadlineExceeded`
+| The request's positive TTL has expired.
+| <<dsn-dispatcher-rpc-error-commstatus-deadline-exceeded,DeadlineExceeded status>>
+
+| `PermissionDenied`
+| The client is not authorized to invoke the service operation or to send on the route.
+| <<dsn-dispatcher-rpc-error-commstatus-permission-denied,PermissionDenied status>>
+
+| `Unauthenticated`
+| The client's credentials cannot be verified.
+| <<dsn-dispatcher-rpc-error-commstatus-unauthenticated,Unauthenticated status>>
+
+| `ResourceExhausted`
+| The dispatcher ran out of a resource that the request needed, such as retention capacity.
+| <<dsn-dispatcher-rpc-error-commstatus-resource-exhausted,ResourceExhausted status>>
+
+| `InvalidArgument`
+| An attribute or the payload does not have the expected format.
+| <<dsn-dispatcher-rpc-error-commstatus-invalid-argument,InvalidArgument status>>
+
+| `Unknown`
+| An unknown error that is not critical.
+| <<dsn-dispatcher-rpc-error-commstatus-unknown,Unknown status>>
+
+| `Internal`
+| The message's positive TTL cannot be evaluated, or any other selected cause to which neither a role-specific mapping nor a named-cause mapping assigns another `UCode`.
+| <<dsn-dispatcher-rpc-error-commstatus-internal,Internal status>>
+|===
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-commstatus,[dsn&#126;dispatcher-rpc-error-commstatus&#126;3]>>~
+
+[[dsn-dispatcher-rpc-error-commstatus]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-commstatus~3",oft-title="Dispatcher reports Unavailable when the selected cause maps to Unavailable",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher generates an RPC error Response message for a finally unforwardable RPC Request message whose <<dsn-dispatcher-selected-cause,selected cause>> maps to `Unavailable` under <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>> (including that the target service, the next hop or the route to it is unavailable, for example because the device that the service is deployed to is being restarted, or that the target route is disabled, where no role-specific mapping assigns another `UCode`), the dispatcher *MUST* populate the xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute of the response message with `Unavailable`.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-commstatus-deadline-exceeded,[dsn&#126;dispatcher-rpc-error-commstatus-deadline-exceeded&#126;3]>>~
+
+[[dsn-dispatcher-rpc-error-commstatus-deadline-exceeded]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-commstatus-deadline-exceeded~3",oft-title="Dispatcher reports DeadlineExceeded when the selected cause maps to DeadlineExceeded",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher generates an RPC error Response message for a finally unforwardable RPC Request message whose <<dsn-dispatcher-selected-cause,selected cause>> maps to `DeadlineExceeded` under <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>> (including that its positive time-to-live has <<term-dispatcher-ttl-expired,expired>>, where no role-specific mapping assigns another `UCode`), the dispatcher *MUST* populate the xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute of the response message with `DeadlineExceeded`.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-commstatus-permission-denied,[dsn&#126;dispatcher-rpc-error-commstatus-permission-denied&#126;3]>>~
+
+[[dsn-dispatcher-rpc-error-commstatus-permission-denied]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-commstatus-permission-denied~3",oft-title="Dispatcher reports PermissionDenied when the selected cause maps to PermissionDenied",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher generates an RPC error Response message for a finally unforwardable RPC Request message whose <<dsn-dispatcher-selected-cause,selected cause>> maps to `PermissionDenied` under <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>> (including a client that is not authorized to invoke the service operation or to send on the route, where no role-specific mapping assigns another `UCode`), the dispatcher *MUST* populate the xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute of the response message with `PermissionDenied`.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-commstatus-unauthenticated,[dsn&#126;dispatcher-rpc-error-commstatus-unauthenticated&#126;3]>>~
+
+[[dsn-dispatcher-rpc-error-commstatus-unauthenticated]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-commstatus-unauthenticated~3",oft-title="Dispatcher reports Unauthenticated when the selected cause maps to Unauthenticated",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher generates an RPC error Response message for a finally unforwardable RPC Request message whose <<dsn-dispatcher-selected-cause,selected cause>> maps to `Unauthenticated` under <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>> (including that the credentials provided by the client could not be verified, for example because the client's identity does not match the `source` attribute, where no role-specific mapping assigns another `UCode`), the dispatcher *MUST* populate the xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute of the response message with `Unauthenticated`.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-commstatus-resource-exhausted,[dsn&#126;dispatcher-rpc-error-commstatus-resource-exhausted&#126;3]>>~
+
+[[dsn-dispatcher-rpc-error-commstatus-resource-exhausted]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-commstatus-resource-exhausted~3",oft-title="Dispatcher reports ResourceExhausted when the selected cause maps to ResourceExhausted",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher generates an RPC error Response message for a finally unforwardable RPC Request message whose <<dsn-dispatcher-selected-cause,selected cause>> maps to `ResourceExhausted` under <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>> (including that the dispatcher ran out of a resource that the request needed, for example because no egress retention capacity was available to it when a failed transfer had to be retained, or because both egress and retention capacity were full and the overflow policy selected the request as the discarded victim, where no role-specific mapping assigns another `UCode`), the dispatcher *MUST* populate the xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute of the response message with `ResourceExhausted`.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-commstatus-invalid-argument,[dsn&#126;dispatcher-rpc-error-commstatus-invalid-argument&#126;3]>>~
+
+[[dsn-dispatcher-rpc-error-commstatus-invalid-argument]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-commstatus-invalid-argument~3",oft-title="Dispatcher reports InvalidArgument when the selected cause maps to InvalidArgument",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher generates an RPC error Response message for a finally unforwardable RPC Request message whose <<dsn-dispatcher-selected-cause,selected cause>> maps to `InvalidArgument` under <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>> (including that the request cannot be processed because an attribute or the payload does not have the expected format, where no role-specific mapping assigns another `UCode`), the dispatcher *MUST* populate the xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute of the response message with `InvalidArgument`.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-commstatus-unknown,[dsn&#126;dispatcher-rpc-error-commstatus-unknown&#126;3]>>~
+
+[[dsn-dispatcher-rpc-error-commstatus-unknown]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-commstatus-unknown~3",oft-title="Dispatcher reports Unknown when the selected cause maps to Unknown",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher generates an RPC error Response message for a finally unforwardable RPC Request message whose <<dsn-dispatcher-selected-cause,selected cause>> maps to `Unknown` under <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>> (including an unknown error that is not critical, where no role-specific mapping assigns another `UCode`), the dispatcher *MUST* populate the xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute of the response message with `Unknown`.
+--
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-commstatus-internal,[dsn&#126;dispatcher-rpc-error-commstatus-internal&#126;3]>>~
+
+[[dsn-dispatcher-rpc-error-commstatus-internal]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-commstatus-internal~3",oft-title="Dispatcher reports Internal for an unevaluable TTL or any otherwise uncovered selected cause",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a dispatcher generates an RPC error Response message for a finally unforwardable RPC Request message whose <<dsn-dispatcher-selected-cause,selected cause>> maps to `Internal` under <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>> (an unevaluable positive time-to-live, or any other selected cause to which neither a role-specific mapping nor a named-cause mapping of that definition assigns another `UCode`), the dispatcher *MUST* populate the xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute of the response message with `Internal`.
+--
+
+NOTE: A failed transfer that ends retry selects the reason that ended it: an unavailable next hop gives `Unavailable`, a format rejection gives `InvalidArgument`, and an otherwise unclassified send failure such as `UCode.OutOfRange` (xref:../../up-l1/utransport.adoc#dsn-utransport-send-error-unrepresentable[unrepresentable message]) or a generic per-route admission refusal takes `Internal` under <<def-dispatcher-selected-cause-ucode-mapping,selected-cause UCode mapping>>. The same total mapping governs DLT entries for non-RPC messages that generate no error response: for example, an expired `Publish` with no transfer attempt records `DeadlineExceeded`, and a policy-denied `Notification` outside a role override records `Internal` (or `PermissionDenied` when denied for authorization). Where more than one cause applies and none is expiry, the dispatcher's policy picks one unless a role specification such as xref:../streamer/README.adoc[uStreamer] fixes the order. Route authorization is a named cause of its own: for an unexpired `RpcRequest` from a client whose credentials verify and that may invoke the operation but may not send on the selected route, with no other cause and no role override, the selected cause maps to `PermissionDenied`, so the generated RPC error response carries `PermissionDenied` (<<dsn-dispatcher-rpc-error-commstatus-permission-denied,PermissionDenied status>>) and a DLT entry for it records `PermissionDenied` (<<dsn-dispatcher-dlt-reason,DLT failure reason>>).
+
+[[sec-dispatcher-client-retry]]
+=== Client handling of Unavailable
+
+These rules bind the client that receives an error response, not the dispatcher. They sit here because they answer the dispatcher's `Unavailable` status.
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-unavailable-retry,[dsn&#126;dispatcher-rpc-error-unavailable-retry&#126;2]>>~
+
+[[dsn-dispatcher-rpc-error-unavailable-retry]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-unavailable-retry~2",oft-title="Client retry after a committed Unavailable outcome is permitted",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a client's call has committed, as its terminal outcome under xref:../api.adoc#dsn-communication-layer-rpc-client-terminal-event[terminal event commitment], an accepted RPC Response message whose xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute is `Unavailable` (<<commstatus-codes,commstatus codes>>), the client *MAY* retry the request as a new invocation.
+--
+
+A retry is a new call with its own request `id` and deadline; it leaves the committed `Unavailable` outcome of the original call unchanged. An `Unavailable` response that the client did not accept as the terminal event of a call, such as a late duplicate after the call committed or an arrival refused by admission checks, gives no retry permission. A client that retries uses back-off as <<dsn-dispatcher-rpc-error-unavailable-backoff,client back-off>> recommends.
+
+[.rule-id]
+~<<dsn-dispatcher-rpc-error-unavailable-backoff,[dsn&#126;dispatcher-rpc-error-unavailable-backoff&#126;1]>>~
+
+[[dsn-dispatcher-rpc-error-unavailable-backoff]]
+[.specitem,oft-sid="dsn~dispatcher-rpc-error-unavailable-backoff~1",oft-title="Client uses exponential back-off when retrying after Unavailable",oft-needs="impl,utest",oft-tags="Dispatcher"]
+--
+When a client retries a request after receiving an RPC Response message whose xref:../../basics/uattributes.adoc#response-attributes[`commstatus`] attribute is `Unavailable` (<<commstatus-codes,commstatus codes>>), the client *SHOULD* use an exponential back-off for doing so.
+--

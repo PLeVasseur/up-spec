@@ -1,0 +1,1253 @@
+= uP-L2: uStreamer: Slot queues, workers and route gates
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+The Streamer's runtime forwarding path queues frames solely in the transports' reserved slots, served by a fixed pool of worker threads created during initialization with deployment-specified count, priority, affinity, and per-route assignment.
+Each route carries a fixed-storage three-state gate (`enabled`, `disabled by an operator`, or `tripped by a monitor`) that starts `enabled` at activation and latches one way for the life of the process without allocating, blocking, or releasing storage.
+Operators can disable only routes explicitly named in a setup-declared, fixed-record, heap-free interface that offers neither re-enable nor trip-clearing operations.
+
+Part of xref:README.adoc[uP-L2: uStreamer].
+
+[[part-workers-gates-and-supervision]]
+== Slot queues, workers, one-way route gates, and operator control
+
+[[sec-workers-and-forwarding-loop]]
+=== Slot queues, worker creation, and the forwarding loop
+
+The transports' reserved slots are the only runtime forwarding queues. During initialization the Streamer binary creates workers with the declared count, priorities and affinities and assigns each route to one worker. In runtime mode the binary never creates, stops or joins a worker. The Streamer runs a forwarding loop on each worker over its assigned routes. The loop never returns in runtime mode.
+
+.Slot queues and worker-pool lifecycle contract
+[cols="2,3,3",options="header"]
+|===
+| Phase / mechanism | Required behavior | Rules
+
+| Runtime queuing
+| Only reserved transport slots queue frames on the runtime forwarding path.
+| <<req-up-streamer-slots-only-queues,Slots only queues>>
+
+| Initialization worker creation
+| The binary creates the declared number of workers with their specified priorities and affinities and assigns each route to one worker. If it cannot create a worker as specified, it identifies that worker to the Streamer, which refuses startup.
+| <<req-up-streamer-workers,Created at init>>, <<req-up-streamer-workers-count,Data count>>, <<req-up-streamer-workers-priority,Data priority>>, <<req-up-streamer-workers-affinity,Data affinity>>, <<req-up-streamer-route-assigned-worker,Route assigned>>, <<req-up-streamer-worker-failure-reported,Failure refuses startup>>
+
+| Runtime mode execution
+| The binary never creates, stops or joins workers in runtime mode. The Streamer runs a loop over each worker's assigned routes. No loop returns in runtime mode.
+| <<req-up-streamer-workers-fixed-runtime,No runtime create>>, <<req-up-streamer-workers-no-stop-runtime,No runtime stop>>, <<req-up-streamer-workers-no-join-runtime,No runtime join>>, <<req-up-streamer-forwarding-loop,Forwarding loop>>, <<req-up-streamer-loop-not-return,Never returns>>
+|===
+
+[.rule-id]
+~<<req-up-streamer-slots-only-queues,[req&#126;up-streamer-slots-only-queues&#126;1]>>~
+
+[[req-up-streamer-slots-only-queues]]
+[.specitem,oft-sid="req~up-streamer-slots-only-queues~1",oft-title="The transports' reserved slots are the only queues of the Streamer's forwarding path",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The transports' reserved slots *MUST* be the only queues of the Streamer's runtime forwarding path.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: review (<<case-wk1,WK1>>)
+
+*Rationale.*
+A channel adds a queue beside the transports' reserved slots, where a frame could wait under no route's depth or overflow policy.
+
+[.rule-id]
+~<<req-up-streamer-workers,[req&#126;up-streamer-workers&#126;1]>>~
+
+[[req-up-streamer-workers]]
+[.specitem,oft-sid="req~up-streamer-workers~1",oft-title="The Streamer binary creates the Streamer's worker threads during initialization",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*At initialization.*
+The Streamer binary *MUST* create the Streamer's worker threads during initialization.
+--
+
+[horizontal]
+Allocated to:: the Streamer binary, for creating the workers during initialization
+Verification:: test (<<case-wk2,WK2>>)
+
+*Rationale.*
+Creating threads needs operating-system thread services, which a freestanding bounded-runtime Streamer implementation does not have.
+So the Streamer binary creates the workers, and the Streamer runs its forwarding loop on them.
+
+[.rule-id]
+~<<req-up-streamer-workers-count,[req&#126;up-streamer-workers-count&#126;2]>>~
+
+[[req-up-streamer-workers-count]]
+[.specitem,oft-sid="req~up-streamer-workers-count~2",oft-title="During initialization, the Streamer binary creates exactly the number of worker threads specified by validated deployment data as a condition of successful initialization",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*At initialization.*
+During initialization, the Streamer binary *MUST* create exactly the number of worker threads specified by the validated deployment data as a condition of successful initialization (where any specified worker cannot be created, initialization does not succeed and <<req-up-streamer-worker-failure-reported,worker creation failure reported>> governs reporting that worker and refusing startup).
+--
+
+[horizontal]
+Allocated to:: the Streamer binary, for the number of worker threads created during initialization
+Verification:: test (<<case-wk3,WK3>>)
+
+[.rule-id]
+~<<req-up-streamer-workers-priority,[req&#126;up-streamer-workers-priority&#126;1]>>~
+
+[[req-up-streamer-workers-priority]]
+[.specitem,oft-sid="req~up-streamer-workers-priority~1",oft-title="When creating each worker thread during initialization, the Streamer binary gives it, at creation, the priority from deployment data",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*At initialization.*
+When creating the Streamer's worker threads during initialization, the Streamer binary *MUST* give each worker thread, at creation, the priority from deployment data.
+--
+
+[horizontal]
+Allocated to:: the Streamer binary
+Verification:: test (<<case-wk4,WK4>>)
+
+[.rule-id]
+~<<req-up-streamer-workers-affinity,[req&#126;up-streamer-workers-affinity&#126;1]>>~
+
+[[req-up-streamer-workers-affinity]]
+[.specitem,oft-sid="req~up-streamer-workers-affinity~1",oft-title="When creating each worker thread during initialization, the Streamer binary gives it, at creation, the affinity from deployment data",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*At initialization.*
+When creating the Streamer's worker threads during initialization, the Streamer binary *MUST* give each worker thread, at creation, the affinity from deployment data.
+--
+
+[horizontal]
+Allocated to:: the Streamer binary
+Verification:: test (<<case-wk5,WK5>>)
+
+[.rule-id]
+~<<req-up-streamer-route-assigned-worker,[req&#126;up-streamer-route-assigned-worker&#126;1]>>~
+
+[[req-up-streamer-route-assigned-worker]]
+[.specitem,oft-sid="req~up-streamer-route-assigned-worker~1",oft-title="The Streamer binary assigns each route to one worker during initialization",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*At initialization.*
+The Streamer binary *MUST* assign each route to one worker, the worker that the deployment data assigns to that route, during initialization.
+--
+
+[horizontal]
+Allocated to:: the Streamer binary, for assigning the routes
+Verification:: test (<<case-wk6,WK6>>)
+
+*Rationale.*
+A fixed assignment of routes to workers, made at setup, lets each route's latency be analysed before start.
+
+[.rule-id]
+~<<req-up-streamer-worker-failure-reported,[req&#126;up-streamer-worker-failure-reported&#126;1]>>~
+
+[[req-up-streamer-worker-failure-reported]]
+[.specitem,oft-sid="req~up-streamer-worker-failure-reported~1",oft-title="A worker that the Streamer binary cannot create is reported to the Streamer, which refuses its startup",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*At initialization.*
+Where the Streamer binary cannot create a worker that the validated deployment data states, with the priority and affinity that the data states for it, the Streamer binary *MUST* report that worker to the Streamer, which then refuses its startup (<<startup-and-reports.adoc#req-up-streamer-startup-refused-before-entry,Streamer refuses whole startup on pre-entry failure>>).
+--
+
+[horizontal]
+Allocated to:: the Streamer binary, for reporting a worker that it cannot create
+Verification:: test (<<case-wk7,WK7>>)
+
+[.rule-id]
+~<<req-up-streamer-workers-fixed-runtime,[req&#126;up-streamer-workers-fixed-runtime&#126;1]>>~
+
+[[req-up-streamer-workers-fixed-runtime]]
+[.specitem,oft-sid="req~up-streamer-workers-fixed-runtime~1",oft-title="In runtime mode, the Streamer binary creates no worker",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*In runtime mode.*
+In runtime mode the Streamer binary *MUST NOT* create a worker.
+--
+
+[horizontal]
+Allocated to:: the Streamer binary, for creating no worker in runtime mode
+Verification:: test (<<case-wk8,WK8>>)
+
+*Rationale.*
+Creating or joining a thread in runtime mode would introduce dynamic heap allocation and unbounded waits into the runtime data path, breaking heap-free forwarding and finite logical-deadline bounds.
+
+[.rule-id]
+~<<req-up-streamer-workers-no-stop-runtime,[req&#126;up-streamer-workers-no-stop-runtime&#126;1]>>~
+
+[[req-up-streamer-workers-no-stop-runtime]]
+[.specitem,oft-sid="req~up-streamer-workers-no-stop-runtime~1",oft-title="In runtime mode, the Streamer binary stops no worker",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*In runtime mode.*
+In runtime mode the Streamer binary *MUST NOT* stop a worker.
+--
+
+[horizontal]
+Allocated to:: the Streamer binary, for stopping no worker in runtime mode
+Verification:: test (<<case-wk9,WK9>>)
+
+[.rule-id]
+~<<req-up-streamer-workers-no-join-runtime,[req&#126;up-streamer-workers-no-join-runtime&#126;1]>>~
+
+[[req-up-streamer-workers-no-join-runtime]]
+[.specitem,oft-sid="req~up-streamer-workers-no-join-runtime~1",oft-title="In runtime mode, the Streamer binary joins no worker",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*In runtime mode.*
+In runtime mode the Streamer binary *MUST NOT* join a worker.
+--
+
+[horizontal]
+Allocated to:: the Streamer binary, for joining no worker in runtime mode
+Verification:: test (<<case-wk10,WK10>>)
+
+[.rule-id]
+~<<req-up-streamer-forwarding-loop,[req&#126;up-streamer-forwarding-loop&#126;1]>>~
+
+[[req-up-streamer-forwarding-loop]]
+[.specitem,oft-sid="req~up-streamer-forwarding-loop~1",oft-title="The Streamer runs its forwarding loop on each worker, over the routes assigned to that worker",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* run its forwarding loop on each worker, over the routes assigned to that worker (<<req-up-streamer-route-assigned-worker,Streamer binary assigns each route to one worker>>).
+One run of the loop over a worker's routes is a forwarding pass.
+--
+
+[horizontal]
+Allocated to:: the Streamer, for its forwarding loop
+Verification:: test (<<case-wk11,WK11>>)
+
+[.rule-id]
+~<<req-up-streamer-loop-not-return,[req&#126;up-streamer-loop-not-return&#126;1]>>~
+
+[[req-up-streamer-loop-not-return]]
+[.specitem,oft-sid="req~up-streamer-loop-not-return~1",oft-title="A worker's forwarding loop does not return in runtime mode",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST NOT* let a worker's forwarding loop (<<req-up-streamer-forwarding-loop,Streamer runs forwarding loop per worker's assigned routes>>) return in runtime mode.
+--
+
+[horizontal]
+Allocated to:: the Streamer, for its forwarding loop
+Verification:: review (<<case-wk12,WK12>>)
+
+[[sec-workers-and-forwarding-loop-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-wk1]]WK1
+| review
+| Inspect the Streamer's runtime forwarding path. Accept when every queue holding frames for forwarding uses only the transports' reserved slots. Check channels and buffers for additional queuing.
+| <<req-up-streamer-slots-only-queues,Reserved transport slots are the only forwarding queues>>
+
+| [[case-wk2]]WK2
+| test
+| Trace worker creation by the binary from process start through runtime entry. Verify each worker is created during initialization.
+| <<req-up-streamer-workers,Streamer binary creates worker threads during initialization>>
+
+| [[case-wk3]]WK3
+| test
+a|
+* Positive counts: initialize with validated deployment data stating 3 workers, then in a fresh run with validated deployment data stating 2 workers (and, only if deployment validation admits 0 workers, a run with 0 workers; if deployment validation rejects 0 workers, do not treat 0 as a valid count). Pass when each accepted run creates exactly the stated number of worker threads during initialization before initialization succeeds.
+* Skipped creation and creation failure: verify that an initialization path that skips worker creation (or creates fewer or more workers than the validated deployment count) cannot succeed, and that an injected inability to create a specified worker prevents initialization from succeeding and routes to the independent reporting and startup-refusal path verified by <<case-wk7,WK7>>.
+| <<req-up-streamer-workers-count,Streamer binary creates deployment-data count of workers>>
+
+| [[case-wk4]]WK4
+| test
+| Stimulus: initialize with deployment data stating a priority for each worker. Pass when: the operating system reports each worker's priority at creation equal to the stated value.
+| <<req-up-streamer-workers-priority,Worker threads receive deployment-data priority at creation>>
+
+| [[case-wk5]]WK5
+| test
+| Stimulus: initialize with deployment data stating an affinity for each worker. Pass when: the operating system reports each worker's affinity at creation equal to the stated value.
+| <<req-up-streamer-workers-affinity,Worker threads receive deployment-data affinity at creation>>
+
+| [[case-wk6]]WK6
+| test
+| Stimulus: initialize with four routes and two workers under deployment data that assigns `R1` and `R2` to `W1` and `R3` and `R4` to `W2`; then initialize again with the two assignments swapped. Pass when: in each run, each route appears in exactly one worker's assignment, that worker is the one the deployment data names, and only that worker runs forwarding passes over it.
+| <<req-up-streamer-route-assigned-worker,Streamer binary assigns each route to one worker>>
+
+| [[case-wk7]]WK7
+| test
+| With validated deployment data, inject failure to create a specified worker, including inability to set its required priority or affinity in separate runs. Verify the binary identifies that worker to the Streamer and startup is refused before any route activates.
+| <<req-up-streamer-worker-failure-reported,Worker creation failure reported and refuses startup>>
+
+| [[case-wk8]]WK8
+| test
+| Stimulus: after runtime entry, carry traffic, disable a route, trip a monitor and restart a peer, while recording thread events. Pass when: no worker thread is created after entry.
+| <<req-up-streamer-workers-fixed-runtime,Streamer binary creates no workers in runtime mode>>
+
+| [[case-wk9]]WK9
+| test
+| Stimulus: after runtime entry, carry traffic, disable a route, trip a monitor and restart a peer, while recording thread events. Pass when: every worker thread present at entry is still running.
+| <<req-up-streamer-workers-no-stop-runtime,Streamer binary stops no workers in runtime mode>>
+
+| [[case-wk10]]WK10
+| test
+| Stimulus: after runtime entry, carry traffic, disable a route, trip a monitor and restart a peer, while recording thread events. Pass when: no join on a worker thread is recorded.
+| <<req-up-streamer-workers-no-join-runtime,Streamer binary joins no workers in runtime mode>>
+
+| [[case-wk11]]WK11
+| test
+| Assign disjoint route sets to two workers in a supported deployment. Trace complete forwarding passes on both workers with otherwise admissible traffic and available egress capacity. Verify each loop visits its assigned routes and no other worker serves those routes.
+| <<req-up-streamer-forwarding-loop,Streamer runs forwarding loop per worker's assigned routes>>
+
+| [[case-wk12]]WK12
+| review
+| Artifact: each worker's forwarding loop. Accept when: no path in it returns in runtime mode.
+| <<req-up-streamer-loop-not-return,Worker forwarding loop never returns in runtime mode>>
+
+|===
+
+[[sec-one-way-route-gates]]
+=== One-way route gates
+
+Each route has a three-state gate in fixed storage (enabled, disabled by an operator, tripped by a monitor) that starts enabled on activation and moves one way only until process restart (<<req-up-streamer-route-gate,each route has a heap-free gate>>, <<req-up-streamer-gate-no-reenable,disabled or tripped gate never re-enables in-process>>). Gate transitions are isolated, bounded, heap-free, non-blocking, counted, and shown in the route's report, while frames arriving on a non-enabled gate are dropped and counted (<<req-up-streamer-gated-frames-dropped,frames on gated route are dropped at admission>>, <<req-up-streamer-gate-change-bounded,gate change allocates no memory>>, <<req-up-streamer-gate-reported,the route's report shows its gate's state>>).
+
+.One-way route gate state and transition rules
+[cols="2,3,3",options="header"]
+|===
+| State or event | Required gate behavior | Rules
+
+| Initial activation & one-way latch
+| Fixed-storage gate starts `enabled` at activation (after startup-report emission finishes and before monitors are armed, operator disables take effect, or forwarding starts; pre-activation monitor events never trip a gate and pre-activation operator disable requests are refused with no gate change), leaves `enabled` only on declared operator disable or monitor trip, and never returns to `enabled` in-process (only after external restart and fresh initialization).
+| <<req-up-streamer-route-gate,Three-state gate>>, <<req-up-streamer-route-gate-fixed-storage,Fixed storage>>, <<req-up-streamer-route-gate-enabled-on-activation,Enabled at activation>>, <<req-up-streamer-route-gate-leave-enabled-causes-only,Disable/trip only>>, <<req-up-streamer-gate-no-reenable,No in-process re-enable>>
+
+| Later disable or trip when already non-enabled
+| Counted and recorded as a further cause while leaving the existing gate state unchanged.
+| <<req-up-streamer-gate-later-change-counted,Counted>>, <<req-up-streamer-gate-later-cause-recorded,Further cause>>, <<req-up-streamer-gate-later-cause-state-unchanged,State unchanged>>
+
+| Frames arriving on a non-enabled gate
+| Dropped at admission (zero heap) and counted once under the selected cause: the gate, unless expiry or an unreadable clock is selected; an RPC request whose selected cause is the gate is answered `Unavailable` best effort. No new submit starts; a started submit is decided by its completion (<<sec-submit-timing,submit timing>>).
+| <<req-up-streamer-gated-frames-dropped,Dropped at admission>>, <<req-up-streamer-gated-frames-counted,Counted>>, <<req-up-streamer-gated-rpc-unavailable,RPC Unavailable>>
+
+| Transition bounds & route reporting
+| Changes only that gate's state/causes/counts with zero memory allocation, zero blocking, and zero resource release; counted with cause and shown in the route's report (including monitor trip condition).
+| <<req-up-streamer-gate-change-isolated,Isolated>>, <<req-up-streamer-gate-change-bounded,No allocation>>, <<req-up-streamer-gate-change-no-block,Non-blocking>>, <<req-up-streamer-gate-change-no-release,No release>>, <<req-up-streamer-gate-change-counted,Counted with cause>>, <<req-up-streamer-gate-reported,State reported>>, <<req-up-streamer-gate-causes-reported,Causes reported>>, <<req-up-streamer-gate-trip-condition-reported,Trip condition reported>>
+|===
+
+.One-way gate transition with a later monitor trip
+====
+. Activate a Publish route `P` with an exact topic source and a separate RPC request route `R` with an exact reply-to source. Each gate starts `enabled` in fixed storage.
+. An authorized operator disables both named routes through the declared interface. Each gate becomes `disabled by an operator` without allocation, blocking or release. Other gates keep their state.
+. The Streamer drops and counts a Publish on `P` and a request on `R` at admission. With an enabled reverse route reporting available reserved capacity, it attempts one `Unavailable` reply. It counts the reply as sent or unsent and never retries (<<loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-error-response,best-effort RPC response>>).
+. The worker serving `R` misses its forwarding-pass threshold. Its monitor trips. The Streamer counts the trip and records its condition as a further cause on `R`. The gate remains `disabled by an operator`. Only activation after an external restart and successful fresh initialization enables `R` again.
+====
+
+[.rule-id]
+~<<req-up-streamer-route-gate,[req&#126;up-streamer-route-gate&#126;1]>>~
+
+[[req-up-streamer-route-gate]]
+[.specitem,oft-sid="req~up-streamer-route-gate~1",oft-title="Each route has a heap-free gate",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* give each of its routes a gate with three states: enabled, disabled by an operator, and tripped by a monitor.
+Its initial state when its route is activated is stated in <<req-up-streamer-route-gate-enabled-on-activation,route activation sets each route's gate to enabled>>.
+
+*One way.*
+How an enabled gate leaves enabled is stated in <<req-up-streamer-route-gate-leave-enabled-causes-only,route gate leaves enabled only on disable/trip>>, <<req-up-streamer-operator-disable-sets-gate,operator disable sets route gate to disabled>> and <<monitors-and-watchdogs.adoc#req-up-streamer-trip-sets-gates,trip latches affected route gates without releasing resources>>.
+What happens to a gate once it has left enabled is stated in <<req-up-streamer-gate-no-reenable,disabled or tripped gate never re-enables in-process>>, <<req-up-streamer-gate-later-change-counted,later disable or trip on gated route counted>> and <<req-up-streamer-gate-later-cause-recorded,later disable or trip recorded as further cause>>, <<req-up-streamer-gate-later-cause-state-unchanged,later disable or trip leaves gate state unchanged>>.
+
+*Only a restart re-enables.*
+Under the bounded-runtime Streamer profile, only an external restart and a fresh initialization re-enable a route (<<req-up-streamer-gate-no-reenable,disabled or tripped gate never re-enables in-process>>). The profile has no operator re-enable and no trip clearing (<<req-up-streamer-operator-no-reenable,operator interface offers no route re-enable operation>>, <<req-up-streamer-operator-no-clear-trip,operator interface offers no trip-clearing operation>>, <<monitors-and-watchdogs.adoc#req-up-streamer-trip-latched,a trip latches>>), and no such rule can be claimed for it.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg1,RG1>>)
+
+*Rationale.*
+The Streamer's fault-containment state is fail-silent per route, through its route gates, which integrators account for in each route's reaction budget.
+Integrators also take on deployment assumptions that go with the one-way latch: only authorized operators can reach the operator interface (<<req-up-streamer-operator-control,operator control interface>>); the system tolerates the loss of an operator-disabled route until the next restart; and each monitor's thresholds allow for its peers' restarts (<<monitors-and-watchdogs.adoc#req-up-streamer-thresholds-from-data,thresholds from deployment data>>).
+So a gate silences only the routes that its event affects, while every unaffected route carries on: an operator's disable of route R1 alone silences R1, whereas a trip on an egress leg shared by R1 and R3 trips both of their gates (<<monitors-and-watchdogs.adoc#req-up-streamer-trip-sets-gates,trip latches affected route gates>>) and leaves R2 running (<<egress-metadata-and-invariants.adoc#req-up-streamer-containment,Streamer holds each route to its declared budget>>, <<egress-metadata-and-invariants.adoc#req-up-streamer-containment-other-route-budget,one route's fault never consumes another route's budget>>).
+
+[.rule-id]
+~<<req-up-streamer-route-gate-fixed-storage,[req&#126;up-streamer-route-gate-fixed-storage&#126;1]>>~
+
+[[req-up-streamer-route-gate-fixed-storage]]
+[.specitem,oft-sid="req~up-streamer-route-gate-fixed-storage~1",oft-title="Each route's gate is held in fixed storage",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* hold the gate of each of its routes (<<req-up-streamer-route-gate,each route has a heap-free gate>>) in fixed storage.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg2,RG2>>)
+
+[.rule-id]
+~<<req-up-streamer-route-gate-enabled-on-activation,[req&#126;up-streamer-route-gate-enabled-on-activation&#126;2]>>~
+
+[[req-up-streamer-route-gate-enabled-on-activation]]
+[.specitem,oft-sid="req~up-streamer-route-gate-enabled-on-activation~2",oft-title="Route activation sets each route's gate to enabled before monitors arm, operator disables take effect, or forwarding starts",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+At route activation—once the multi-transport runtime transition has succeeded and startup-report emission has completed (<<startup-and-reports.adoc#req-up-streamer-startup-report,startup report produced before activation>>)—the Streamer *MUST* set every admitted route's gate to enabled before arming any monitor, accepting any operator disable request, or starting forwarding on that route.
+
+*Pre-activation boundary.*
+Monitors remain unarmed until gate initialization completes at activation (so no monitor event before activation can trip a gate or record a cause), and the operator disable interface takes no effect before activation (including during startup-report emission: any operator disable request reaching the interface prior to activation is refused with zero change to gate state, recorded causes, or counts, never silently overwritten by activation).
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg3,RG3>>)
+
+[.rule-id]
+~<<req-up-streamer-route-gate-leave-enabled-causes-only,[req&#126;up-streamer-route-gate-leave-enabled-causes-only&#126;1]>>~
+
+[[req-up-streamer-route-gate-leave-enabled-causes-only]]
+[.specitem,oft-sid="req~up-streamer-route-gate-leave-enabled-causes-only~1",oft-title="A route's gate leaves enabled only on an operator disable or a monitor trip",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*One way.*
+The Streamer *MUST NOT* transition a route's gate out of enabled for any cause other than an operator disable through the declared interface (<<req-up-streamer-operator-control,operator changes go through a declared interface>>) or a monitor trip (<<monitors-and-watchdogs.adoc#req-up-streamer-monitors,the Streamer monitors each worker>>, <<monitors-and-watchdogs.adoc#req-up-streamer-monitors-transport-legs,the Streamer monitors each transport leg>>).
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg4,RG4>>), review (<<case-rg5,RG5>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-no-reenable,[req&#126;up-streamer-gate-no-reenable&#126;1]>>~
+
+[[req-up-streamer-gate-no-reenable]]
+[.specitem,oft-sid="req~up-streamer-gate-no-reenable~1",oft-title="A gate that has left enabled never returns to enabled in the Streamer's process",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*No return to enabled.*
+The Streamer *MUST NOT* return to enabled, in the Streamer's process, a gate that has left enabled as <<req-up-streamer-route-gate,Each route has a heap-free gate>> states: no operator request, no monitor, no cleared condition and no elapsed time re-enables a route.
+
+*Until a restart.*
+A disable or a trip holds until the Streamer's process ends.
+A route is enabled again only in a new process, after a restart of the process, OS application partition or firmware instance from outside it and a fresh initialization: runtime mode ends only when the process, partition or firmware instance ends, with no in-process operation that rolls back, re-admits, re-enables, rebuilds or replaces a transport, route or role, and restart initialization runs every initialization check again (refusing entry if a binding cannot recover or remove predecessor state).
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg6,RG6>>), review (<<case-rg7,RG7>>)
+
+*Rationale.*
+_One way._
+Runtime mode is one-way—neither the Language Library runtime, a binding nor the Streamer provides an operation taking a transport, handle or the Streamer from runtime mode back to initialization mode—and a gate follows the same rule.
+A route re-enabled in place would carry traffic again without the checks of a start, whereas a new process runs every initialization check again and refuses entry if a binding cannot recover or remove predecessor state.
+
+[.rule-id]
+~<<req-up-streamer-gate-later-change-counted,[req&#126;up-streamer-gate-later-change-counted&#126;1]>>~
+
+[[req-up-streamer-gate-later-change-counted]]
+[.specitem,oft-sid="req~up-streamer-gate-later-change-counted~1",oft-title="A disable or trip of a route whose gate is already not enabled is counted",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* count a later disable or trip of a route whose gate is already not enabled.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg8,RG8>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-later-cause-recorded,[req&#126;up-streamer-gate-later-cause-recorded&#126;1]>>~
+
+[[req-up-streamer-gate-later-cause-recorded]]
+[.specitem,oft-sid="req~up-streamer-gate-later-cause-recorded~1",oft-title="A later disable or trip of a route whose gate is already not enabled is recorded as a further cause",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* record a later disable or trip of a route whose gate is already not enabled as a further cause of that gate.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg8,RG8>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-later-cause-state-unchanged,[req&#126;up-streamer-gate-later-cause-state-unchanged&#126;1]>>~
+
+[[req-up-streamer-gate-later-cause-state-unchanged]]
+[.specitem,oft-sid="req~up-streamer-gate-later-cause-state-unchanged~1",oft-title="A later disable or trip of a route whose gate is already not enabled does not change that gate's state",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+On a later disable or trip of a route whose gate is already not enabled, the Streamer *MUST NOT* change that gate's state.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg8,RG8>>)
+
+[.rule-id]
+~<<req-up-streamer-gated-frames-dropped,[req&#126;up-streamer-gated-frames-dropped&#126;1]>>~
+
+[[req-up-streamer-gated-frames-dropped]]
+[.specitem,oft-sid="req~up-streamer-gated-frames-dropped~1",oft-title="While a route's gate is not enabled, its frames are dropped at admission",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*While the gate is not enabled.*
+While a route's gate is not enabled, the Streamer *MUST* drop the route's frames at admission.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg9,RG9>>), heap-window (<<case-rg10,RG10>>)
+
+What a gate change does to a frame that was admitted while the gate was enabled depends on where the frame's submit stands; <<sec-submit-timing,submit timing and gate changes>> states each case.
+
+[.rule-id]
+~<<req-up-streamer-gated-frames-counted,[req&#126;up-streamer-gated-frames-counted&#126;2]>>~
+
+[[req-up-streamer-gated-frames-counted]]
+[.specitem,oft-sid="req~up-streamer-gated-frames-counted~2",oft-title="While a route's gate is not enabled, each frame that it drops is counted once, under its selected cause",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*While the gate is not enabled.*
+While a route's gate is not enabled, the Streamer *MUST* count each of the route's frames that it drops, once, under the cause selected for it: the gate, unless expiry or an unreadable clock is selected (<<per-frame-checks-and-filters.adoc#req-up-streamer-refusal-cause-precedence,cause precedence>>).
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg9,RG9>>)
+
+[.rule-id]
+~<<req-up-streamer-gated-rpc-unavailable,[req&#126;up-streamer-gated-rpc-unavailable&#126;2]>>~
+
+[[req-up-streamer-gated-rpc-unavailable]]
+[.specitem,oft-sid="req~up-streamer-gated-rpc-unavailable~2",oft-title="An RPC request whose selected cause is its route's gate is answered `Unavailable`, best effort",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+For an RPC request whose selected cause is its route's gate, the Streamer *MUST* give the best-effort error response of <<loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-error-response,Undispatchable RPC request answered best effort>> the commstatus code `+Unavailable+`.
+
+The gate is the selected cause for a request on a closed gate at admission, at its parked drain or before its submit starts, and for a request whose submit failed while the gate was not enabled at its disposition, even where the next hop rejected the request's format; in every case only if expiry and an unreadable clock are not selected (<<per-frame-checks-and-filters.adoc#req-up-streamer-refusal-cause-precedence,cause precedence>>).
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg9,RG9>>)
+
+*Rationale.*
+A request whose selected cause is its route's non-enabled gate (not superseded by expiry or an unreadable clock) is answered `+Unavailable+` where the reverse route can carry it.
+So a client without the E2E wire can learn of the outage from that answer, without waiting out its TTL (<<loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-error-response,Undispatchable RPC request answered best effort>>).
+
+[.rule-id]
+~<<req-up-streamer-gate-change-isolated,[req&#126;up-streamer-gate-change-isolated&#126;1]>>~
+
+[[req-up-streamer-gate-change-isolated]]
+[.specitem,oft-sid="req~up-streamer-gate-change-isolated~1",oft-title="A change of a gate changes nothing but that gate's state, causes and counts",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*What a change of a gate changes.*
+The Streamer *MUST NOT* let a change of a gate change anything but that gate's state, its recorded causes and its counts: no route's definition (<<route-config-and-safety.adoc#req-up-streamer-route-definition-locked,a route's definition does not change after activation>>) and no other route.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg11,RG11>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-change-bounded,[req&#126;up-streamer-gate-change-bounded&#126;1]>>~
+
+[[req-up-streamer-gate-change-bounded]]
+[.specitem,oft-sid="req~up-streamer-gate-change-bounded~1",oft-title="A route's gate changes without allocating memory",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST NOT* allocate memory when changing a route's gate.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: heap-window (<<case-rg12,RG12>>)
+
+*Rationale.*
+A gate changes forwarding state only, and fixed storage lets it change without heap acquisition or release while leaving every route, role, slot table, startup region, permanent binding endpoint, permanent service resource, worker and transport allocated and attached for the life of the process.
+
+[.rule-id]
+~<<req-up-streamer-gate-change-no-block,[req&#126;up-streamer-gate-change-no-block&#126;1]>>~
+
+[[req-up-streamer-gate-change-no-block]]
+[.specitem,oft-sid="req~up-streamer-gate-change-no-block~1",oft-title="A gate changes without blocking",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST NOT* block when changing a route's gate.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: heap-window (<<case-rg12,RG12>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-change-no-release,[req&#126;up-streamer-gate-change-no-release&#126;1]>>~
+
+[[req-up-streamer-gate-change-no-release]]
+[.specitem,oft-sid="req~up-streamer-gate-change-no-release~1",oft-title="A gate changes without releasing anything",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST NOT* release any memory or resource when changing a route's gate.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: heap-window (<<case-rg12,RG12>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-change-counted,[req&#126;up-streamer-gate-change-counted&#126;1]>>~
+
+[[req-up-streamer-gate-change-counted]]
+[.specitem,oft-sid="req~up-streamer-gate-change-counted~1",oft-title="Each change of a gate is counted with its cause",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* count each change of a gate with its cause.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg13,RG13>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-reported,[req&#126;up-streamer-gate-reported&#126;1]>>~
+
+[[req-up-streamer-gate-reported]]
+[.specitem,oft-sid="req~up-streamer-gate-reported~1",oft-title="The route's report shows its gate's state",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* show in the route's report the gate's state.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg14,RG14>>)
+
+*Rationale.*
+With each cause in the route's report, a reader can tell an operator's disable from a monitor's trip.
+
+[.rule-id]
+~<<req-up-streamer-gate-causes-reported,[req&#126;up-streamer-gate-causes-reported&#126;1]>>~
+
+[[req-up-streamer-gate-causes-reported]]
+[.specitem,oft-sid="req~up-streamer-gate-causes-reported~1",oft-title="The route's report shows each cause recorded for its gate",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* show in the route's report each cause recorded for the route's gate: an operator's disable or a monitor's trip.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg13,RG13>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-trip-condition-reported,[req&#126;up-streamer-gate-trip-condition-reported&#126;1]>>~
+
+[[req-up-streamer-gate-trip-condition-reported]]
+[.specitem,oft-sid="req~up-streamer-gate-trip-condition-reported~1",oft-title="For a monitor's trip recorded for a route's gate, the route's report shows the condition that caused it",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+For each monitor's trip recorded for a route's gate, the Streamer *MUST* show in the route's report the condition that caused that trip.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg15,RG15>>)
+
+Gate storage is fixed, so the reports show gate causes as fixed records, not as a history: each disable or trip, the first and every later one, increments its record's count.
+
+[.rule-id]
+~<<def-up-streamer-gate-cause-record,[def&#126;up-streamer-gate-cause-record&#126;1]>>~
+
+[[def-up-streamer-gate-cause-record]]
+[.specitem,oft-sid="def~up-streamer-gate-cause-record~1",oft-title="A gate-cause record is the fixed record of one cause of a route's gate, with its presence, its count and, for a monitor, its condition",oft-tags="uStreamer"]
+--
+A _gate-cause record_ is the fixed record of one cause of a route's gate: one record for operator disables, and one per monitor declared at setup.
+It holds whether the cause has occurred, a count of its occurrences of fixed width, whether that count has overflowed and, for a monitor, the condition of its trip.
+
+Let `M` be the largest value of the count.
+Until the first increment past `M`, the count is exact.
+After it, under the arithmetic that the Streamer uses for the count (<<route-config-and-safety.adoc#req-up-streamer-arithmetic-by-intent,arithmetic by intent>>): a saturated count of `M` means "at least ``M``"; a wrapped count is the number of occurrences modulo `M + 1`, so a wrapped `0` does not mean "none"; a checked increment that cannot complete leaves `M` as a lower bound.
+--
+
+[.rule-id]
+~<<req-up-streamer-gate-cause-presence-shown,[req&#126;up-streamer-gate-cause-presence-shown&#126;1]>>~
+
+[[req-up-streamer-gate-cause-presence-shown]]
+[.specitem,oft-sid="req~up-streamer-gate-cause-presence-shown~1",oft-title="A gate cause that has occurred is shown as present whatever value its record's count holds",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+Once a cause of a route's gate has occurred, the Streamer *MUST* show that cause as present wherever it shows its <<def-up-streamer-gate-cause-record,gate-cause record>> (the route's report and the mode report), whatever value the record's count then holds.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg16,RG16>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-cause-overflow-shown,[req&#126;up-streamer-gate-cause-overflow-shown&#126;1]>>~
+
+[[req-up-streamer-gate-cause-overflow-shown]]
+[.specitem,oft-sid="req~up-streamer-gate-cause-overflow-shown~1",oft-title="From the first increment past its maximum, a gate-cause record is shown as no longer exact",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+From the first increment of a <<def-up-streamer-gate-cause-record,gate-cause record>>'s count past its maximum, the Streamer *MUST* show, wherever it shows that record, that the record's count is no longer exact.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg16,RG16>>)
+
+[.rule-id]
+~<<req-up-streamer-gate-cause-arithmetic-documented,[req&#126;up-streamer-gate-cause-arithmetic-documented&#126;1]>>~
+
+[[req-up-streamer-gate-cause-arithmetic-documented]]
+[.specitem,oft-sid="req~up-streamer-gate-cause-arithmetic-documented~1",oft-title="The Streamer's documentation states the width and the arithmetic of a gate-cause record's count",oft-needs="uman",oft-tags="uStreamer"]
+--
+The Streamer's documentation *MUST* state the width of a <<def-up-streamer-gate-cause-record,gate-cause record>>'s count and whether that count saturates, wraps or is checked.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: review (<<case-rg17,RG17>>)
+
+[NOTE]
+====
+*Why presence and overflow are shown apart from the count.*
+A fixed-width count cannot hold both "this happened" and an exact total forever: with the two flags, a wrapped `0` never reads as "no disable" and a saturated `M` never reads as "exactly ``M``", and no history is needed.
+====
+
+[[sec-submit-timing]]
+==== Submit timing and gate changes
+
+Each submit attempt—whether a frame's first send or a retry of a parked frame—has up to three moments that matter: its observable _submit decision_ (whose successful branch is _submit-start_), its _completion_ and, if it completed with failure, the _disposition_ that decides whether the frame is parked or lost.
+The Streamer samples the gate and the clock once at the _submit decision_ and again at the _disposition_, never in between.
+The _submit decision_ is the single observable non-blocking atomic check totally ordered against every non-blocking transition of that route's gate out of `enabled`; its successful branch, _submit-start_, commits the first send or retry to invoke the egress transport only when both the gate is `enabled` and the frame's time-eligibility check passes (either the TTL is not positive, or the required wall-clock read succeeds and expiry is not selected under the positive-TTL rules).
+A disable or trip takes effect at the instant that the gate changes, and it never waits for a worker or for a submit in progress (<<req-up-streamer-gate-change-no-block,a gate changes without blocking>>).
+Because every submit decision and every gate closure occur in a total order, there is no unclassified window when a worker pauses after passing the check and before invoking the egress transport:
+
+* *Failed time condition (even with an `enabled` gate):* if positive-TTL expiry is selected or the required wall-clock read fails at the submit decision, the submit is refused—no submit-start occurs and no egress transport call is invoked—and the frame is lost once under the selected cause (<<per-frame-checks-and-filters.adoc#sec-multiple-failure-selection,selection table>>, <<per-frame-checks-and-filters.adoc#req-up-streamer-refusal-cause-precedence,cause precedence>>).
+* *Gate change ordered before the submit decision* (frame is in preparation, or parked before its retry's submit decision): the check observes a non-enabled gate, so no submit-start occurs and no egress transport call is invoked (<<loss-accounting-and-rpc-errors.adoc#req-up-streamer-gated-no-forward-other,gated route starts no new submit>>). The frame is lost once, under its selected cause: the gate, unless expiry or an unreadable clock is selected (<<per-frame-checks-and-filters.adoc#sec-multiple-failure-selection,selection table>>).
+* *Passing submit decision (submit-start) ordered before gate change — while the submit is in progress* (including if the worker pauses between submit-start and invoking the egress transport, or while the transport call is running or has returned only a pending handle): the passing check irreversibly commits the submit as of submit-start. The non-blocking gate change completes immediately without waiting for the worker or transport call, and the started submit runs to completion and is decided by its completion.
+* *After a failed completion, before its disposition:* the disposition observes the closed gate. The frame is neither parked nor resent; unless expiry or an unreadable clock is selected, it is counted once under the egress send failure with its gate closed, and an RPC request is answered `Unavailable`.
+* *After a successful completion:* the frame is forwarded; the gate change neither recalls it nor counts it as dropped.
+
+[.rule-id]
+~<<req-up-streamer-submit-eligibility-sampled,[req&#126;up-streamer-submit-eligibility-sampled&#126;3]>>~
+
+[[req-up-streamer-submit-eligibility-sampled]]
+[.specitem,oft-sid="req~up-streamer-submit-eligibility-sampled~3",oft-title="One ordered eligibility decision for each first send or retry",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+For an otherwise ready first send or retry of a parked frame, the Streamer *MUST* decide eligibility once in a single observable non-blocking atomic check totally ordered with the route's gate changes. The check commits the submit to invoke the egress transport exactly when the gate is `enabled` and either the TTL is not positive or the required wall-clock read succeeds and expiry is not selected under the positive-TTL rules (<<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl,positive-TTL expiry check>>, <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-not-before,no early expiry>>, <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-always-after,always expired after grace>>, <<per-frame-checks-and-filters.adoc#req-up-streamer-frame-checked-positive-ttl-clock-refused,unreadable clock refused>>).
+
+*Observable submit decision and submit-start.*
+The check above is the _submit decision_, and its successful commitment branch is _submit-start_:
+
+* *Failed time condition (even with an `enabled` gate):* when positive-TTL expiry is selected or the required wall-clock read fails at the submit decision, the check refuses the submit (no submit-start occurs and no egress transport send is invoked), and the frame is lost once under the selected cause (<<per-frame-checks-and-filters.adoc#req-up-streamer-refusal-cause-precedence,cause precedence>>).
+* *Gate change ordered before the submit decision:* the check observes a non-enabled gate, the submit does not start (no egress transport send is invoked), and the frame is lost once under its selected cause (<<loss-accounting-and-rpc-errors.adoc#req-up-streamer-gated-no-forward-other,gated route starts no new submit>>, <<per-frame-checks-and-filters.adoc#req-up-streamer-refusal-cause-precedence,cause precedence>>).
+* *Passing check (submit-start) ordered before gate change:* the check observes `enabled` and passing time eligibility, irreversibly committing the submit as started from that instant—including if the worker pauses between that check and the egress transport call while a non-blocking gate change closes the gate—so the gate change completes without waiting (<<req-up-streamer-gate-change-no-block,a gate changes without blocking>>) and the started submit proceeds to completion under <<req-up-streamer-submit-success-forwarded,successful submit counted as forwarded>> and <<req-up-streamer-failed-submit-disposition,failed submit decided at its disposition>>.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg9,RG9>>)
+
+[.rule-id]
+~<<req-up-streamer-submit-success-forwarded,[req&#126;up-streamer-submit-success-forwarded&#126;1]>>~
+
+[[req-up-streamer-submit-success-forwarded]]
+[.specitem,oft-sid="req~up-streamer-submit-success-forwarded~1",oft-title="A frame whose submit completes with success is counted as forwarded, even if its gate closed or its TTL passed meanwhile",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+When a submit of a frame completes with success, the Streamer *MUST* count the frame as forwarded, even where the route's gate left enabled or the frame's TTL passed while the submit was in progress.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg9,RG9>>)
+
+[.rule-id]
+~<<req-up-streamer-failed-submit-disposition,[req&#126;up-streamer-failed-submit-disposition&#126;1]>>~
+
+[[req-up-streamer-failed-submit-disposition]]
+[.specitem,oft-sid="req~up-streamer-failed-submit-disposition~1",oft-title="After a failed submit, the Streamer decides the frame's disposition from the state at that disposition, not at the submit's start",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+When a submit of a frame completes with failure, the Streamer *MUST* decide whether the frame is parked for a resend or lost, and under which cause, from the frame's TTL, the wall clock, the route's gate, the failure, the per-hop retry bound and the retained budget as they stand at that disposition.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-rg9,RG9>>)
+
+[NOTE]
+====
+*Why success commits and failure is re-judged.*
+Nothing the Streamer learns after a submit starts can recall a frame that the transport accepted, so success is final: the frame was forwarded, which proves a handover to the egress transport, not its receipt.
+A failure leaves the frame in the Streamer's hands, and the frame can have expired, or the gate closed, while the call ran, so the disposition uses the state at that moment.
+A failure can follow a transfer that did reach the next hop, so a resend can duplicate a delivery; the per-hop retry bound limits how often.
+====
+
+[[sec-one-way-route-gates-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-rg1]]RG1
+| test
+a|
+* Stimulus: activate routes R1, R2 and R3, disable R2 through the operator interface, and trip a monitor that covers only R3.
+* Pass when: the reports show R1 `enabled`, R2 `disabled by an operator` and R3 `tripped by a monitor`.
+| <<req-up-streamer-route-gate,Each route has a heap-free gate>>
+
+| [[case-rg2]]RG2
+| test
+a|
+* Stimulus: after setup, activate routes, then disable one and trip a monitor on another, with heap observation active.
+* Pass when: every gate lies in storage placed before activation, and no storage is acquired for a gate after activation.
+| <<req-up-streamer-route-gate-fixed-storage,Each route's gate is held in fixed storage>>
+
+| [[case-rg3]]RG3
+| test
+a|
+* Stimulus: (1) after the multi-transport runtime transition returns and while the startup report is being emitted (before activation), submit an operator disable request for named route `R1` (where the interface endpoint is already reachable) and inject a pre-activation monitor condition on `R2`; (2) proceed to route activation of `R1` and `R2`; (3) immediately after activation completes, trigger a monitor trip condition on `R2`.
+* Pass when: before activation, the disable attempt during report emission is refused with zero change to gate state, causes, or counts and the pre-activation monitor condition records no trip or cause; at activation, both `R1` and `R2` reports show the gate `enabled` with zero recorded causes before monitors arm and operator service starts; and once armed at activation, the post-activation monitor condition trips `R2` to `tripped by a monitor` normally.
+| <<req-up-streamer-route-gate-enabled-on-activation,Route activation sets each route's gate to enabled>>
+
+| [[case-rg4]]RG4
+| test
+a|
+* Stimulus: on an enabled route, carry normal traffic, refused frames, expired frames and a full egress that stays below every monitor threshold.
+* Pass when: the gate stays `enabled` and the route's report records no gate cause.
+| <<req-up-streamer-route-gate-leave-enabled-causes-only,Route gate leaves enabled only on disable/trip>>
+
+| [[case-rg5]]RG5
+| review
+| Artifact: the Streamer's gate-transition code. Accept when: every transition out of `enabled` is reached only from an operator disable through the declared interface or a monitor trip.
+| <<req-up-streamer-route-gate-leave-enabled-causes-only,Route gate leaves enabled only on disable/trip>>
+
+| [[case-rg6]]RG6
+| test
+a|
+* Stimulus: disable R1 through the operator interface and trip a monitor on R2. Then call every operation of the operator interface, clear the trip condition, and wait past every monitor period.
+* Pass when: both gates stay out of `enabled` until the process ends.
+| <<req-up-streamer-gate-no-reenable,Disabled or tripped gate never re-enables in-process>>
+
+| [[case-rg7]]RG7
+| review
+| Artifact: the Streamer's code. Accept when: no path returns a gate that has left `enabled` to `enabled` within the same process.
+| <<req-up-streamer-gate-no-reenable,Disabled or tripped gate never re-enables in-process>>
+
+| [[case-rg8]]RG8
+| test
+a|
+* Use fresh runs for each initial state, operator-disabled and monitor-tripped. In each state, exercise a further named operator disable and a further monitor trip separately. Record gate state, causes and counts before each later event.
+* Verify each later event is counted and recorded as a further cause, with the trip condition where applicable. The gate retains its original state in every run.
+a|
+* <<req-up-streamer-gate-later-change-counted,Later disable or trip on gated route counted>>
+* <<req-up-streamer-gate-later-cause-recorded,Later disable or trip recorded as further cause>>
+* <<req-up-streamer-gate-later-cause-state-unchanged,Later disable or trip leaves gate state unchanged>>
+
+| [[case-rg9]]RG9
+| test
+a|
+* Disable a named Publish route and a separate named RPC request route with distinct exact sources. Record each route's counts and the sent and unsent reply counts. Inject valid, otherwise admissible Publish frames on the first and one valid request on the second.
+* Verify drops at admission, no forwarding of those inputs and a count increase on each route equal to its arrivals.
+* Gate change and time-eligibility controls during forwarding and retries: execute every schedule `(a)` through `(l)` in <<tbl-rg9-submit-schedules,the RG9 submit-timing schedule table>> below in fresh runs (resetting counts between runs) on an enabled Publish route with free egress, `TTL = 100 ms` and no other refusal cause (where `E` is the frame's elapsed wall time in whole milliseconds from the message ID's timestamp `t_id`, with `E ≤ 100` unexpired, `E = 101` the 1 ms rounding grace interval, and `E >= 102` expired per <<per-frame-checks-and-filters.adoc#sec-streamer-expiry-window,the Streamer expiry window>>), exercising both orders across the observable submit decision / submit-start (including pausing the worker after submit-start and before invoking the egress transport) as well as enabled-gate time-refusal controls `(k)` and `(l)` for both first sends and resumed retries of parked frames.
+* Repeat the RPC-applicable schedules `(a)` through `(l)` of <<tbl-rg9-submit-schedules,the RG9 submit-timing schedule table>> with an RPC request on a route whose reverse route is enabled with reserved capacity and reports capacity (for failure schedules `(c)`, `(d)` and `(j)`, have the next hop reject the request's format so the test verifies that the closed gate selects `Unavailable` over `InvalidArgument`, and that expiry at `E = 102` selects `DeadlineExceeded`; for enabled-gate time-refusal controls `(k)` and `(l)`, verify `expired` / `DeadlineExceeded` and `unreadable-clock` / `Internal` respectively).
+* With an enabled reverse gate and available capacity reserved at setup, observe a successful send carrying `Unavailable` and a sent count increase of one. Then test a disabled reverse gate and unavailable capacity separately. Expect no send and one unsent count per blocked reply. For a failed send, verify the unsent count and no retry. Observe the Streamer boundary, independent of client receipt.
+a|
+* <<req-up-streamer-gated-frames-dropped,Frames on gated route are dropped at admission>>
+* <<req-up-streamer-gated-frames-counted,Gated-route frames counted under selected cause>>
+* <<req-up-streamer-gated-rpc-unavailable,Gated RPC gets best-effort Unavailable response>>
+* <<req-up-streamer-submit-eligibility-sampled,Eligibility decided once per submit>>
+* <<req-up-streamer-submit-success-forwarded,Successful submit counted as forwarded>>
+* <<req-up-streamer-failed-submit-disposition,Failed submit decided at its disposition>>
+* <<per-frame-checks-and-filters.adoc#req-up-streamer-refusal-cause-precedence,Cause precedence: expiry, clock, gate, documented order>>
+
+| [[case-rg10]]RG10
+| heap-window
+| Drop frames arriving at a non-enabled route gate while heap observation is active; expect zero heap allocations and zero heap releases.
+| <<req-up-streamer-gated-frames-dropped,Frames on gated route are dropped at admission>>
+
+| [[case-rg11]]RG11
+| test
+a|
+* Quiesce unrelated activity. Snapshot every route definition and every gate's state, recorded causes and counts, including those of enabled `R1`. Disable `R1` through the interface that names it.
+* Compare route definitions and gates. Only the gate state, recorded causes and counts of `R1` differ; nothing else does. Verify the separate operator reports in OC7.
+| <<req-up-streamer-gate-change-isolated,Only gate state, causes and counts change>>
+
+| [[case-rg12]]RG12
+| heap-window
+| Trace heap operations, other allocations, blocking and resource releases during separate enabled-to-disabled and enabled-to-tripped transitions. Expect no memory allocation, blocking, memory release or resource release.
+a|
+* <<req-up-streamer-gate-change-bounded,Gate change allocates no memory>>
+* <<req-up-streamer-gate-change-no-block,A gate changes without blocking>>
+* <<req-up-streamer-gate-change-no-release,A gate changes without releasing anything>>
+
+| [[case-rg13]]RG13
+| test
+a|
+* Stimulus: disable route R1 through the operator interface and trip a monitor that covers route R2.
+* Pass when: each change is counted with its cause, and each route's report shows that cause.
+a|
+* <<req-up-streamer-gate-change-counted,Each gate change is counted with its cause>>
+* <<req-up-streamer-gate-causes-reported,Route report shows every recorded gate cause>>
+
+| [[case-rg14]]RG14
+| test
+a|
+* Check the report at activation (`enabled`). In one run disable the route and check `disabled by an operator`. In a fresh run trip a monitor on the enabled route and check `tripped by a monitor`.
+| <<req-up-streamer-gate-reported,The route's report shows its gate's state>>
+
+| [[case-rg15]]RG15
+| test
+a|
+* For a route whose gate records a monitor trip—both as the initial trip and as a further recorded cause after the gate has already left enabled—under each minimum trip condition: the route's report shows the specific condition that caused each recorded monitor trip.
+| <<req-up-streamer-gate-trip-condition-reported,Route report shows monitor trip trigger condition>>
+
+| [[case-rg16]]RG16
+| test
+a|
+* Seed the operator-disable record of a route whose gate a monitor has tripped at `M - 1`, then make two further operator disables; repeat with the monitor's record. After each event, read the route's report and the mode report.
+* Pass when: after the first event the count is `M` and exact; after the second the cause is still shown as present, the record is shown as no longer exact, the count reads as the documented arithmetic gives, the gate is still tripped by a monitor and the original trip is still recorded. No heap use, blocking or abnormal termination is observed.
+a|
+* <<req-up-streamer-gate-cause-presence-shown,Gate cause shown as present>>
+* <<req-up-streamer-gate-cause-overflow-shown,Gate-cause overflow shown>>
+
+| [[case-rg17]]RG17
+| review
+| Artifact: the Streamer's documentation. Accept when: it states the width of each gate-cause record's count and its arithmetic, and RG16 observes that arithmetic.
+| <<req-up-streamer-gate-cause-arithmetic-documented,Gate-cause arithmetic documented>>
+
+|===
+
+[[tbl-rg9-submit-schedules]]
+.RG9 submit-timing and retry schedules (`TTL = 100 ms`; `E` = elapsed whole wall-time milliseconds from `t_id`, per <<per-frame-checks-and-filters.adoc#sec-streamer-expiry-window,Streamer expiry window>>)
+[cols="1,4,2,2,2,2",options="header"]
+|===
+| Schedule | Submit / retry and gate-change order | Selected cause | Counter effect | Retry / egress effect | RPC reply (on RPC repeat)
+
+| (a)
+| First send: hold frame in preparation before its submit decision (`E ≤ 100`), disable gate, then resume preparation.
+| `gate`
+| `+1` gated loss
+| No submit starts; no transport send
+| `Unavailable`
+
+| (b)
+| First send: submit-start observes `enabled` (`E ≤ 100`), pause worker between submit-start and transport call (and separately suspend inside transport call), disable gate (confirm gate change completes immediately without waiting), then let transport send succeed.
+| None (forwarded)
+| `+1` forwarded; `0` loss
+| Started submit completes; no retry
+| None (forwarded)
+
+| (c)
+| First send: as (b), submit-start before gate closure (`E ≤ 100`), including pause after submit-start; transport send fails (RPC repeat: next hop rejects request format).
+| Egress send failure with gate closed (`gate` selected for RPC)
+| `+1` egress send failure
+| No park; no resend
+| `Unavailable` (not `InvalidArgument`)
+
+| (d)
+| First send: submit fails transiently while gate is `enabled` (`E ≤ 100`), pause before disposition, disable gate, then run disposition (RPC repeat: next hop rejects format).
+| Egress send failure with gate closed (`gate` selected for RPC)
+| `+1` egress send failure
+| No park; no resend
+| `Unavailable` (not `InvalidArgument`)
+
+| (e)
+| First send: as (b), submit-start before gate closure, transport send completes with success at `E = 102` (past `TTL + 1 ms` grace interval).
+| None (forwarded)
+| `+1` forwarded; `0` loss
+| Started submit completes; no retry
+| None (forwarded)
+
+| (f)
+| First send: as (c), submit-start before gate closure, transport send fails and disposition runs at `E = 102`.
+| `expired`
+| `+1` `expired`; `0` send failure
+| No park; no resend
+| `DeadlineExceeded`
+
+| (g)
+| Parked frame: park frame after transient failure while enabled; disable gate at `E = 102` before retry starts, then drain parked frame.
+| `expired`
+| `+1` `expired`; `0` gated loss
+| No retry starts
+| `DeadlineExceeded`
+
+| (h)
+| Parked frame: park frame after transient failure while enabled; disable gate while still unexpired (`E ≤ 100`) before the retry's submit decision.
+| `gate`
+| `+1` gated loss
+| No retry starts; no transport send
+| `Unavailable`
+
+| (i)
+| Parked frame (resumed eligible retry, succeeds): park frame after transient failure while enabled; retry's submit-start observes `enabled` (`E ≤ 100`); disable gate non-blockingly after retry submit-start (including worker pause before transport call); retry send succeeds.
+| None (forwarded)
+| `+1` forwarded; `0` loss
+| Started retry completes; no further retry
+| None (forwarded)
+
+| (j)
+| Parked frame (resumed eligible retry, fails): as (i), retry submit-start before gate closure (`E ≤ 100`), retry transport send fails (RPC repeat: next hop rejects format) and disposition runs at `E ≤ 100` (and separately at `E = 102`).
+| Egress send failure with gate closed at `E ≤ 100`; `expired` at `E = 102`
+| `+1` egress send failure (`E ≤ 100`); `+1` `expired` (`E = 102`)
+| No further park or resend
+| `Unavailable` (`E ≤ 100`); `DeadlineExceeded` (`E = 102`)
+
+| (k)
+| Enabled-gate expiry refusal (first send and resumed retry of a parked frame, separate runs): admit frame while valid and keep the gate `enabled`; at the submit decision, advance elapsed wall time to `E = 102` with `TTL = 100 ms`.
+| `expired`
+| `+1` `expired` per frame; `0` forwarded, gated or send-failure
+| No new submit starts; no transport send, park or retry
+| `DeadlineExceeded`
+
+| (l)
+| Enabled-gate unreadable-clock refusal (first send and resumed retry of a parked frame, separate runs): admit frame while valid and keep the gate `enabled`; at the submit decision, inject a failed required wall-clock read.
+| `unreadable-clock`
+| `+1` `unreadable-clock` per frame; `0` forwarded, gated or send-failure
+| No new submit starts; no transport send, park or retry
+| `Internal`
+|===
+
+[[sec-operator-control]]
+=== Operator disable interface
+
+An operator disables routes only through a setup-declared interface that states the set of routes an operator can disable (<<req-up-streamer-operator-control,operator changes go through a declared interface>>, <<req-up-streamer-operator-interface-names-routes,operator interface declares its route set>>). Serving the interface uses fixed records with zero heap allocation or release, counts and reports every disable, and offers no re-enable or trip-clearing operation (<<req-up-streamer-operator-interface-served,operator interface declared at setup served>>, <<req-up-streamer-operator-no-reenable,operator interface offers no route re-enable operation>>, <<req-up-streamer-operator-no-clear-trip,operator interface offers no trip-clearing operation>>).
+
+.Operator disable interface contract
+[cols="2,3,3",options="header"]
+|===
+| Aspect | Required behavior | Rules
+
+| Setup declaration & scope
+| Runtime operator disables occur only through a setup-declared interface that states the set of routes an operator can disable; the set can be empty, but an interface that omits it is refused; unnamed routes cannot be disabled; disabling sets an enabled gate to `disabled by an operator`.
+| <<req-up-streamer-operator-control,Declared interface only>>, <<req-up-streamer-operator-interface-names-routes,Declares its route set>>, <<req-up-streamer-operator-only-named-routes,Named routes only>>, <<req-up-streamer-operator-disable-sets-gate,Sets gate disabled>>
+
+| Runtime service bounds
+| Served using fixed-size records with zero heap allocation and zero heap deallocation.
+| <<req-up-streamer-operator-interface-served,Interface served>>, <<req-up-streamer-operator-interface-fixed-records,Fixed-size records>>, <<req-up-streamer-operator-interface-no-heap-alloc,No heap alloc>>, <<req-up-streamer-operator-interface-no-heap-dealloc,No heap dealloc>>
+
+| Accounting & one-way exclusions
+| Every disable is counted and shown in both the route report and the mode report, through the fixed operator-disable record (<<def-up-streamer-gate-cause-record,gate-cause record>>); no re-enable or trip-clearing operation is offered.
+| <<req-up-streamer-operator-disable-counted,Disable counted>>, <<req-up-streamer-operator-disable-shown,Route report>>, <<req-up-streamer-operator-disable-shown-mode-report,Mode report>>, <<req-up-streamer-operator-no-reenable,No re-enable>>, <<req-up-streamer-operator-no-clear-trip,No clear trip>>
+|===
+
+[.rule-id]
+~<<req-up-streamer-operator-control,[req&#126;up-streamer-operator-control&#126;1]>>~
+
+[[req-up-streamer-operator-control]]
+[.specitem,oft-sid="req~up-streamer-operator-control~1",oft-title="Operator changes go through a declared interface",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*The interface.*
+The Streamer *MUST NOT* let an operator disable a route in runtime mode other than through an interface declared at setup.
+
+The <<sec-operator-control,operator interface contract table>> lists every rule for accepting, serving, counting and showing that interface.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-oc1,OC1>>)
+
+*Rationale.*
+Disabling a bounded-runtime route removes its function.
+So the only way to do it at run time is declared at setup, bounded and shown in the reports.
+Restricting access to the Streamer's operator interface to authorized operators is the integrator's responsibility.
+
+[.rule-id]
+~<<req-up-streamer-operator-interface-names-routes,[req&#126;up-streamer-operator-interface-names-routes&#126;2]>>~
+
+[[req-up-streamer-operator-interface-names-routes]]
+[.specitem,oft-sid="req~up-streamer-operator-interface-names-routes~2",oft-title="An operator interface is accepted at setup only where its declaration states the set of routes that an operator can disable",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* accept at setup only an operator interface whose declaration states the set of routes that an operator can disable through it.
+
+The set can be empty: such an interface is accepted, and no route can be disabled through it.
+An interface whose declaration omits the set is refused at setup.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-oc2,OC2>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-only-named-routes,[req&#126;up-streamer-operator-only-named-routes&#126;1]>>~
+
+[[req-up-streamer-operator-only-named-routes]]
+[.specitem,oft-sid="req~up-streamer-operator-only-named-routes~1",oft-title="No route that the operator interface does not name is disabled for an operator",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST NOT* disable for an operator any route that the operator interface declared at setup does not name.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-oc3,OC3>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-disable-sets-gate,[req&#126;up-streamer-operator-disable-sets-gate&#126;1]>>~
+
+[[req-up-streamer-operator-disable-sets-gate]]
+[.specitem,oft-sid="req~up-streamer-operator-disable-sets-gate~1",oft-title="An operator disable sets the route's enabled gate to disabled by an operator",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*What an operator disable does.*
+When an operator disables a named route through the declared interface (<<req-up-streamer-operator-control,operator changes go through a declared interface>>), the Streamer *MUST* set that route's enabled gate to disabled by an operator.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-oc4,OC4>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-interface-served,[req&#126;up-streamer-operator-interface-served&#126;2]>>~
+
+[[req-up-streamer-operator-interface-served]]
+[.specitem,oft-sid="req~up-streamer-operator-interface-served~2",oft-title="The operator interface declared at setup is served once route activation initializes every gate to enabled",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+Once route activation has set every admitted route's gate to enabled (<<req-up-streamer-route-gate-enabled-on-activation,route activation sets each route's gate to enabled>>), the Streamer *MUST* serve the operator interface declared at setup (taking no disable effect prior to activation, including during startup-report emission).
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: heap-window (<<case-oc5,OC5>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-interface-fixed-records,[req&#126;up-streamer-operator-interface-fixed-records&#126;1]>>~
+
+[[req-up-streamer-operator-interface-fixed-records]]
+[.specitem,oft-sid="req~up-streamer-operator-interface-fixed-records~1",oft-title="The operator interface is served with fixed-size records",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+When serving the operator interface declared at setup (<<req-up-streamer-operator-interface-served,operator interface declared at setup served>>), the Streamer *MUST* use fixed-size records.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: heap-window (<<case-oc5,OC5>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-interface-no-heap-alloc,[req&#126;up-streamer-operator-interface-no-heap-alloc&#126;1]>>~
+
+[[req-up-streamer-operator-interface-no-heap-alloc]]
+[.specitem,oft-sid="req~up-streamer-operator-interface-no-heap-alloc~1",oft-title="The operator interface is served without heap allocation",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+When serving the operator interface declared at setup (<<req-up-streamer-operator-interface-served,operator interface declared at setup served>>), the Streamer *MUST NOT* allocate heap memory.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: heap-window (<<case-oc5,OC5>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-interface-no-heap-dealloc,[req&#126;up-streamer-operator-interface-no-heap-dealloc&#126;1]>>~
+
+[[req-up-streamer-operator-interface-no-heap-dealloc]]
+[.specitem,oft-sid="req~up-streamer-operator-interface-no-heap-dealloc~1",oft-title="The operator interface is served without heap deallocation",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+When serving the operator interface declared at setup (<<req-up-streamer-operator-interface-served,operator interface declared at setup served>>), the Streamer *MUST NOT* release heap memory.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: heap-window (<<case-oc5,OC5>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-disable-counted,[req&#126;up-streamer-operator-disable-counted&#126;1]>>~
+
+[[req-up-streamer-operator-disable-counted]]
+[.specitem,oft-sid="req~up-streamer-operator-disable-counted~1",oft-title="Every disable made through the operator interface is counted",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* count every disable made through the operator interface declared at setup.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-oc6,OC6>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-disable-shown,[req&#126;up-streamer-operator-disable-shown&#126;1]>>~
+
+[[req-up-streamer-operator-disable-shown]]
+[.specitem,oft-sid="req~up-streamer-operator-disable-shown~1",oft-title="Every disable made through the operator interface is shown in the route's report",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* show every disable made through the operator interface declared at setup in the route's report.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-oc7,OC7>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-disable-shown-mode-report,[req&#126;up-streamer-operator-disable-shown-mode-report&#126;1]>>~
+
+[[req-up-streamer-operator-disable-shown-mode-report]]
+[.specitem,oft-sid="req~up-streamer-operator-disable-shown-mode-report~1",oft-title="Every disable made through the operator interface is shown in the mode report",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* show every disable made through the operator interface declared at setup in the mode report.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-oc7,OC7>>)
+
+[.rule-id]
+~<<req-up-streamer-operator-no-reenable,[req&#126;up-streamer-operator-no-reenable&#126;1]>>~
+
+[[req-up-streamer-operator-no-reenable]]
+[.specitem,oft-sid="req~up-streamer-operator-no-reenable~1",oft-title="An operator is offered no operation that re-enables a route",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*No re-enable.*
+The Streamer *MUST NOT* offer an operator any operation that re-enables a route.
+A disable holds as <<req-up-streamer-gate-no-reenable,Disabled or tripped gate never re-enables in-process>> states.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-oc8,OC8>>)
+
+*Rationale.*
+_No re-enable._
+A route that an operator switched back on in place would carry traffic again without the checks of a start.
+So the interface only disables, and a disabled route returns with the Streamer's next start.
+
+[.rule-id]
+~<<req-up-streamer-operator-no-clear-trip,[req&#126;up-streamer-operator-no-clear-trip&#126;1]>>~
+
+[[req-up-streamer-operator-no-clear-trip]]
+[.specitem,oft-sid="req~up-streamer-operator-no-clear-trip~1",oft-title="An operator is offered no operation that clears a monitor's trip",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+*No re-enable.*
+The Streamer *MUST NOT* offer an operator any operation that clears a monitor's trip.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-oc9,OC9>>)
+
+[[sec-operator-control-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-oc1]]OC1
+| test
+| On enabled `R` named by the declared interface, try each available operator path outside that interface. Confirm no disable takes effect. Then disable `R` through that interface and verify its gate becomes `disabled by an operator`.
+| <<req-up-streamer-operator-control,Operator changes go through a declared interface>>
+
+| [[case-oc2]]OC2
+| test
+a|
+* Start from an otherwise accepted setup whose operator interface declares the set `[R1]`: accepted, and a disable of `R1` takes effect.
+* Omit the set from the declaration and rerun setup: the interface is refused.
+* Declare the set as empty, `[]`, and rerun setup: accepted; a disable request for `R1` leaves `R1` enabled and is not counted as a disable.
+| <<req-up-streamer-operator-interface-names-routes,Operator interface declares its route set>>
+
+| [[case-oc3]]OC3
+| test
+| With `R1` and `R2` both enabled and only `R1` named by the declared interface, request both disables. Verify `R1` becomes `disabled by an operator` and `R2` stays `enabled`.
+| <<req-up-streamer-operator-only-named-routes,Operator can disable only interface-named routes>>
+
+| [[case-oc4]]OC4
+| test
+a|
+* An operator disable issued through the declared interface for a named route whose gate is enabled sets that route's gate to disabled by an operator, leaving every other route's gate unchanged.
+| <<req-up-streamer-operator-disable-sets-gate,Operator disable sets route gate to disabled>>
+
+| [[case-oc5]]OC5
+| heap-window
+| Confirm that any disable request issued during startup-report emission (before route activation completes) takes no effect and changes no gate state, cause, or count (<<case-rg3,RG3>>); then, after activation with heap observation active, exercise operator disables through the setup-declared interface and verify fixed-size records served with zero heap allocation and zero heap deallocation.
+a|
+* <<req-up-streamer-operator-interface-served,Operator interface declared at setup served>>
+* <<req-up-streamer-operator-interface-fixed-records,The operator interface is served with fixed-size records>>
+* <<req-up-streamer-operator-interface-no-heap-alloc,The operator interface is served without heap allocation>>
+* <<req-up-streamer-operator-interface-no-heap-dealloc,The operator interface is served without heap deallocation>>
+
+| [[case-oc6]]OC6
+| test
+| Stimulus: record the initial per-route operator-disable count of each of two named routes R1 and R2 (each starting with representable headroom below its maximum `M`), then disable R1 and R2 through the interface. Pass when: R1's operator-disable count rises by 1 and R2's operator-disable count rises by 1 in both each route's report and the mode report (no extra aggregate counter is required). Behavior at maximum `M` is covered by RG16.
+| <<req-up-streamer-operator-disable-counted,Every operator-interface disable is counted>>
+
+| [[case-oc7]]OC7
+| test
+| Stimulus: record initial per-route operator-disable counts, then disable named route R1 through the interface. Then, on route R2 whose gate a monitor has already tripped, make three further operator disables. Pass when: R1's report and the mode report each show R1's disable; and R2's report and the mode report each show operator disables recorded as further causes beside the original trip with R2's gate still tripped by a monitor—showing three exact increments where R2's count has representable headroom, and otherwise showing the declared overflow arithmetic with sticky presence and non-exact flags (<<case-rg16,RG16>>).
+| <<req-up-streamer-operator-disable-shown,Operator disable shown in route report>>, <<req-up-streamer-operator-disable-shown-mode-report,operator disable shown in mode report>>
+
+| [[case-oc8]]OC8
+| test
+| Stimulus: disable route R1, then call every operation that the operator interface offers. Pass when: R1's gate stays `disabled by an operator` after each call. A separate review of the interface's exposed operations confirms that none offers a re-enable capability, so an exposed re-enable call that merely fails cannot pass.
+| <<req-up-streamer-operator-no-reenable,Operator interface offers no route re-enable operation>>
+
+| [[case-oc9]]OC9
+| test
+| Stimulus: trip a monitor on route R1, then call every operation that the operator interface offers. Pass when: R1's gate stays `tripped by a monitor` and its trip stays recorded after each call. A separate review of the interface's exposed operations confirms that none offers a trip-clearing capability.
+| <<req-up-streamer-operator-no-clear-trip,Operator interface offers no trip-clearing operation>>
+
+|===

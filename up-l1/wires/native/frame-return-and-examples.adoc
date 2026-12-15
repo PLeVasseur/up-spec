@@ -1,0 +1,798 @@
+= The Native Wire: Sending, extents, views and walkthrough
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+On every native route, a sender initializes its value once directly in its carrying storage (never reading unwritten bytes and initializing every Language Library-owned extent byte including padding), while binding ownership on send depends on the binding mode: on a Zero-Copy route, sending consumes the transmit slot and ends sender access (an unsent slot returns to its fixed table at most once and is never held across a pending operation), whereas on an Owned route the sender writes into setup-reserved frame storage (<<in-place-and-bounds.adoc#req-wire-native-in-place,in-place initialization>>) and a failed Owned send returns the unchanged frame to the caller (xref:../../../basics/ownership.adoc#sec-one-owner[one owner at a time], xref:../../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-handoff-send-failure-frame-kept[failed Owned send keeps frame]).
+On receive, for a frame carrying a native value, the Language Library hands the reader a checked, read-only typed view that cannot outlive the lease of the storage it reads: on a direct route a view of the arrival frame, once layout identity, ABI and the shared-memory view preconditions hold; on a copy route a view of a validated private copy, after which the source arrival frame goes back to the binding exactly once (a header-only protected refusal response carries no value and yields no view).
+A native route that cannot be prepared in place is refused at setup rather than silently served by serialization, a staged copy, or representation conversion.
+
+Part of xref:README.adoc[The Native Wire].
+
+== In-place writing, copies, runtime bounds, and lifecycle
+
+[[sec-native-send-receive-lifecycle]]
+=== Sending, initialized extents, views, and frame return
+
+These rules realize the single-owner frame storage contract of xref:../../../basics/ownership.adoc#req-sdk-owned-frame-one-owner[frame storage has one owner] across the native send and receive lifecycle.
+
+.Guide: transmit-slot and receive-view lifecycle rules
+[cols="2,4,3",options="header"]
+|===
+| Stage | What the rules cover | Rules
+
+| Transmit-slot write & initialization
+| Nothing read before write; sent only once written whole; every Language Library-owned extent byte initialized before binding use (value fields in place, wire bytes by wire, remaining bytes including padding by library-controlled code)
+| <<req-wire-native-loan-no-read-before-write,no read before write>>; <<req-wire-native-loan-sent-whole,written whole>>; <<req-wire-native-extent-initialized,extent initialized>>; <<req-wire-native-extent-fields-in-place,fields in place>>; <<req-wire-native-extent-wire-bytes-by-wire,wire bytes by wire>>; <<req-wire-native-extent-other-bytes-by-own-code,other bytes by library>>
+
+| Send settlement & unsent return
+| Send consumes the slot and ends sender access; unsent released slots return to their fixed table at most once; no pending operation holds a transmit slot
+| <<req-wire-native-send-consumes-loan,send consumes slot>>; <<req-wire-native-send-ends-access,send ends access>>; <<req-wire-native-unsent-loan-returned,unsent slot returned>>; <<req-wire-native-unsent-loan-returned-at-most-once,returned at most once>>; <<req-wire-native-no-pending-loan,no pending slot>>
+
+| Checked receive view and frame return
+| For a value frame, the receiver obtains a checked, read-only typed view bounded by the lease of the storage it reads; releasing that lease returns that frame at most once without blocking or heap; on a copy route the source arrival frame goes back once, separately, when the copy completes or when no copy will
+| <<req-wire-native-receive-view,checked typed view>>; <<req-wire-native-view-lifetime,bounded by lease>>; <<req-wire-native-view-read-only,read-only view>>; <<req-wire-native-frame-returned-once,frame returned>>; <<req-wire-native-frame-returned-at-most-once,returned at most once>>; <<req-wire-native-copy-source-handoff,copy-route source handoff>>
+
+| Held-storage route charging
+| Each held transmit slot or received frame remains charged to its route until a permitted transition ends that hold, including where the holder never releases it
+| <<req-sdk-native-lease-charged,held slot or frame stays charged>>
+|===
+
+Who owns the storage after a send depends on two things: the binding mode, and which event ended the sender's attempt.
+The matrix below follows one value through each event on each binding; every cell links the rule that decides it.
+Cancelling before submission and failing after submission are different events with different owners afterwards, so they have separate rows.
+
+.Guide: who owns the storage after each send event
+[cols="2,4,4",options="header"]
+|===
+| Event | Zero-Copy native route | Owned native route
+
+| Before sending: carrying storage
+| A binding-granted transmit slot, writable only by the sender (<<req-wire-native-loan-no-read-before-write,no read before write>>)
+| Setup-reserved frame storage owned by the sender (<<in-place-and-bounds.adoc#req-wire-native-in-place,in-place initialization>>)
+
+| Cancellation before submission
+| The slot is released unsent and returns to its fixed table at most once; nothing is published (<<req-wire-native-unsent-loan-returned,unsent slot returned>>, <<req-wire-native-unsent-loan-returned-at-most-once,returned at most once>>)
+| Nothing reached the binding; the caller still owns its frame (xref:../../../basics/ownership.adoc#req-sdk-owned-frame-one-owner[frame storage has one owner])
+
+| Successful send
+| The send consumes the slot and ends sender access; the published slot belongs to the middleware (<<req-wire-native-send-consumes-loan,send consumes slot>>, <<req-wire-native-send-ends-access,send ends access>>)
+| The middleware receives the attributes, payload presence and a copy of any present payload, in at most one send copy (<<in-place-and-bounds.adoc#req-wire-native-copies-bounded,copy bound>>); the sending Language Library keeps exclusive ownership of its original buffer until it releases it, and the binding has no access after the send returns (xref:../../utransport-owned/overview-and-send.adoc#req-utransport-owned-send-no-access-after[no binding access after return])
+
+| Error after submission
+| The send still consumed the slot, so the sender loses access at once, whatever happens to the slot afterwards (<<req-wire-native-send-ends-access,send ends access>>). The binding makes the slot's backing available for a later grant only when all three conditions hold: (a) no receiver queue still keeps a frame on that slot, (b) every receiver lease on it has ended, and (c) every associated physical return, including any deferred return, has completed. A queued frame can exist before any receiver has taken its first lease, so leases and returns ending is not enough on its own (xref:../../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-slot-back[failed slot taken back], xref:../../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-no-early-regrant[no early regrant])
+| The caller receives its frame back, unchanged, and keeps ownership for a retry or a release (xref:../../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-handoff-send-failure-frame-kept[failed send keeps frame], xref:../../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-handoff-send-failure-frame-unchanged[frame unchanged])
+|===
+
+[NOTE]
+====
+*An error is not proof that nobody received the value.*
+On either binding, an error after submission can coexist with delivery: a receiver can already have seen the payload unless the binding's contract guarantees that the failure came before any exposure.
+A retry after such an error can therefore deliver the value twice (xref:../../utransport-owned/overview-and-send.adoc#handoff-send[Owned send outcomes], xref:../../utransport-zerocopy/overview-slots-and-send.adoc#zerocopy-send[Zero-Copy send outcomes]).
+====
+
+.Worked trace: a Zero-Copy native slot from grant to lease release, read through a direct view
+====
+.One native value crossing a Zero-Copy route to a direct view
+[cols="1,3,3,3",options="header"]
+|===
+| Step | Action | State & ownership | Rule
+
+| 1
+| Sender acquires a transmit slot for a padded native struct
+| Slot contents can be uninitialized; the caller cannot read any byte before writing
+| <<req-wire-native-loan-no-read-before-write,no read before write>>
+
+| 2
+| Value fields are written once in place; wire writes any wire bytes; library-controlled code initializes remaining owned-extent bytes (including padding)
+| Every owned-extent byte is initialized before binding transfer; padding bytes carry no semantic meaning
+| <<req-wire-native-extent-initialized,extent initialized>>; <<req-wire-native-extent-fields-in-place,fields in place>>; <<req-wire-native-extent-wire-bytes-by-wire,wire bytes by wire>>; <<req-wire-native-extent-other-bytes-by-own-code,other bytes by library>>
+
+| 3a (cancel path — ends here)
+| Sender cancels without sending and releases the slot unsent
+| Slot returns to its fixed table at most once without revoking other owners; no frame is published and steps 4–5 do not occur
+| <<req-wire-native-unsent-loan-returned,unsent slot returned>>; <<req-wire-native-unsent-loan-returned-at-most-once,returned at most once>>
+
+| 3b (publish path)
+| Sender submits the written slot
+| Submission consumes the slot and ends sender access; proceeds to step 4 only on successful publication
+| <<req-wire-native-loan-sent-whole,written whole>>; <<req-wire-native-send-consumes-loan,send consumes slot>>; <<req-wire-native-send-ends-access,send ends access>>
+
+| 3c (failed-send path — before first dequeue)
+| Submission ends with an error after the binding has already placed a frame on the slot into a receiver queue, before any receiver dequeues it
+| Sender access ended at step 3b and does not return, even though the send failed. The slot is not yet reusable: its queue entry still keeps it although no lease exists. Only after that entry is dequeued or discarded, every lease taken on it has ended, and every associated physical return (including any deferred return) has completed does its backing become available for a later grant
+| <<req-wire-native-send-ends-access,send ends access>>; xref:../../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-slot-back[failed slot taken back]; xref:../../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-no-early-regrant[no early regrant]
+
+| 4 (after step 3b publication only)
+| Receiver admits the published value frame and borrows a direct typed view of the arrival slot
+| After layout identity, ABI, and the direct-view preconditions succeed, the receiver holds a read-only typed view that cannot outlive the arrival frame lease (a header-only protected refusal response yields no view)
+| <<req-wire-native-receive-view,checked typed view>>; <<req-wire-native-view-lifetime,bounded by lease>>; <<req-wire-native-view-read-only,read-only view>>
+
+| 5 (on lease release)
+| Receiver releases the frame lease
+| Releasing the lease returns the frame exactly once to the binding via its non-blocking, heap-free return path—either completing immediately or making one pre-reserved deferred submission followed by one eventual return completion (xref:../../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return]); if a holder never releases its lease, storage stays retained without reuse
+| <<req-wire-native-frame-returned-once,frame returned>>; <<req-wire-native-frame-returned-at-most-once,returned at most once>>
+|===
+
+*The same frame on a copy route.*
+Steps 1 to 3b are unchanged.
+Steps 4 and 5 become three:
+
+* *4c.* The reader acquires and validates the frame's control data and metadata, then copies the payload once into its own setup-reserved storage (<<in-place-and-bounds.adoc#req-wire-native-copy-route-control-acquired,copy-route metadata acquisition>>).
+* *5c.* At the moment the copy completes, the Language Library hands the source arrival frame to the binding's return path, exactly once (<<req-wire-native-copy-source-handoff,copy-route source handoff>>). The reader's view, if one is granted after any end-to-end verification of the copy, reads only the private copy.
+* *6c.* When the reader later releases its lease, only the private frame goes back to the reader's reserved storage; the source frame is not returned a second time (<<req-wire-native-frame-returned-once,frame returned>>).
+====
+
+==== Slot initialization, send settlement, views, and frame return
+
+[.rule-id]
+~<<req-wire-native-loan-no-read-before-write,[req&#126;wire-native-loan-no-read-before-write&#126;1]>>~
+
+[[req-wire-native-loan-no-read-before-write]]
+[.specitem,oft-sid="req~wire-native-loan-no-read-before-write~1",oft-title="Nothing is read from a transmit slot before it is written",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+On a native route the Language Library *MUST* ensure that nothing is read from a transmit slot before it is written.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: review (<<case-slr1,SLR1>>)
+
+[.rule-id]
+~<<req-wire-native-loan-sent-whole,[req&#126;wire-native-loan-sent-whole&#126;1]>>~
+
+[[req-wire-native-loan-sent-whole]]
+[.specitem,oft-sid="req~wire-native-loan-sent-whole~1",oft-title="A transmit slot is sent only once the whole value is written",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+On a native route the Language Library *MUST* ensure that a transmit slot is sent only once the whole value has been written into it.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl2,SL2>>)
+
+[.rule-id]
+~<<req-wire-native-extent-initialized,[req&#126;wire-native-extent-initialized&#126;1]>>~
+
+[[req-wire-native-extent-initialized]]
+[.specitem,oft-sid="req~wire-native-extent-initialized~1",oft-title="Each byte of a native sample's extents is initialized before the binding needs it",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+On a native route the Language Library *MUST* ensure that each byte of each extent of the sample that the binding gives it to write is initialized before the binding performs an operation that needs it (xref:../../bindings/common.adoc#req-binding-lending-producer-extent-initialized[Language Library initializes every owned-extent byte]).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sl3,SL3>>, <<case-sl4,SL4>>)
+
+[.rule-id]
+~<<req-wire-native-extent-fields-in-place,[req&#126;wire-native-extent-fields-in-place&#126;1]>>~
+
+[[req-wire-native-extent-fields-in-place]]
+[.specitem,oft-sid="req~wire-native-extent-fields-in-place~1",oft-title="A native value's fields in a sample's extents are initialized by its one in-place write",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+In initializing each extent of a sample that the binding gives it to write on a native route (<<req-wire-native-extent-initialized,native sample bytes initialized before binding use>>), the Language Library *MUST* ensure that the value's fields are initialized by the value's one in-place write (xref:../../bindings/common.adoc#req-binding-lending-producer-fields-by-in-place-write[Value fields are established by one in-place write]).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl3,SL3>>)
+
+[.rule-id]
+~<<req-wire-native-extent-wire-bytes-by-wire,[req&#126;wire-native-extent-wire-bytes-by-wire&#126;1]>>~
+
+[[req-wire-native-extent-wire-bytes-by-wire]]
+[.specitem,oft-sid="req~wire-native-extent-wire-bytes-by-wire~1",oft-title="Bytes that a wire writes in a native sample's extents are initialized by that wire",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+In initializing each extent of a sample that the binding gives it to write on a native route (<<req-wire-native-extent-initialized,native sample bytes initialized before binding use>>), the Language Library *MUST* ensure that the bytes that a wire writes are initialized by that wire (xref:../../bindings/common.adoc#req-binding-lending-producer-wire-bytes-by-wire[wire-written owned-extent bytes are established by that wire]).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-slr2,SLR2>>)
+
+[.rule-id]
+~<<req-wire-native-extent-other-bytes-by-own-code,[req&#126;wire-native-extent-other-bytes-by-own-code&#126;1]>>~
+
+[[req-wire-native-extent-other-bytes-by-own-code]]
+[.specitem,oft-sid="req~wire-native-extent-other-bytes-by-own-code~1",oft-title="Every other byte of a native sample's extents, padding among them, is initialized by code that the Language Library controls",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+In initializing each extent of a sample that the binding gives it to write on a native route (<<req-wire-native-extent-initialized,native sample bytes initialized before binding use>>), the Language Library *MUST* ensure that every byte of each such extent other than the value's field bytes and bytes that a wire writes, the value's padding among them, is initialized by code that the Language Library controls (xref:../../bindings/common.adoc#req-binding-lending-producer-other-bytes-by-own-code[other owned-extent bytes are established by controlled code]).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sl3,SL3>>, <<case-sl4,SL4>>)
+
+[.rule-id]
+~<<req-wire-native-send-consumes-loan,[req&#126;wire-native-send-consumes-loan&#126;1]>>~
+
+[[req-wire-native-send-consumes-loan]]
+[.specitem,oft-sid="req~wire-native-send-consumes-loan~1",oft-title="Sending consumes the transmit slot",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+On a native route the Language Library *MUST* ensure that sending consumes the transmit slot (xref:../../bindings/zerocopy.adoc#req-binding-lending-send-consumes[send ends a held slot by consuming it], xref:../../bindings/zerocopy.adoc#req-binding-lending-send-ends-once[send ends a held slot at most once] and xref:../../bindings/zerocopy.adoc#req-binding-lending-send-no-safe-write-after[no caller can write a slot after send]).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl2,SL2>>)
+
+[.rule-id]
+~<<req-wire-native-send-ends-access,[req&#126;wire-native-send-ends-access&#126;1]>>~
+
+[[req-wire-native-send-ends-access]]
+[.specitem,oft-sid="req~wire-native-send-ends-access~1",oft-title="Sending ends the sender's access to the native payload storage",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+On a native route the Language Library *MUST* ensure that sending ends the sender's access to the storage of the transmit slot (<<req-wire-native-send-consumes-loan,sending consumes the transmit slot>>).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl2,SL2>>)
+
+[.rule-id]
+~<<req-wire-native-unsent-loan-returned,[req&#126;wire-native-unsent-loan-returned&#126;2]>>~
+
+[[req-wire-native-unsent-loan-returned]]
+[.specitem,oft-sid="req~wire-native-unsent-loan-returned~2",oft-title="A transmit slot released unsent is given back",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+On a native route the Language Library *MUST* ensure that a transmit slot whose lease is released unsent is given back (returning only its own slot to its fixed table—immediately when no release is in progress or pending, and upon release completion when one is—without releasing routes, roles, tables, startup regions or other runtime resources, and without revoking other owners).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl6,SL6>>)
+
+[.rule-id]
+~<<req-wire-native-unsent-loan-returned-at-most-once,[req&#126;wire-native-unsent-loan-returned-at-most-once&#126;1]>>~
+
+[[req-wire-native-unsent-loan-returned-at-most-once]]
+[.specitem,oft-sid="req~wire-native-unsent-loan-returned-at-most-once~1",oft-title="A transmit slot released unsent is given back at most once",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+On a native route the Language Library *MUST* ensure that a transmit slot whose lease is released unsent is given back at most once, in the manner of <<req-wire-native-unsent-loan-returned,unsent slot returned>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl6,SL6>>)
+
+[.rule-id]
+~<<req-wire-native-no-pending-loan,[req&#126;wire-native-no-pending-loan&#126;1]>>~
+
+[[req-wire-native-no-pending-loan]]
+[.specitem,oft-sid="req~wire-native-no-pending-loan~1",oft-title="No pending operation holds a transmit slot",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Sending.*
+On a native route the Language Library *MUST* ensure that no pending operation holds a transmit slot (each transmit slot is submitted or given back before its operation returns pending).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: review (<<case-slr1,SLR1>>)
+
+[.rule-id]
+~<<req-wire-native-receive-view,[req&#126;wire-native-receive-view&#126;1]>>~
+
+[[req-wire-native-receive-view]]
+[.specitem,oft-sid="req~wire-native-receive-view~1",oft-title="A native receiver gets a checked, typed view of its arrival storage or private copy",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Receiving.*
+For a native value frame—excluding a header-only protected `Failed` or `Control` response, which carries no value and yields no view (<<layout-and-abi.adoc#req-wire-native-agreement,header-only branch>>)—the Language Library *MUST* give the receiver a checked, typed view of the arrival frame storage (or, on a copy route, of the setup-reserved reader-owned private copy populated after validation under <<in-place-and-bounds.adoc#req-wire-native-copies-bounded,bounded copy-route admission>>) whenever the direct-view or validated-copy conditions hold, layout identity and ABI agreement are established and any applicable native protection check has returned an accepting `Value` verdict.
+
+All three conditions apply:
+
+* either the joint shared-memory view preconditions for a direct view over arrival storage hold (a native route with a known writer whose integrity level `L_writer` is at or above the reader's integrity level `L_reader`, and—where the route's binding ports write shared state both ways—whose reader level `L_reader` equals the service's recorded level `L_service`, plus live storage tenure for the whole view, writer-excluding synchronization, and exact agreement on layout, ABI, alignment, and initialized validity), or the route is an admitted copy route that has completed acquisition, validation, and post-admission copy into private reader-owned storage;
+* the layout-identity and ABI agreement required by the xref:README.adoc#sec-scope-native-agreement-setup-checks[native agreement setup and frame checks] is established; and
+* on a route selecting the native protection composition, the frame has passed E2E verification with an accepting `Value` verdict (xref:../e2e/frame-checks-and-refusals.adoc#req-wire-e2e-native-verdict-names-shape[accepting verdict names the verified shape]).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl8,SL8>>)
+
+[.rule-id]
+~<<req-wire-native-view-lifetime,[req&#126;wire-native-view-lifetime&#126;2]>>~
+
+[[req-wire-native-view-lifetime]]
+[.specitem,oft-sid="req~wire-native-view-lifetime~2",oft-title="A native view does not outlive the lease of the frame that it reads",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Receiving.*
+For every checked, typed view that it gives a receiver under <<req-wire-native-receive-view,checked native receive view>>, the Language Library *MUST* ensure that the view does not live longer than the lease of the frame whose storage it reads: for a direct view, the lease of the arrival frame; for a private-copy view on a copy route, the reader's own lease of the frame that holds the setup-reserved private copy.
+
+What happens to the source arrival frame of a copy route is not part of a view's lifetime; it is stated in <<req-wire-native-copy-source-handoff,copy-route source handoff>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, dynamic memory-model verification (<<case-sl9,SL9>>, <<case-sl10,SL10>>)
+
+[.rule-id]
+~<<req-wire-native-view-read-only,[req&#126;wire-native-view-read-only&#126;1]>>~
+
+[[req-wire-native-view-read-only]]
+[.specitem,oft-sid="req~wire-native-view-read-only~1",oft-title="Nothing can be written through a native view",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Receiving.*
+For every checked, typed view that it gives a receiver under <<req-wire-native-receive-view,checked native receive view>>—whether a direct view over arrival frame storage or a private-copy view over setup-reserved reader-owned storage on a copy route—the Language Library *MUST* ensure that nothing can be written through the view.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail (<<case-sl9,SL9>>)
+
+[.rule-id]
+~<<req-wire-native-copy-source-handoff,[req&#126;wire-native-copy-source-handoff&#126;1]>>~
+
+[[req-wire-native-copy-source-handoff]]
+[.specitem,oft-sid="req~wire-native-copy-source-handoff~1",oft-title="On a native copy route, the source arrival frame is handed to the binding's return path exactly once",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Receiving.*
+On a native copy route, the Language Library *MUST* hand each source arrival frame that it holds to the binding's return path exactly once, at whichever of two mutually exclusive points applies: at the completion of the post-admission payload copy, when that copy completes; or, when no copy completes, at the refusal, abandonment or end of the source lease that ends the Language Library's use of the source.
+
+This duty applies whether or not a view results, and the following hold for it:
+
+* The Language Library ends every access to the source before the handoff. A source lease that ends before a copy completes ends the copy attempt: the copy is not completed afterwards, and no partial value is exposed.
+* The handoff is the submission of the source to the binding's return path. Where immediate return could wait, the submission is one pre-reserved, non-waiting deferred-return submission (xref:../../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return and non-waiting release]); the physical return can complete later, and the source's storage stays charged until that return completes and every independent hold on the storage has ended.
+* A failure after the copy, such as a failed end-to-end verification of the private copy, comes after the handoff: it yields no view and does not hand the source back again.
+* A source that was already handed back on an earlier exit is never handed back again.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl6,SL6>>, <<case-sl8,SL8>>)
+
+[.rule-id]
+~<<req-wire-native-copy-private-refusal-returned,[req&#126;wire-native-copy-private-refusal-returned&#126;1]>>~
+
+[[req-wire-native-copy-private-refusal-returned]]
+[.specitem,oft-sid="req~wire-native-copy-private-refusal-returned~1",oft-title="On a native copy route, a private copy refused before any view is granted is returned to reader-reserved storage exactly once",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Receiving.*
+On a native copy route (applying alongside the xref:README.adoc#sec-scope-native-route-preparation-items[native route preparation rules]), when a post-admission payload copy completes into setup-reserved reader-owned storage and a subsequent check (such as post-copy end-to-end verification) refuses the frame before any typed view is granted, the Language Library *MUST* return that reader private frame to the reader's reserved storage exactly once.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl6,SL6>>)
+
+*Rationale.*
+The source arrival frame was already handed to the binding's return path once at copy completion; that separate single-handoff constraint is governed by <<req-wire-native-copy-source-handoff,copy-route source handoff>>.
+
+[.rule-id]
+~<<req-wire-native-frame-returned-once,[req&#126;wire-native-frame-returned-once&#126;2]>>~
+
+[[req-wire-native-frame-returned-once]]
+[.specitem,oft-sid="req~wire-native-frame-returned-once~2",oft-title="A released native frame lease gives the frame back",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Receiving.*
+For every checked, typed view that the Language Library gives a receiver under <<req-wire-native-receive-view,checked native receive view>> (whether direct arrival storage or a copy route's private copy), the Language Library *MUST* ensure that when the lease of that frame is released, the frame is given back. On a direct route this returns the arrival frame through the binding. On a copy route this returns the reader's private frame to the reader's reserved storage and nothing else: the source arrival frame was already handed to the binding's return path under <<req-wire-native-copy-source-handoff,copy-route source handoff>>, and releasing the private lease does not return it again. Where the binding's return path applies to a binding-owned arrival frame allocation, that non-blocking, lock-free, abnormal-termination-free, heap-free return path releases only the binding's own frame allocation at most once—using a pre-reserved, non-waiting, non-allocating deferred-return submission where non-waiting release is required and immediate release could wait, releasing no live frame backing, permanent infrastructure or other binding resource, revoking no retained owner, and confining any admitted Class 2 middleware deferred lifecycle work to its permit, policy and separate accounting.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl6,SL6>>)
+
+[.rule-id]
+~<<req-wire-native-frame-returned-at-most-once,[req&#126;wire-native-frame-returned-at-most-once&#126;1]>>~
+
+[[req-wire-native-frame-returned-at-most-once]]
+[.specitem,oft-sid="req~wire-native-frame-returned-at-most-once~1",oft-title="A released native frame lease gives the frame back at most once",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Receiving.*
+For every checked, typed view that the Language Library gives a receiver under <<req-wire-native-receive-view,checked native receive view>> (direct or copy-route), when the lease of that frame is released (<<req-wire-native-frame-returned-once,released native frame lease gives the frame back>>), the Language Library *MUST* ensure that the frame is given back at most once.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl6,SL6>>)
+
+[.rule-id]
+~<<req-sdk-native-lease-charged,[req&#126;sdk-native-lease-charged&#126;1]>>~
+
+[[req-sdk-native-lease-charged]]
+[.specitem,oft-sid="req~sdk-native-lease-charged~1",oft-title="Each held native transmit slot or received frame stays charged to its route until a permitted transition ends that hold",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*Held-storage charging.*
+The Language Library *MUST* keep each held transmit slot or received frame of a native route charged to its route until a permitted transition ends that hold, including where the holder never releases it.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sl6,SL6>>, <<case-sl11,SL11>>)
+
+[[sec-native-send-receive-lifecycle-rationale]]
+==== Rationale
+
+_Each byte of its extents._
+A typed write of a value can leave its padding uninitialized, and a binding cannot tell padding from a field.
+So the Language Library initializes each byte of the extents that it is given (<<req-wire-native-extent-initialized,native sample bytes initialized before binding use>>, <<req-wire-native-extent-fields-in-place,native value fields initialized by one in-place write>>, <<req-wire-native-extent-wire-bytes-by-wire,wire-written native sample bytes initialized by the wire>>, <<req-wire-native-extent-other-bytes-by-own-code,remaining native sample bytes initialized by library code>>), and the binding initializes the rest (xref:../../bindings/common.adoc#req-binding-lending-producer-extent-initialized[Language Library initializes every owned-extent byte], xref:../../bindings/common.adoc#req-binding-lending-producer-fields-by-in-place-write[Value fields are established by one in-place write], xref:../../bindings/common.adoc#req-binding-lending-producer-wire-bytes-by-wire[wire-written owned-extent bytes are established by that wire], xref:../../bindings/common.adoc#req-binding-lending-producer-other-bytes-by-own-code[other owned-extent bytes are established by controlled code], and xref:../../bindings/common.adoc#req-binding-lending-complement-initialized[binding establishes initialization of its complement bytes]).
+Padding still carries no meaning (<<payload-types.adoc#req-wire-native-padding-meaningless,library reads ignore padding bytes>>).
+
+_Two frames on a copy route._
+A copy route holds two frames for a while: the source arrival frame, which belongs to the binding, and the reader's private frame, which holds the copy.
+They have different owners and different lifetimes, so they are returned by different rules.
+The source is needed only until the copy completes; from then on, holding it would only delay the binding's reuse of shared storage, so it goes back at that moment (<<req-wire-native-copy-source-handoff,copy-route source handoff>>).
+If no copy completes, it goes back when the attempt ends, and either way it goes back exactly once, also when no view results.
+The private frame then lives as long as the reader's lease of it when a view is granted (<<req-wire-native-view-lifetime,view bounded by lease>>, <<req-wire-native-frame-returned-once,frame returned>>), or—if a post-copy check refuses the frame before any view is granted—is returned once to reader-reserved storage without returning the source arrival frame a second time (<<req-wire-native-copy-private-refusal-returned,refused private copy returned once>>).
+
+[NOTE]
+====
+_Handed back_ means submitted to the binding's return path, not physically reclaimed.
+A deferred return can complete later; until it does, the storage stays charged to the route, so a handoff never makes live backing reusable early.
+====
+
+[[sec-native-send-receive-lifecycle-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-sl2]]SL2
+| test
+a|
+* Attempt to submit an unwritten transmit slot and expect prevention (compile-fail or refusal with zero publication).
+* Write a whole value and send it; verify the transmit slot is consumed and any attempt to write or resend it after send fails to compile or is rejected without modifying published storage.
+a|
+* <<req-wire-native-loan-sent-whole,Transmit slot sent once the value is written>>
+* <<req-wire-native-send-consumes-loan,Sending consumes the transmit slot>>
+* <<req-wire-native-send-ends-access,Sending ends access to native payload storage>>
+
+| [[case-sl3]]SL3
+| test
+a|
+* On an unprotected native route fixture (zero wire-written bytes in the extent) — or using a byte-range write trace recording `(offset, length, writer, timestamp)` on a protected route — initialize a Zero-Copy test double's slot buffer with a known non-zero poison pattern and send an admitted padded native struct:
+** verify value fields are written once in place, every non-field, non-wire Language Library-owned extent byte (including padding) is initialized by library-controlled code before publish (leaving wire-written byte ranges to <<case-slr2,SLR2>>), and zero writes occur after send.
+a|
+* <<req-wire-native-extent-initialized,Native sample bytes initialized before binding use>>
+* <<req-wire-native-extent-fields-in-place,Native value fields initialized by one in-place write>>
+* <<req-wire-native-extent-other-bytes-by-own-code,Remaining native sample bytes initialized by library code>>
+
+| [[case-sl4]]SL4
+| review
+a|
+* *Artifact:* Native route send and extent-initialization source code.
+* *Accept when:* zero path enters an encoder, decoder, or staging buffer; zero property relies on a destruction hook; Language Library-controlled code initializes non-field/non-wire extent bytes while the wire initializes wire-written bytes.
+a|
+* <<req-wire-native-extent-initialized,Native sample bytes initialized before binding use>>
+* <<req-wire-native-extent-other-bytes-by-own-code,Remaining native sample bytes initialized by library code>>
+
+| [[case-sl6]]SL6
+| test
+a|
+* Record baseline slot-table, binding arrival-frame return, and (where copy routes are supported) reader private-frame return counts. Release a transmit slot unsent and separately release a received frame lease (testing both direct and copy routes where supported):
+** verify each owner's return count increments by exactly one (on a copy route, verify the source arrival frame is submitted once to the binding's return path at copy completion, the reader's private frame is returned once to reader-reserved storage on private-lease release, and releasing the private lease does not return the source arrival frame a second time), no route/infrastructure resource is released, and no other owner's lease is revoked.
+* Where copy routes are supported, also run, each with a fresh frame:
+** an early end of the source lease before the copy completes: verify no source read after the end, no partial value exposed, and exactly one source submission. Where the reader-owned destination had already been reserved for the attempt (including when it is partially filled), also record its disposition: verify that no view of it is granted, that it is not counted as a completed copy, and that it stays charged to the route only until its hold ends (<<req-sdk-native-lease-charged,held storage stays charged>>), after which its capacity is reusable. Repeat on a copy route whose reader-owned pool holds one private frame: after the interrupted attempt's source submission has completed and every hold has cleared, verify that a following copy can use that capacity and yields a view; record explicitly if the configuration never reserves the destination before the copy starts;
+** on a copy route that supports deferred source return, a completed copy whose source return is deferred: verify one submission at copy completion, a later single physical completion, and the source's storage still charged until then; on a copy route whose binding returns the source only immediately (with no deferred-return path), record that configuration boundary and instead verify one submission at copy completion that completes the physical return synchronously, exactly once, within that submission;
+** on a protected copy route (where supported), a completed copy followed by a failed post-copy end-to-end check before any view is granted—and on any other copy route that has a reachable post-copy refusal before view grant, that refusal: verify zero views, one source submission only (under <<req-wire-native-copy-source-handoff,copy-route source handoff>>), and one return of the reader's private frame to reader-reserved storage (under <<req-wire-native-copy-private-refusal-returned,refused private copy returned once>>); if no post-copy refusal path is reachable in the configuration, record that configuration boundary explicitly.
+a|
+* <<req-wire-native-unsent-loan-returned,A transmit slot released unsent is given back>>
+* <<req-wire-native-unsent-loan-returned-at-most-once,Unsent transmit slot given back at most once>>
+* <<req-wire-native-frame-returned-once,Released native frame lease gives the frame back>>
+* <<req-wire-native-frame-returned-at-most-once,Native frame lease gives the frame back once>>
+* <<req-wire-native-copy-source-handoff,Copy-route source arrival frame handed back once>>
+* <<req-wire-native-copy-private-refusal-returned,Refused private copy returned once>>
+* <<req-sdk-native-lease-charged,Held native slot or received frame stays charged>>
+
+| [[case-sl8]]SL8
+| test
+a|
+* *Direct view path:* On a Zero-Copy test double and each available real Zero-Copy binding, establish layout, ABI, and joint shared-memory view preconditions—including a two-way shared-state port with `L_writer = 3` and `L_reader = L_service = 2` (confirming unequal writer/reader levels are admitted when `L_writer >= L_reader` and `L_reader == L_service`, whereas `L_reader != L_service` is refused)—and read a received value frame through a checked typed view over its arrival slot (without copying the payload); verify field values match the sent value.
+* *Copy-route path (and E2E torn-payload control):* Where copy routes are supported, verify a validated frame yields a checked typed view over the setup-reserved private copy (with the source arrival frame handed back once at copy completion); on a protected copy route, inject a torn payload that passes pre-copy metadata validation but fails E2E CRC verification after copy, and verify zero view is granted and the source is not handed back a second time.
+* *Writer below the reader's level:* With a writer whose level is below the reader's, verify that a direct view of the arrival storage is refused while the same frame on an admitted copy route yields a view of the validated private copy.
+* *Shape controls on a protected response route:* Send a zero-size `Value` whose outer extent equals the header length, and separately a header-only `Failed` and `Control` response of the same length; verify the `Value` follows the value path and the header-only responses yield no view. Record any real binding or copy-route path excluded from the test environment.
+a|
+* <<req-wire-native-receive-view,Native receiver gets a checked, typed view>>
+* <<req-wire-native-copy-source-handoff,Copy-route source arrival frame handed back once>>
+
+| [[case-sl9]]SL9
+| compile-fail
+a|
+* For both direct arrival-storage views and (where supported) copy-route private-copy views, attempt to write through a native view and separately attempt to use a native view after releasing its frame lease: expect both to fail compilation alongside a valid read-only control within the lease lifetime that compiles.
+a|
+* <<req-wire-native-view-lifetime,Native view never outlives its frame lease>>
+* <<req-wire-native-view-read-only,Nothing can be written through a native view>>
+
+| [[case-sl10]]SL10
+| dynamic memory-model verification
+a|
+* Exercise native view creation, reads, lease release, and an unreleased-lease run on both direct Zero-Copy arrival storage and (where supported) copy-route private-copy storage under dynamic memory-model verification; expect zero memory-model errors (no use-after-free, data race, or invalid-reference error).
+a|
+* <<req-wire-native-view-lifetime,Native view never outlives its frame lease>>
+
+| [[case-slr1]]SLR1
+| review
+a|
+* *Artifact:* All Language Library native-route transmit-slot acquisition, write, submit, return, and async-poll control-flow paths.
+* *Accept when:* (1) no code path reads any byte of a transmit slot before its first initializing write; and (2) every asynchronous or nonblocking path submits or returns every held transmit slot before returning pending.
+a|
+* <<req-wire-native-loan-no-read-before-write,Transmit slot is never read before written>>
+* <<req-wire-native-no-pending-loan,No pending operation holds a transmit slot>>
+
+| [[case-slr2]]SLR2
+| test, review
+a|
+* *test:* Fill a transmit slot with two distinct poison patterns (such as `0x55` and `0xAA`) in separate runs, write a sample through the native wire (where the wire writes bytes into the extent), and verify the wire-written bytes match the wire's expected output in both runs rather than retaining poison bytes. If the wire writes no extent bytes on the tested route, record that fact and verify under the review.
+* *review:* *Artifact:* wire extent-writing path. *Accept when:* the wire alone initializes every byte it is responsible for writing before binding use.
+a|
+* <<req-wire-native-extent-wire-bytes-by-wire,Wire-written native sample bytes initialized by the wire>>
+
+| [[case-sl11]]SL11
+| test
+a|
+* In separate runs on a native route, record baseline route charges, then (a) acquire a transmit slot and leave it held without sending or releasing it, and (b) receive a native frame and leave its lease held without releasing it (including where the holder loses its handle without cleanup running).
+* Continue acquiring and receiving on the route; verify each unreleased transmit slot and received frame remains charged to its route until a permitted transition ends its hold.
+a|
+* <<req-sdk-native-lease-charged,Held native slot or received frame stays charged>>
+|===
+
+[[sec-native-no-substitute]]
+=== Refusing non-native substitutes and unpreparable routes
+
+A native route is never served by a serialized encoding (<<req-wire-native-no-substitute,native route never served by serialized encoding>>), a staged copy (<<req-wire-native-no-staged-copy,native route never served by a staged copy>>), or a representation conversion (<<req-wire-native-no-conversion,native route never served by representation conversion>>), and any native route that cannot be prepared in place is not admitted (<<req-wire-native-unpreparable-not-admitted,native route not preparable in place is refused>>).
+
+[.rule-id]
+~<<req-wire-native-no-substitute,[req&#126;wire-native-no-substitute&#126;1]>>~
+
+[[req-wire-native-no-substitute]]
+[.specitem,oft-sid="req~wire-native-no-substitute~1",oft-title="A native route is not served by a serialized encoding",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*No substitute.*
+The Language Library *MUST NOT* serve a native route by a serialized encoding.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-ns1,NS1>>, <<case-ns2,NS2>>)
+
+[.rule-id]
+~<<req-wire-native-no-staged-copy,[req&#126;wire-native-no-staged-copy&#126;1]>>~
+
+[[req-wire-native-no-staged-copy]]
+[.specitem,oft-sid="req~wire-native-no-staged-copy~1",oft-title="A native route is not served by a staged copy",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*No substitute.*
+The Language Library *MUST NOT* serve a native route by a staged copy.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-ns1,NS1>>, <<case-ns2,NS2>>)
+
+[.rule-id]
+~<<req-wire-native-no-conversion,[req&#126;wire-native-no-conversion&#126;1]>>~
+
+[[req-wire-native-no-conversion]]
+[.specitem,oft-sid="req~wire-native-no-conversion~1",oft-title="A native route is not served by a conversion of the representation",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*No substitute.*
+The Language Library *MUST NOT* serve a native route by a conversion of the representation.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: review (<<case-ns2,NS2>>)
+
+[.rule-id]
+~<<req-wire-native-unpreparable-not-admitted,[req&#126;wire-native-unpreparable-not-admitted&#126;2]>>~
+
+[[req-wire-native-unpreparable-not-admitted]]
+[.specitem,oft-sid="req~wire-native-unpreparable-not-admitted~2",oft-title="A native route that cannot be prepared in place is not admitted",oft-needs="impl,utest",oft-tags="WireNative"]
+--
+*No substitute.*
+The Language Library *MUST NOT* admit a native route that cannot be prepared as stated below (including release-handler-independent retention and non-reuse of the storage of any lease that a holder never releases):
+
+* xref:README.adoc#sec-scope-native-route-preparation-items[native route preparation rules]
+* on a copy route, <<req-wire-native-copy-source-handoff,copy-route source handoff>>
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-ns1,NS1>>)
+
+[[sec-native-no-substitute-rationale]]
+==== Rationale
+
+_No substitute._
+An implementation could keep a route working by falling back to a serialized encoding, a staged copy, or a representation conversion (<<req-wire-native-no-substitute,native route never served by serialized encoding>>, <<req-wire-native-no-staged-copy,native route never served by a staged copy>>, <<req-wire-native-no-conversion,native route never served by representation conversion>>, <<req-wire-native-unpreparable-not-admitted,native route not preparable in place is refused>>).
+Values would still arrive, and a test of values would pass, yet the route would allocate or take longer in a case the deployment did not plan for.
+
+[[sec-native-no-substitute-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-ns1]]NS1
+| test
+a|
+* Declare a native route on a binding that cannot prepare it in place (including inability to retain storage of an unreleased lease): expect setup refusal with no route admitted and zero frames carried through any serializer or staging buffer.
+* Where copy routes are supported, declare a copy route whose source handoff cannot be prepared (for example, no reserved return path for the source arrival frame where immediate return could wait): expect setup refusal, or inspect the admission guard and record why the case is unreachable. The refused route never holds a source arrival frame, so this stimulus exercises only the admission guard's preparability prerequisite on <<req-wire-native-copy-source-handoff,copy-route source handoff>>; the runtime handoff itself is verified by <<case-sl6,SL6>> and <<case-sl8,SL8>>.
+a|
+* <<req-wire-native-no-substitute,Native route never served by serialized encoding>>
+* <<req-wire-native-no-staged-copy,Native route never served by a staged copy>>
+* <<req-wire-native-unpreparable-not-admitted,Native route not preparable in place is refused>>
+
+| [[case-ns2]]NS2
+| review
+a|
+* *Artifact:* Native-route preparation and data-path code.
+* *Accept when:* zero path enters an encoder, decoder, representation converter, or staging buffer, and zero property relies on a destruction hook. (Who initializes each class of extent byte is checked under <<case-sl4,SL4>>.)
+a|
+* <<req-wire-native-no-substitute,Native route never served by serialized encoding>>
+* <<req-wire-native-no-staged-copy,Native route never served by a staged copy>>
+* <<req-wire-native-no-conversion,Native route never served by representation conversion>>
+|===
+
+[[index]]
+== A native payload, step by step
+
+Each row maps one stage of a native payload's lifecycle to its controlling sections and rules.
+
+[cols="2,5",options="header"]
+|===
+| Step | Rule
+
+| The type is declared
+| <<payload-types.adoc#sec-native-type-layout,Native type layout and field exclusions>> (including build-time invalid-bit-pattern rejection and <<payload-types.adoc#sec-native-type-examples,inert raw-integer checked-accessor example>>)
+
+| The deployment agrees its native types
+| <<layout-and-abi.adoc#sec-native-agreement-setup,Layout identity and deployment agreement>> (deployment data within admissible parameter ranges)
+
+| The route is prepared
+| <<layout-and-abi.adoc#sec-native-agreement-setup,Agreed-type preparation>>, <<layout-and-abi.adoc#sec-native-agreement-refusals,setup agreement refusals>>, and xref:../../../basics/resources/heap-refusals-and-reports.adoc#sec-transition-refusals[allocating-route transition refusals] (setup-time ABI-fingerprint verification without fallback, fixed route form, and named capability-refusal reporting)
+
+| A value is sent
+| <<in-place-and-bounds.adoc#sec-native-in-place-copies,In-place initialization and copy bounds>>, <<sec-native-send-receive-lifecycle,transmit-slot initialization and send settlement>>, and xref:../../bindings/zerocopy.adoc#sec-zc-held-storage[Zero-Copy held-slot storage] (single direct in-place write without staging; bounded, heap-free, non-waiting lease return; pre-pending slot settlement)
+
+| A frame arrives
+| <<layout-and-abi.adoc#sec-native-agreement-setup,Layout and ABI agreement>>, <<layout-and-abi.adoc#sec-native-identity-comparison,complete layout comparison>>, <<layout-and-abi.adoc#req-wire-native-unestablished-frame-refused,refusal>> and <<layout-and-abi.adoc#req-wire-native-unestablished-frame-counted,counting>> of a value frame from an unestablished writer, and, on a copy route, <<in-place-and-bounds.adoc#sec-native-in-place-copies,acquire-then-validate admission>>
+
+| A value is read
+| <<req-wire-native-receive-view,Checked typed view>>, <<req-wire-native-view-lifetime,lease-bounded view lifetime>>, and <<req-wire-native-view-read-only,read-only view>> (on a direct route: known writer with `L_writer >= L_reader`, `L_reader == L_service` on two-way shared-state ports, live tenure, writer-excluding synchronization, and exact layout, ABI, alignment, and initialized-validity agreement; on a copy route: validated private copy, with the source handed back at copy completion under <<req-wire-native-copy-source-handoff,copy-route source handoff>>; on a protected route: accepting E2E `Value` verdict)
+
+| The frame is returned
+| <<req-wire-native-frame-returned-once,Lease release returns frame>>, <<req-wire-native-frame-returned-at-most-once,returned at most once>>, and xref:../../bindings/zerocopy.adoc#sec-zc-ending[Zero-Copy slot and frame return] (non-blocking, lock-free, heap-free return and pre-reserved deferred submission keeping any admitted Class 2 deferred work separate and permit-bound)
+
+| On every path
+| <<in-place-and-bounds.adoc#sec-native-runtime-resources,Heap-free runtime resources>>, <<bounded-execution-and-deadlines.adoc#sec-native-deadlines-and-peer-isolation,bounded execution, deadlines, and peer-failure isolation>>, and xref:../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-native-allocation-refused[allocating native route refused]
+
+| The route is reported
+| <<in-place-and-bounds.adoc#req-wire-native-copy-plan-reported,Setup-fixed copy path reporting>> (the copy path chosen at setup) and xref:../../../basics/resources/heap-refusals-and-reports.adoc#sec-startup-report[the startup report] (the route's heap class and any Class 2 permit)
+|===
+
+[[failures]]
+== What fails, and where
+
+[cols="4,2,4",options="header"]
+|===
+| What | Where | Rule
+
+| A type that the deployment has not agreed, a layout as built that differs from the agreed one in any part, or an agreement for another ABI
+| Setup
+| <<layout-and-abi.adoc#sec-native-agreement-refusals,Setup agreement refusals>> (refused naming both route and type)
+
+| A route for which the Language Library cannot establish a writer's layout identity or ABI for frames that can yield a view
+| Setup
+| <<layout-and-abi.adoc#req-wire-native-unestablishable-route-refused,Refuse routes where writer agreement is impossible>> and <<layout-and-abi.adoc#req-wire-native-unestablishable-route-named,named route refusal>>
+
+| An observed peer whose ABI fingerprint differs, or that records none
+| Setup
+| <<layout-and-abi.adoc#req-wire-native-agreement,Peer fingerprint exchange>> and <<layout-and-abi.adoc#req-wire-native-abi-mismatch-refused,foreign-ABI route refusal>> (setup-time refusal with no reinterpretation, conversion, alternate-form fallback, or trust-based admission; an absent peer is verified when it appears)
+
+| On a declared Zero-Copy route, a binding that cannot grant Zero-Copy storage of the type's size and alignment; on a declared Owned route, a binding that cannot transfer frames in Owned mode of the type's size and alignment
+| Route preparation
+| The prohibition: <<sec-native-no-substitute,no non-native substitutes or unpreparable routes>>. The binding's preparation outcomes and diagnostics: a route setting that the binding's declared capability does not serve (for example, Zero-Copy slot granting asked of an Owned binding) is an unsupported setting, refused with `UCode.InvalidArgument` naming that setting (xref:../../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-prepare-unserved-invalid-argument[Zero-Copy unserved setting], xref:../../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-prepare-refusal-names-setting[setting named]; xref:../../utransport-owned/overview-and-send.adoc#req-utransport-owned-prepare-unserved-invalid-argument[Owned unserved setting], xref:../../utransport-owned/overview-and-send.adoc#req-utransport-owned-prepare-refusal-names-setting[setting named]); a supported setting whose storage or mapping cannot be established in the current environment is a failed preparation, refused with `UCode.FailedPrecondition` naming the unkept property (xref:../../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-prepare-property-failed-precondition[Zero-Copy unkept property], xref:../../utransport-owned/overview-and-send.adoc#req-utransport-owned-prepare-property-failed-precondition[Owned unkept property]; for Zero-Copy slot granting, xref:../../bindings/zerocopy.adoc#sec-zc-refusal[refusal to grant slots] naming the route and the property). Neither outcome is replaced by a substitute path (xref:../../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-prepare-no-substitute[Zero-Copy no substitute], xref:../../utransport-owned/overview-and-send.adoc#req-utransport-owned-prepare-no-substitute[Owned no substitute])
+
+| A type for which the Language Library cannot initialize each byte of the extents that a binding gives it, or a path for which a binding cannot initialize its complement
+| Setup, or route preparation
+| xref:../../bindings/common.adoc#sec-extent-refusal[Unestablishable owned-extent and complement refusals]
+
+| A wire or an allocation provider that declares allocation in a direction that the route uses, or a binding that declares allocation in its own code in such a direction
+| The transition
+| xref:../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-native-allocation-refused[Allocating native route refused], xref:../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-native-allocation-route-named[native refusal route], and xref:../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-native-allocation-reason-named[native refusal reason]
+
+| A lower-level or unknown-level writer where zero-copy direct viewing is demanded, where no racing-safe source-access mechanism exists for a copy route, or where a two-way shared-state port's level differs from the service's
+| Setup
+| <<req-wire-native-unpreparable-not-admitted,Unpreparable route refused>>, <<in-place-and-bounds.adoc#req-wire-native-copy-route-control-acquired,copy-route metadata acquisition>>, <<req-wire-native-receive-view,checked typed view preconditions>>, and <<in-place-and-bounds.adoc#def-p1-neutral-integrity-level,integrity level definition>> (a lower-level or unknown-level writer is admissible on a copy route when racing-safe acquisition and validation are established; see <<in-place-and-bounds.adoc#sec-native-in-place-copies,copy-route worked example>>)
+
+| No transmit slot is free
+| Runtime
+| <<in-place-and-bounds.adoc#req-wire-native-exhaustion-returns-error,Runtime error return on exhaustion>> under the route's policy
+
+| A frame eligible for a view whose writer's layout identity is not established to match the reader's (even if size and alignment match)
+| Admission
+| <<layout-and-abi.adoc#req-wire-native-unestablished-frame-refused,Unverified writer layout or ABI blocks value frames>>, <<layout-and-abi.adoc#req-wire-native-unestablished-frame-counted,refused-frame counting>>, and <<layout-and-abi.adoc#req-wire-native-complete-comparison,complete layout comparison>>
+
+| A value frame whose size or alignment does not match the route's required shape (the agreed inner type's size and alignment on an unprotected route, or the protected outer extent `E` and alignment `A` on a protected route)
+| Admission
+| Refused before any view (and before any post-admission copy on a copy route) by binding/envelope alignment checks and copy-route shape validation on acquired metadata (<<in-place-and-bounds.adoc#req-wire-native-copy-route-shape-validation-before-exposure,copy-route shape validation>>). On a protected route, a frame that passes pre-copy admission and then fails the E2E wire's header-length or native-shape corruption-class checks on the admitted frame or private copy is refused as `corrupt` under xref:../e2e/frame-checks-and-refusals.adoc#req-wire-e2e-native-corruption-checks[native E2E corruption checks]. Size or alignment refusals are distinct from the unestablished-writer identity/ABI refusal and counter in the row above (<<layout-and-abi.adoc#req-wire-native-unestablished-frame-counted,refused-frame counting>>).
+
+| A frame whose payload encoding identifier is not the route's
+| Typed read
+| Not handed to the native wire, and a typed read of it fails with `UCode.InvalidArgument` (xref:../../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-wire-identifier-checked[wire encoding check], xref:../../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-wire-identifier-mismatch-refused[typed-read mismatch refusal]). This is a status returned to the reader, not a counted admission refusal (xref:../README.adoc#encoding-identifier[registry encoding identifiers])
+
+| A peer that dies while a view of its frame is held
+| Runtime
+| xref:../../bindings/zerocopy.adoc#sec-zc-held-storage[Held-frame storage stability] and <<bounded-execution-and-deadlines.adoc#sec-native-deadlines-and-peer-isolation,peer-failure isolation>> (no remapping, moving, or peer-backing reclamation; survivors observe only silence, deadline misses, call errors, or reported loss/restart)
+
+| A faulty peer that writes wrong contents with the right shape
+| Not detected by the wire
+| <<payload-types.adoc#req-wire-native-no-invalid-bits,All bit patterns valid>> (<<payload-types.adoc#sec-native-type-examples,checked accessor over inert raw integers>>); optional end-to-end protection selected by deployment (xref:../e2e/README.adoc[the end-to-end protection wire])
+|===
+
+For a direct view, a write that races the view is excluded by the joint shared-memory view preconditions (a native route with a known writer at or above the reader's level, and, where the ports of the route's binding write shared state both ways, the reader's level equal to the service's recorded level, live storage tenure for the whole view, writer-excluding synchronization, and exact agreement on layout, ABI, alignment and initialized validity); the Language Library does not detect a write that breaks them.
+A view of a private copy is not exposed to such a write at all, because no writer can reach the reader's own storage.
+
+[[boundary]]
+== What establishes each property
+
+A native route rests on properties that caller code cannot verify on its own; each row below identifies what establishes the corresponding property.
+Note that _exclusive_ applies to storage that someone can write: a held transmit slot belongs to one writer, while received storage is immutable and can be shared by several readers.
+
+[cols="3,5",options="header"]
+|===
+| Property | What establishes it
+
+| The type holds its whole value, with no address, no handle, no invalid bit pattern and no destruction hook
+| <<payload-types.adoc#sec-native-type-layout,Native type layout and forbidden fields>>
+
+| A writer and a reader have the same layout identity
+| <<layout-and-abi.adoc#req-wire-native-agreement,Agreed layout>>, <<layout-and-abi.adoc#req-wire-native-checks-own,Language Library self-checks>>, and <<layout-and-abi.adoc#req-wire-native-complete-comparison,complete layout comparison>>
+
+| Both sides have the same ABI
+| <<layout-and-abi.adoc#req-wire-native-abi-mismatch-refused,Foreign-ABI refusal>>, <<layout-and-abi.adoc#req-wire-native-layout-identity-not-fingerprint,layout vs fingerprint separation>>, and <<layout-and-abi.adoc#req-wire-native-identifier-not-fingerprint,identifier vs fingerprint separation>> (with target ABI-fingerprint exchange at setup and on each peer incarnation)
+
+| A held Zero-Copy transmit slot is writable by its holder alone, disjoint from every other held slot and frame, stable, and of the declared size and alignment, for as long as it is held
+| xref:../../bindings/zerocopy.adoc#sec-zc-held-storage[Zero-Copy held storage] and xref:../../bindings/zerocopy.adoc#sec-zc-slot-sizing[slot sizing]
+
+| A received Zero-Copy frame is stable and read-only for as long as any lease on it is held. Each receive lease handle has one owner, but several independent read-only leases can share one immutable publication; the backing is neither written, reused nor ended until the last of those leases is released
+| xref:../../bindings/zerocopy.adoc#sec-zc-held-storage[Zero-Copy held storage] and xref:../../../basics/ownership.adoc#sec-one-owner[one owner at a time]
+
+| The bytes of a frame are a value of the type
+| <<payload-types.adoc#req-wire-native-no-invalid-bits,All bit patterns valid>> and <<layout-and-abi.adoc#req-wire-native-agreement,agreed layout>> (with once-at-admission shape and identity checks and exact alignment and initialized-validity agreement)
+
+| No runtime heap use in Language Library, wire, provider, or binding code (with any permitted Class 2 middleware lifecycle allocation confined to its permit, policy, and separate accounting), no abnormal termination, and bounded waits on the route's paths
+| <<in-place-and-bounds.adoc#sec-native-runtime-resources,Heap-free runtime resources>>, <<bounded-execution-and-deadlines.adoc#sec-native-deadlines-and-peer-isolation,bounded execution and deadlines>>, xref:../../../basics/resources/heap-classes-and-permits.adoc#def-p1-native-class2-permit[permitted Class 2 middleware allocation], and xref:../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-native-allocation-refused[allocating native route refused]
+|===
+
+[[guidance]]
+== One way to establish a layout identity
+
+.A built-in table of layouts, checked at setup
+====
+* *A table fixed when a binary is built.*
+A deployment can write its agreement as a table that lists each native type with a canonical description of its layout.
+A table that is built in can be reviewed as one file, and nothing at run time changes it.
+* *Deriving the layout again at setup.*
+The Language Library can compute the description of a type's layout from the type as it is compiled, and compare it with the table.
+That finds a table that no longer matches the code before any frame.
+* *Comparing between the two sides.*
+Each side of a route can record its complete description, or a value computed from it, where the other side reads it when the route is prepared.
+A computed value establishes a match only together with a stated argument that two different layout identities never share it (<<layout-and-abi.adoc#req-wire-native-computed-value-argument-stated,uniqueness argument stated>>); an argument that a collision is merely unlikely is not such an argument.
+The ABI fingerprint is exchanged in the same way.
+* *A short value on each frame.*
+A few bytes taken from a layout's description can select, at little cost, which agreed layout a frame is compared with.
+They never establish the match themselves, because two different layouts can share them; <<layout-and-abi.adoc#req-wire-native-complete-comparison,layout identities established only by complete comparison>> states which comparison does.
+====

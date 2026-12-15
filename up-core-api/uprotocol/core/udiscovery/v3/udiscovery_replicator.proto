@@ -23,9 +23,19 @@ option java_outer_classname = "UDiscoveryReplicatorProto";
 option java_multiple_files = true;
  
   
-// UDiscovery Replicator is a set of APIs that are used internal to UDiscovery to populate and replicate
-// information in the uDiscovery database. This API is for internal (to UDiscovery service) use only and 
-// not accessible for client uEntities to use.
+// UDiscovery Replicator (core.udiscovery_replicator, service major version 1) is the internal
+// replication API that uDiscovery service instances use among themselves, in child-to-parent order
+// (local -> domain -> central), to add, update and remove topic metadata in the uDiscovery database.
+// The service major version (1) is independent of the v3 suffix of the package it shares with uDiscovery.
+//
+// Two independent rules apply:
+// - Caller permission: general client uEntities cannot call this API. A uDiscovery service can
+//   additionally grant access to a deployment-specific trusted uEntity, such as a software manager
+//   that installs or removes uEntities (dsn~discovery-setservicetopic-grant-deployment-entities~1).
+// - Client stubs: independently of any grant, Language Libraries implement no client side of this
+//   API (dsn~discovery-replicator-no-language-library-client~1).
+//
+// The authoritative rules are in up-l3/udiscovery/v3/service.adoc, section "SetServiceTopics()".
  service UDiscoveryReplicator {
   option (uprotocol.service_name) = "core.udiscovery_replicator"; // Service name
   option (uprotocol.service_version_major) = 1;
@@ -33,29 +43,46 @@ option java_multiple_files = true;
   option (uprotocol.service_id) = 2;
 
 
-  // Add, update, or remove one or more UServiceTopic from the Udiscovery database.
+  // Add, update, or remove one or more ServiceTopicInfo entries in the uDiscovery database.
   //
-  // This API is used to add, update, or remove UServiceTopic information and is called from 
-  // between UDiscovery services (ex. local to domain, domain to central, etc..).
-  // To remove a topic, simply set the ttl in SetServiceTopicsRequest to be 0.
-  // The API returns a SetServiceTopicsResponse when the operation was successful, or it will return an
-  // error (the method invocation fails) with one of the following reasons:
-    // UCode.INVALID_ARGUMENT - The URI passed is invalid
-  // UCode.PERMISSION_DENIED - The caller is not permissed to set the UServiceTopics for that service.
+  // Called by a uDiscovery service instance on its parent (local -> domain -> central), or by a
+  // deployment-specific uEntity that a uDiscovery service has granted access.
+  // To remove topics, set SetServiceTopicsRequest.ttl to 0.
+  // On success the API returns the empty SetServiceTopicsResponse. Otherwise the invocation fails
+  // with a single UCode; caller authorization and URI validation are evaluated before removal
+  // existence, and an unauthorized or invalid request changes nothing:
+  // UCode.PERMISSION_DENIED - The caller is neither a uDiscovery service in the correct
+  //   child-to-parent order nor a deployment-specific uEntity granted access.
+  // UCode.INVALID_ARGUMENT - Any entry in topics carries a topic URI that is not a valid uProtocol URI,
+  //   or two or more entries in topics carry the same topic URI (conflicting or identical records);
+  //   such a batch changes nothing and never yields NOT_FOUND.
+  // UCode.NOT_FOUND - An authorized, valid removal request (ttl = 0) lists a topic for which the
+  //   calling writer's own slice of the service's store holds no record (a record of the same topic
+  //   written by another writer does not count).
+  // Each writer (a child uDiscovery instance or a granted deployment-specific uEntity) adds, updates
+  // and removes only its own records; a request never changes records written by another writer.
   rpc SetServiceTopics(SetServiceTopicsRequest) returns (SetServiceTopicsResponse) {
     option (uprotocol.method_id) = 10;
   }
 }
 
-// Request message for SetServiceTopics that contains a repeated list of service topic metadata 
+// Request message for SetServiceTopics that carries a batch of service topic metadata.
+// A caller groups entries by operation and common batch lifetime: one request per common positive
+// batch lifetime (ttl set to that duration), a separate request that omits ttl for unlimited batch
+// validity, and a separate request with ttl = 0 for removal. One request never mixes these.
+// On onward replication a caller decreases remaining validity and never extends a known bound.
 message SetServiceTopicsRequest {
-  // The topics to add (update) in the database.
+  // The topics to add, update, or remove; each topic URI appears at most once per request.
   repeated ServiceTopicInfo topics = 1;
 
-  // How long the topic metadata (in seconds) is valid for from the moment the API is called.
-  // If the metadata has expired, the UDiscovery service that received this data must flush the ServiceTopic info.
-  // If the field is missed, the ServiceTopicInfo is valid forever.
-  // If the field is set to 0, the ServiceTopicInfo should be removed from the database immediately.
+  // Batch lifetime in whole seconds, measured from invocation on the receiving uDiscovery instance.
+  // Positive: the receiver retains each entry until the earliest positive lifetime among this ttl
+  //   and that entry's ServiceTopicInfo.ttl, then flushes it unless superseded or removed earlier.
+  // Omitted: no batch limit; an entry has no expiry only when its ServiceTopicInfo.ttl is also 0.
+  // 0: on an accepted removal, the receiver immediately removes each listed topic from the calling
+  //   writer's slice regardless of its ServiceTopicInfo.ttl (if any listed topic is absent from that
+  //   slice on an authorized, valid removal, returns NOT_FOUND and sibling disposition is
+  //   implementation policy).
   optional uint32 ttl = 2;
 }
 

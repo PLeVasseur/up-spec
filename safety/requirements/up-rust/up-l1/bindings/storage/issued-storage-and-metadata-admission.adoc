@@ -1,0 +1,1015 @@
+= Binding storage: issued storage, metadata admission and checks
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+A Zero-Copy binding issues storage that safe code uses directly, in two access modes.
+A transmit slot is issued for exclusive writing: the holder of its lease is the only one that can write it, and nothing else in the process reads or writes it.
+A received frame is issued as an immutable read-only view: each receive lease has a single owner, several leases can view the same published backing, and neither the binding nor its middleware writes that backing in this process.
+For a received frame the caller's read access and the binding's hold end at different times: releasing the lease ends the caller's access and starts the frame's return, while the frame stays held, and charged to its route, until its physical return completes (xref:../../../../../../up-l1/bindings/zerocopy.adoc#term-held[held]).
+Because safe code relies on these properties without being able to check them, the binding's claims about issued storage, and its physical checks of received samples, carry memory safety.
+
+This page states the issued-storage claim and the safe initialization interfaces, how a binding declares the direction in which its ports write shared state, and, where a binding's profile invokes it, the shared procedure that splits a binding's physical checks from the element's five metadata checks.
+
+Part of xref:README.adoc[the binding storage requirements].
+
+== Issued-storage claims, shared-state direction and admission order
+
+In the invoked receive sequence, the binding first runs its physical checks (<<sec-bs-physical-copy-route,physical checks and the copy route>>), then hands the verified metadata extent and physical payload length across to the element (xref:metadata-transfer-and-refused-samples.adoc#sec-bs-metadata-transfer[metadata transfer]), after which the element runs the five ordered metadata checks (<<sec-bs-metadata-admission,metadata admission and check order>>), followed by refusal accounting, pull-route verdict rules and refused-sample return on the companion page xref:metadata-transfer-and-refused-samples.adoc[metadata transfer, refusals and pull returns]; setup-fixed transmit storage is in xref:writer-levels-and-setup-storage.adoc#sec-bs-fixed-storage[storage fixed before the transition].
+
+[[sec-bs-claim-safe-init]]
+=== The issued-storage claim and safe init
+
+A Zero-Copy binding claims that the storage it issues is held and stable: writable exclusively by the lease holder for a transmit slot, and—for a received frame on a shared-backing route—readable and unchanged by the binding or its middleware in this process (cross-process writer exclusion depends separately on the shared-view integrity and isolation rules of <<sec-bs-shared-state,shared-state direction>> and xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-shared-state-direction[shared-state integrity rules], whereas a copy route gives the reader an element-owned snapshot in private storage rather than a shared-memory view).
+The exact content of that claim, the _issued-storage claim_, is defined once, in <<def-ssr-binding-storage-claim,the issued-storage claim>> inside the first item below.
+Separate duties rest on it: the claim is made only through the binding contract's `unsafe` interface (<<req-ssr-binding-claim-unsafe-interface,claim through unsafe interface>>), and each site that makes it sits under a reviewed row of the binding's own inventory (<<req-ssr-binding-claim-sites-inventoried,claim sites inventoried>>).
+Applications initialize values in that storage only through safe initialization interfaces, each generated or checked (<<req-ssr-element-safe-init-interfaces,safe initialization>>); separately, none of those interfaces places an unchecked memory-safety precondition on a safe caller (<<req-ssr-element-safe-init-no-unchecked-precondition,no unchecked precondition>>).
+
+[.rule-id]
+~<<req-ssr-binding-claim-unsafe-interface,[req&#126;ssr-binding-claim-unsafe-interface&#126;1]>>~
+
+[[req-ssr-binding-claim-unsafe-interface]]
+[.specitem,oft-sid="req~ssr-binding-claim-unsafe-interface~1",oft-title="The issued-storage claim is made only through the binding contract's `unsafe` interface",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyUpRustCore"]
+--
+A Zero-Copy binding, whatever wire a route uses, *MUST NOT* state the properties of <<def-ssr-binding-storage-claim,the issued-storage claim>> ("these properties") to the element other than through the `+unsafe+` interface of the binding contract (xref:../../../rust-mapping/soundness-boundary.adoc#req-ssr-unsafe-binding-claim-unsafe-trait[relied-on binding claims use documented unsafe trait]; xref:../../../../../languages/rust-assurance/binding-inventories-and-methods.adoc#req-ssr-binding-unsafe-inventory[a binding inventories its own unsafe]).
+A declaration, a capability value or a passed test does not establish them.
+
+In this item and each item that imports this meaning, [[term-local-issued-storage-held]]_held_ has the meaning of xref:../../../../../../up-l1/bindings/zerocopy.adoc#term-held[held storage]: a transmit slot is held from the moment the binding issues it until its applicable terminal transition completes—consumption by send or give-back of an unsent slot—and a received frame is held from the moment the binding hands it to the element until its physical return completes, which can be after the release of its lease has ended the holder's access.
+A transmit slot or a frame whose lease safe code forgot never completes consumption, give-back or physical return, so it is held for the life of the process.
+
+[[def-ssr-binding-storage-claim]]
+*The issued-storage claim.*
+The _issued-storage claim_ referenced by <<req-ssr-binding-claim-sites-inventoried,claim sites inventoried>> consists of the extent, alignment and lifecycle rules in <<sec-scope-ssr-zerocopy-extent-alignment,Zero-Copy extent and alignment requirements>> plus the conditional middleware-growth rules in xref:writer-levels-and-setup-storage.adoc#sec-scope-ssr-binding-middleware-growth-off[binding middleware growth-off requirements] (subject to their middleware-capability antecedents), together with the finite bounds of <<writer-levels-and-setup-storage.adoc#req-ssr-binding-later-peer-view,later peer backing maps within declared envelope>> only where that optional permission is exercised and the inherited no-destructor qualifier of <<writer-levels-and-setup-storage.adoc#req-ssr-binding-no-destructor-reliance,issued-storage guarantees never rely on destructors>> (neither xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-fresh-loan-uninitialized[Zero-Copy fresh uninitialized slot grant permission] nor <<writer-levels-and-setup-storage.adoc#req-ssr-binding-later-peer-view,later peer backing maps within declared envelope>> requires exercising its optional permission).
+It applies to every Zero-Copy binding, whatever wire a route uses.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding
+Verification:: review (<<case-bs38,BS38>>)
+
+[.rule-id]
+~<<req-ssr-binding-claim-sites-inventoried,[req&#126;ssr-binding-claim-sites-inventoried&#126;1]>>~
+
+[[req-ssr-binding-claim-sites-inventoried]]
+[.specitem,oft-sid="req~ssr-binding-claim-sites-inventoried~1",oft-title="Each site that makes the issued-storage claim sits under a reviewed inventory row",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyUpRustCore"]
+--
+A Zero-Copy binding, whatever wire a route uses, *MUST* keep each site that makes <<def-ssr-binding-storage-claim,the issued-storage claim>> under a reviewed row of its own inventory (xref:../../../rust-mapping/soundness-boundary.adoc#req-ssr-unsafe-binding-claim-unsafe-trait[relied-on binding claims use documented unsafe trait]; xref:../../../../../languages/rust-assurance/binding-inventories-and-methods.adoc#req-ssr-binding-unsafe-inventory[a binding inventories its own unsafe]).
+
+This item uses the definition of <<term-local-issued-storage-held,held storage>>, including the rule for forgotten leases, in <<req-ssr-binding-claim-unsafe-interface,the governing item>>.
+
+*The claim.*
+The properties covered by this claim are those of <<def-ssr-binding-storage-claim,the issued-storage claim>>, as defined in <<req-ssr-binding-claim-unsafe-interface,claim through unsafe interface>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding
+Verification:: review (<<case-bs38,BS38>>)
+
+[.rule-id]
+~<<req-ssr-element-safe-init-interfaces,[req&#126;ssr-element-safe-init-interfaces&#126;1]>>~
+
+[[req-ssr-element-safe-init-interfaces]]
+[.specitem,oft-sid="req~ssr-element-safe-init-interfaces~1",oft-title="Applications initialize values only through safe initialization interfaces, each generated or checked",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyUpRustCore"]
+--
+*No precondition on an application.*
+The element *MUST* give an application only safe initialization interfaces, each generated or checked, through which to initialize a value in a sample extent.
+
+Context: the initialized-extent partition applies across bindings (Zero-Copy or not) and forwarders—a forwarder filling a Zero-Copy egress extent acts as one more producer of that sample under the items below—while the duty of this requirement binds the element for the interfaces through which an application initializes a value in an element-owned sample extent.
+
+* <<sec-scope-storage-forwarder-native-extent-duties,Forwarder native egress-extent duties>>
+
+The xref:../../../../../../up-l1/bindings/common.adoc#term-required-initialized-extent[required-initialized extent] and the xref:../../../../../../up-l1/bindings/common.adoc#term-delivered-initialized-extent[delivered-initialized extent] are as defined in their own items; an _element extent_ (a xref:../../../../../../up-l1/bindings/common.adoc#term-language-library-owned-extent[Language Library-owned extent]) and the xref:../../../../../../up-l1/bindings/common.adoc#term-binding-complement[binding's complement] are as defined in their own item.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for the interfaces through which an application initializes a value
+Verification:: review (<<case-bs39,BS39>>)
+
+[.rule-id]
+~<<req-ssr-element-safe-init-no-unchecked-precondition,[req&#126;ssr-element-safe-init-no-unchecked-precondition&#126;1]>>~
+
+[[req-ssr-element-safe-init-no-unchecked-precondition]]
+[.specitem,oft-sid="req~ssr-element-safe-init-no-unchecked-precondition~1",oft-title="Value-initialization interfaces impose no unchecked memory-safety precondition on a safe caller",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyUpRustCore"]
+--
+*No precondition on an application.*
+Through its value-initialization interfaces, the element *MUST NOT* place an unchecked memory-safety precondition on a safe application caller.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for the interfaces through which an application initializes a value
+Verification:: review (<<case-bs40,BS40>>)
+
+[[sec-scope-storage-forwarder-native-extent-duties]]
+==== Forwarder native egress-extent duties
+
+This scope gathers the streamer and element forwarding requirements for Zero-Copy native egress-extent filling, copy bounds, in-place reads, level-crossing copies, setup extent checks, and non-normalization.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Streamer native egress-extent filling
+| xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-native-extent-filled[Streamer fills Zero-Copy egress extent with native bytes] through xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-native-protected-extent-filled[Protected native egress fills whole protected extent]
+
+| Element forwarding native extent filling
+| xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-native-extent-filled[Unprotected forwarding fills Zero-Copy extent with value bytes] through xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-native-protected-extent-filled[Protected forwarding fills Zero-Copy extent with protected bytes]
+
+| Streamer single-copy fill bounds
+| xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-native-extent-one-copy[streamer unprotected extent fill copy bound] through xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-native-protected-extent-one-copy[streamer protected extent fill copy bound]
+
+| Element single-copy fill bounds
+| xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-native-extent-one-copy[Unprotected Zero-Copy fill makes at most one copy] through xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-native-protected-extent-one-copy[Protected Zero-Copy fill makes at most one copy]
+
+| In-place reads, level-crossing copies, setup checks and non-normalization
+| xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-native-held-in-place[Forwarder reads held native frame in place]; xref:../../../../../elements/up-rust-streamer/runtime/route-admission-and-helper-order.adoc#req-ssr-carrier-native-crossing-copied[Streamer copies upward or unknown-level native frame]; xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-native-extent-checked[Native Zero-Copy extent compared with fact at setup]; xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-carrier-native-no-normalize[Forwarder does not normalize native payload bytes]
+|===
+
+[[sec-scope-ssr-zerocopy-extent-alignment]]
+==== Zero-Copy storage extent, lifecycle and empty-frame alignment requirements
+
+This scope gathers the baseline Zero-Copy transmit-slot isolation, held-frame lifetime, forgotten-storage, setup-fixed storage, post-transition stability, and empty-address alignment requirements.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Held transmit-slot isolation and exclusive write
+| xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-lent-storage[Held transmit slots stay apart from other slots] through xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-loan-no-second-safe-write[Held slot storage has no second write path]
+
+| Held received-frame liveness and return endings
+| xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-live[A held frame's storage stays live] through xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-no-other-ending[frame hold ends only on return]
+
+| Forgotten Zero-Copy slots and frames
+| xref:writer-levels-and-setup-storage.adoc#req-ssr-binding-forgotten-charged[Forgotten Zero-Copy slots and frames stay charged] through xref:writer-levels-and-setup-storage.adoc#req-ssr-binding-forgotten-not-destroyed-other-path[Forgotten Zero-Copy storage is never destroyed elsewhere]
+
+| Storage sized and mapped before transition
+| xref:writer-levels-and-setup-storage.adoc#req-ssr-binding-storage-fixed-before-transition[Zero-Copy transmit storage sizes before transition returns] through xref:writer-levels-and-setup-storage.adoc#req-ssr-binding-setup-backing-mapped-before-transition[Setup-present backing is mapped before the transition returns]
+
+| Post-transition storage stability and peer backing
+| xref:writer-levels-and-setup-storage.adoc#req-ssr-binding-no-growth-remap[Zero-Copy binding never dynamically grows payload storage] through xref:writer-levels-and-setup-storage.adoc#req-ssr-binding-no-reclaim-peer-backing[A Zero-Copy binding does not reclaim peer-owned backing]
+
+| Empty-slot and empty-frame addresses
+| xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-empty-payload-address[An empty slot has a non-null address] through xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-empty-frame-aligned[Empty frames have route-aligned addresses]
+|===
+
+[[sec-bs-claim-safe-init-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bs38]]BS38
+| review
+a|
+* Artifact: the binding's unsafe inventory, every site in the binding that states the issued-storage properties to the element, and the binding's public or contract declarations and capability interfaces.
+* Accept when every claim of the issued-storage properties to the element is made solely through the binding contract's `unsafe` interface (never by a declaration, capability value or passed test), and every site that makes that claim sits under a reviewed row of the binding's own unsafe inventory.
+a|
+* <<req-ssr-binding-claim-unsafe-interface,Issued-storage claims use the binding unsafe interface>>
+* <<req-ssr-binding-claim-sites-inventoried,Issued-storage claim sites sit in reviewed inventory>>
+
+| [[case-bs39]]BS39
+| review
+a|
+* Artifact: the element's public application-facing value-initialization interfaces.
+* Accept when every such interface is safe and each is generated or checked (the separate prohibition on unchecked caller preconditions is verified in <<case-bs40,BS40>>).
+| <<req-ssr-element-safe-init-interfaces,Applications initialize values through safe checked interfaces>>
+
+| [[case-bs40]]BS40
+| review
+a|
+* Artifact: the safety contracts and signatures of the value-initialization interfaces.
+* Accept when none places an unchecked memory-safety precondition on a safe application caller.
+| <<req-ssr-element-safe-init-no-unchecked-precondition,Safe initialization interfaces impose no unchecked preconditions>>
+|===
+
+[[sec-bs-shared-state]]
+=== Shared-state direction
+
+A Zero-Copy binding states, for each kind of port that it opens, whether that port writes shared state that another process of the same service reads; it gives the statement to the element at setup and repeats it in its README (<<req-ssr-binding-shared-state,per-port statement>>, <<req-ssr-binding-shared-state-at-setup,given at setup>>, <<req-ssr-binding-shared-state-readme,repeated in README>>).
+Where the direction is not established, the binding states that its ports write both ways (<<req-ssr-binding-shared-state-default,two-way default>>).
+
+A process that writes shared state which a higher process reads can corrupt that process, whatever the payload rules say.
+The element's rules for that case apply to a binding whose ports write shared state both ways (xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-two-way-port-refused[mismatched two-way port level refused across kinds], xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-two-way-event-port-refused[mismatched two-way event port level refused]).
+Only the binding knows whether its middleware is one.
+
+An answer that is not established is given as the unfavourable one, as an unknown writer's level is (<<writer-levels-and-setup-storage.adoc#req-ssr-binding-integrity-level-unknown,unreadable Zero-Copy integrity levels report as unknown>>).
+So a binding never gains a cross-level view by leaving the question open.
+
+[.rule-id]
+~<<req-ssr-binding-shared-state,[req&#126;ssr-binding-shared-state&#126;1]>>~
+
+[[req-ssr-binding-shared-state]]
+[.specitem,oft-sid="req~ssr-binding-shared-state~1",oft-title="A Zero-Copy binding states to the element which way its ports write shared state",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+A Zero-Copy binding *MUST* state, for each kind of port that it opens, whether that port writes shared state that another process of the same service reads.
+
+* A binding on which a receiving port writes such state is a binding whose ports write shared state both ways.
+
+*What rests on it.*
+The element's refusals for two-way shared state (xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-shared-state-direction[binding port write direction fixed at setup], xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-shared-state-default[Undeclared Zero-Copy shared-state direction defaults to two-way] and xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-two-way-port-refused[mismatched two-way port level refused across kinds], xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-two-way-event-port-refused[mismatched two-way event port level refused]) and a deployment's rule for such a binding (xref:../../../../../elements/up-rust/assumptions-of-use/transport-access-and-qualified-parts.adoc#aou-seooc-two-way-service-level[two-way port services run at one integrity level]) rest on this statement.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-bs41,BS41>>, <<case-bs42,BS42>>)
+
+[.rule-id]
+~<<req-ssr-binding-shared-state-at-setup,[req&#126;ssr-binding-shared-state-at-setup&#126;1]>>~
+
+[[req-ssr-binding-shared-state-at-setup]]
+[.specitem,oft-sid="req~ssr-binding-shared-state-at-setup~1",oft-title="A Zero-Copy binding communicates its shared-state write declaration to the element at setup",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+A Zero-Copy binding *MUST* provide its per-port-kind shared-state write statement of <<req-ssr-binding-shared-state,Zero-Copy binding declares port shared-state write direction>> to the element at setup.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-bs43,BS43>>, <<case-bs44,BS44>>)
+
+[.rule-id]
+~<<req-ssr-binding-shared-state-readme,[req&#126;ssr-binding-shared-state-readme&#126;1]>>~
+
+[[req-ssr-binding-shared-state-readme]]
+[.specitem,oft-sid="req~ssr-binding-shared-state-readme~1",oft-title="A Zero-Copy binding repeats its shared-state statement in its README",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+A Zero-Copy binding *MUST* repeat in its README (xref:../../../../../assurance/qualification-records-and-permits.adoc#req-ssr-binding-readme[binding README duties]) the statement that it makes to the element at setup, for each kind of port that it opens, of whether that port writes shared state that another process of the same service reads.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding
+Verification:: review (<<case-bs45,BS45>>)
+
+[.rule-id]
+~<<req-ssr-binding-shared-state-default,[req&#126;ssr-binding-shared-state-default&#126;1]>>~
+
+[[req-ssr-binding-shared-state-default]]
+[.specitem,oft-sid="req~ssr-binding-shared-state-default~1",oft-title="A Zero-Copy binding states two-way writing where the direction is not established",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Where it is not established.*
+Where it is not established which way a kind of port writes, the Zero-Copy binding *MUST* state that its ports write both ways.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding
+Verification:: review (<<case-bs46,BS46>>)
+
+[[sec-bs-shared-state-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bs41]]BS41
+| test
+a|
+* Stimulus: run the binding contract suite on a binding that states two-way shared state, with a port of another level on every port kind.
+* Expect: each such port is refused at setup.
+* Negative control: a binding that states one-way shared state but whose receiving port writes shared state fails the suite.
+| <<req-ssr-binding-shared-state,Zero-Copy binding declares port shared-state write direction>>
+
+| [[case-bs42]]BS42
+| review
+a|
+* Artifact: the middleware's shared state, by kind of port, at the revision that the binding is built against, together with the binding's per-port-kind shared-state write statement.
+* Accept when, for each port kind whose write direction is established at that middleware revision, the binding's statement matches whether that port writes shared state read by another process of the same service, and for each port kind whose write direction is not established, evidence under <<case-bs46,BS46>> confirms the conservative two-way declaration.
+| <<req-ssr-binding-shared-state,Zero-Copy binding declares port shared-state write direction>>
+
+| [[case-bs43]]BS43
+| test
+a|
+* Stimulus: set up routes on the Zero-Copy binding.
+* Expect: the element receives the per-port-kind shared-state write statement during setup.
+| <<req-ssr-binding-shared-state-at-setup,Zero-Copy binding sends shared-state declaration at setup>>
+
+| [[case-bs44]]BS44
+| review
+a|
+* Artifact: the binding's setup interface to the element.
+* Accept when the shared-state write statement is delivered at setup, before runtime mode.
+| <<req-ssr-binding-shared-state-at-setup,Zero-Copy binding sends shared-state declaration at setup>>
+
+| [[case-bs45]]BS45
+| review
+a|
+* Artifact: the binding's README.
+* Accept when it repeats, for each port kind, the shared-state statement that the binding makes at setup.
+| <<req-ssr-binding-shared-state-readme,Zero-Copy binding repeats shared-state declaration in README>>
+
+| [[case-bs46]]BS46
+| review
+a|
+* Artifact: the binding's shared-state statement for each port kind whose write direction is not established.
+* Accept when each such statement says that the ports write both ways.
+| <<req-ssr-binding-shared-state-default,Unestablished Zero-Copy bindings default to two-way writing>>
+|===
+
+[[sec-bs-metadata-admission]]
+=== Metadata admission and check order
+
+This procedure binds the element and a Zero-Copy binding only where the binding's profile or sample-layout contract explicitly invokes it (<<def-ssr-metadata-admission-invoked-scope,invoked scope>>, <<req-ssr-binding-metadata-admission,common metadata admission>>).
+Resemblance, colocation in a catalog or use of the copy route alone does not invoke it.
+Within the scope, the element runs five metadata checks within the same receive step, before a frame reaches its route.
+
+.The five metadata checks, in order
+[cols="1,4,3",options="header"]
+|===
+| Check | What the element checks | Rule
+
+| 1
+| The metadata decodes in the selected wire's format.
+| <<req-ssr-binding-metadata-admission,common metadata admission>>
+
+| 2
+| Required fields are present and in range; a present payload names an encoding, and an absent payload names none.
+| <<req-ssr-metadata-admission-makes-check-fields,fields present>>; <<req-ssr-metadata-admission-makes-check-fields-in-range,fields in range>>; <<req-ssr-metadata-admission-makes-check-payload-has-encoding,payload has encoding>>; <<req-ssr-metadata-admission-makes-check-no-payload-no-encoding,no payload, no encoding>>
+
+| 3
+| One-way presence check: metadata that names no payload encoding requires a checked physical payload length of zero. Metadata that names an encoding (identifier `0` included) passes with any length, zero included, so a zero length alone never fails this check.
+| <<req-ssr-metadata-admission-makes-check-presence,presence check>>; <<req-ssr-metadata-empty-payload-passes-check-presence,empty payload passes>>
+
+| 4
+| The route admits the named wire, payload family and metadata layout.
+| <<req-ssr-metadata-admission-makes-check-route,wire>>; <<req-ssr-metadata-admission-makes-check-route-family,payload family>>; <<req-ssr-metadata-admission-makes-check-route-layout,metadata layout>>
+
+| 5
+| The frame matches a receive's filters.
+| <<req-ssr-metadata-admission-makes-check-filters,filters>>
+|===
+
+A frame of length zero whose metadata indicates a present payload and supplies a payload encoding identifier (encoding identifier `0` included) passes check 2's payload-presence and encoding checks (<<req-ssr-metadata-empty-payload-passes-check-fields,empty payload, check 2>>) and, when checks 1 and 2 pass so check 3 is reached, passes check 3 (<<req-ssr-metadata-empty-payload-passes-check-presence,empty payload, check 3>>); by contrast, a length-zero frame whose metadata indicates a present payload while omitting an encoding identifier fails check 2 and never reaches check 3. Length zero is valid both for an absent payload and for a present empty one, which is why check 3 tests only one direction.
+The checks run in order, each at most once; the frame is refused at the first check that fails, and no filter is evaluated after an earlier refusal (<<req-ssr-metadata-checks-ordered,in order>>, <<req-ssr-metadata-checks-once,at most once>>, <<req-ssr-metadata-refused-at-first-failed-check,first failure refuses>>, <<req-ssr-metadata-no-filters-after-refusal,no filters after refusal>>).
+Per-check refusal predicates, refusal accounting, cause attribution and pull-route duties live in xref:metadata-transfer-and-refused-samples.adoc#sec-bs-metadata-transfer[shared metadata transfer checks], xref:metadata-transfer-and-refused-samples.adoc#sec-bs-admission-refusals[refusal accounting] (xref:metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-refusal-accounted[return-or-count and cause duties]) and xref:metadata-transfer-and-refused-samples.adoc#sec-bs-pull-verdict[pull-route refusal rules].
+
+Separating physical envelope checks (which only the binding knows) from metadata decoding and route admission (which only the selected wire and element know) avoids duplicate parsers and guarantees a single refusing part and cause, with at most one count (mandatory counts as in the xref:metadata-transfer-and-refused-samples.adoc#sec-bs-admission-refusals[refusal accounting] table).
+Checking, ahead of identity, filters and TTL, that a frame naming no encoding carries no physical payload bytes ensures that a malformed frame is refused once where it is met, never rechecked on take and never mistaken for an expiry or filter miss.
+
+[.rule-id]
+~<<def-ssr-metadata-admission-invoked-scope,[def&#126;ssr-metadata-admission-invoked-scope&#126;1]>>~
+
+[[def-ssr-metadata-admission-invoked-scope]]
+[.specitem,oft-sid="def~ssr-metadata-admission-invoked-scope~1",oft-title="Conditional invocation scope for shared metadata admission",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+The _invoked metadata-admission scope_ is the set of situations in which a Zero-Copy binding's applicable profile or sample-layout contract explicitly invokes the procedure of <<req-ssr-binding-metadata-admission,common binding metadata admission>> to separate binding physical checks from element metadata admission.
+A requirement that imports this scope binds the actor that it names itself, the element or a Zero-Copy binding, only within this scope.
+Structural resemblance, colocation in a catalog or copy-route usage alone does not bring a binding into this scope; non-invoking bindings, profiles and classic protocol actors keep their own applicable contracts.
+--
+
+The following inventory identifies the checks of the invoked procedure. Its order and stopping rules apply separately.
+
+[[sec-scope-ssr-binding-metadata-admission-core]]
+.Core metadata-admission checks
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Metadata decoding
+| <<req-ssr-binding-metadata-admission,wire decodes metadata>>
+
+| Field checks
+| <<req-ssr-metadata-admission-makes-check-fields,required fields present>>
+
+| Field ranges
+| <<req-ssr-metadata-admission-makes-check-fields-in-range,field values in range>>
+
+| Encoding for present payload
+| <<req-ssr-metadata-admission-makes-check-payload-has-encoding,present payload names encoding>>
+
+| Encoding for absent payload
+| <<req-ssr-metadata-admission-makes-check-no-payload-no-encoding,absent payload omits encoding>>
+
+| Payload presence
+| <<req-ssr-metadata-admission-makes-check-presence,payload presence check>>
+
+| Route check
+| <<req-ssr-metadata-admission-makes-check-route,route check>>
+
+| Route family
+| <<req-ssr-metadata-admission-makes-check-route-family,route family check>>
+
+| Route layout
+| <<req-ssr-metadata-admission-makes-check-route-layout,route layout check>>
+
+| Filters
+| <<req-ssr-metadata-admission-makes-check-filters,filter checks>>
+
+| Empty payload at check 2
+| <<req-ssr-metadata-empty-payload-passes-check-fields,empty payload passes fields>>
+
+| Empty payload at check 3
+| <<req-ssr-metadata-empty-payload-passes-check-presence,empty payload passes presence>>
+|===
+
+[.rule-id]
+~<<req-ssr-binding-metadata-admission,[req&#126;ssr-binding-metadata-admission&#126;1]>>~
+
+[[req-ssr-binding-metadata-admission]]
+[.specitem,oft-sid="req~ssr-binding-metadata-admission~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the first metadata check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+*The element's admission.*
+Where a Zero-Copy binding's applicable profile or sample-layout contract explicitly invokes this procedure to separate binding physical checks from element metadata admission (<<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>), within the same receive step and before a frame reaches its route, the element *MUST* perform the <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-decodes,metadata decoding check>>.
+
+*Scope and conditional invocation.*
+This item binds the element and each Zero-Copy binding only where the binding's applicable profile or sample-layout contract explicitly invokes this procedure to separate binding physical checks from element metadata admission.
+Structural resemblance, colocation in a catalog or copy-route usage alone imposes no duty under this item; non-invoking bindings, profiles and classic protocol actors keep their own applicable contracts.
+Each invoking profile supplies its physical layout predicates, pre-acquisition enclosing-extent checks, refusal cause mapping, admitted hand-back facts and actual sample-return completion interface; this item and <<sec-scope-storage-five-step-admission-outcomes,the five-step admission outcomes>> define the five-step check procedure, its fixed cross-check order and short-circuiting on first failure (per-check refusal predicates, refusal accounting, cause attribution and pull-route rules are defined separately in the companion metadata-transfer chapter).
+
+* <<sec-scope-storage-five-step-admission-outcomes,Five-step metadata admission and ordering outcomes>>
+
+The binding's transfer of the verified metadata extent and physical payload length (<<metadata-transfer-and-refused-samples.adoc#req-ssr-binding-metadata-handover,binding passes verified metadata extent after checks>>, <<metadata-transfer-and-refused-samples.adoc#req-ssr-binding-metadata-handover-payload-length,binding passes verified physical payload length>> and <<metadata-transfer-and-refused-samples.adoc#req-ssr-binding-metadata-handover-only,binding passes only verified metadata and payload length>>) is not a delivery to an application.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection, test (<<case-bs47,BS47>>, <<case-bs48,BS48>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-format[Undecodable metadata refusal]
+
+[[sec-scope-storage-five-step-admission-outcomes]]
+==== Five-step metadata admission and ordering outcomes
+
+[.rule-id]
+~<<req-ssr-metadata-admission-makes-check-fields,[req&#126;ssr-metadata-admission-makes-check-fields&#126;1]>>~
+
+[[req-ssr-metadata-admission-makes-check-fields]]
+[.specitem,oft-sid="req~ssr-metadata-admission-makes-check-fields~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the check-2 required-field presence check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make the check that <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-fields,Check 2 refuses frames missing required metadata fields>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-required[Missing metadata field refusal]
+
+[.rule-id]
+~<<req-ssr-metadata-admission-makes-check-fields-in-range,[req&#126;ssr-metadata-admission-makes-check-fields-in-range&#126;1]>>~
+
+[[req-ssr-metadata-admission-makes-check-fields-in-range]]
+[.specitem,oft-sid="req~ssr-metadata-admission-makes-check-fields-in-range~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the check-2 required-field range check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make the check that <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-fields-in-range,Check 2 refuses out-of-range required metadata fields>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-range[Out-of-range metadata field refusal]
+
+[.rule-id]
+~<<req-ssr-metadata-admission-makes-check-payload-has-encoding,[req&#126;ssr-metadata-admission-makes-check-payload-has-encoding&#126;1]>>~
+
+[[req-ssr-metadata-admission-makes-check-payload-has-encoding]]
+[.specitem,oft-sid="req~ssr-metadata-admission-makes-check-payload-has-encoding~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the check-2 payload-encoding-present check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make the check that <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-payload-has-encoding,Check 2 refuses present payload without encoding>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-presence-disagreement[Presence and encoding disagreement refusal] (present payload requires encoding)
+
+[.rule-id]
+~<<req-ssr-metadata-admission-makes-check-no-payload-no-encoding,[req&#126;ssr-metadata-admission-makes-check-no-payload-no-encoding&#126;1]>>~
+
+[[req-ssr-metadata-admission-makes-check-no-payload-no-encoding]]
+[.specitem,oft-sid="req~ssr-metadata-admission-makes-check-no-payload-no-encoding~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the check-2 absent-payload no-encoding check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make the check that <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-no-payload-no-encoding,Check 2 refuses encoding on absent payload>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-presence-disagreement[Presence and encoding disagreement refusal] (absent payload forbids encoding)
+
+[.rule-id]
+~<<req-ssr-metadata-admission-makes-check-presence,[req&#126;ssr-metadata-admission-makes-check-presence&#126;1]>>~
+
+[[req-ssr-metadata-admission-makes-check-presence]]
+[.specitem,oft-sid="req~ssr-metadata-admission-makes-check-presence~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the third metadata check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make the check that <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-presence-extent,Metadata without payload encoding implies zero payload length>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-extent[Missing encoding with positive byte count]
+
+[.rule-id]
+~<<req-ssr-metadata-admission-makes-check-route,[req&#126;ssr-metadata-admission-makes-check-route&#126;1]>>~
+
+[[req-ssr-metadata-admission-makes-check-route]]
+[.specitem,oft-sid="req~ssr-metadata-admission-makes-check-route~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the check-4 wire-admissibility check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make the check that <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-route-admits,Check 4 refuses wires disallowed by the route>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-wire[Unadmitted wire refusal]
+
+[.rule-id]
+~<<req-ssr-metadata-admission-makes-check-route-family,[req&#126;ssr-metadata-admission-makes-check-route-family&#126;1]>>~
+
+[[req-ssr-metadata-admission-makes-check-route-family]]
+[.specitem,oft-sid="req~ssr-metadata-admission-makes-check-route-family~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the check-4 payload-family admissibility check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make the check that <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-route-admits-family,Check 4 refuses payload families disallowed by route>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-family[Unadmitted payload family refusal]
+
+[.rule-id]
+~<<req-ssr-metadata-admission-makes-check-route-layout,[req&#126;ssr-metadata-admission-makes-check-route-layout&#126;1]>>~
+
+[[req-ssr-metadata-admission-makes-check-route-layout]]
+[.specitem,oft-sid="req~ssr-metadata-admission-makes-check-route-layout~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the check-4 metadata-layout admissibility check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make the check that <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-route-admits-layout,Check 4 refuses metadata layouts disallowed by route>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-layout[Unadmitted metadata layout refusal]
+
+[.rule-id]
+~<<req-ssr-metadata-admission-makes-check-filters,[req&#126;ssr-metadata-admission-makes-check-filters&#126;1]>>~
+
+[[req-ssr-metadata-admission-makes-check-filters]]
+[.specitem,oft-sid="req~ssr-metadata-admission-makes-check-filters~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the fifth metadata check before a frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make the check that <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-filters,Metadata matches a route receive filter>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-delivery-match[Active receive filter matching]
+
+[.rule-id]
+~<<req-ssr-metadata-empty-payload-passes-check-fields,[req&#126;ssr-metadata-empty-payload-passes-check-fields&#126;2]>>~
+
+[[req-ssr-metadata-empty-payload-passes-check-fields]]
+[.specitem,oft-sid="req~ssr-metadata-empty-payload-passes-check-fields~2",oft-title="A frame of length zero whose metadata indicates a present payload and supplies an encoding identifier, encoding identifier 0 included, passes check 2's payload-presence and encoding checks",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, the element *MUST* let a frame of physical payload length zero whose metadata indicates a present payload and supplies a payload encoding identifier (encoding identifier `0` included) pass the second check (<<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-payload-has-encoding,Check 2 refuses present payload without encoding>> and <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-no-payload-no-encoding,Check 2 refuses encoding on absent payload>>) with respect to payload presence and encoding (a length-zero frame whose metadata indicates a present payload while omitting an encoding identifier is refused at check 2 under <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-payload-has-encoding,Check 2 refuses present payload without encoding>>); what its empty input means is decided later, by the wire of its encoding (xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-empty-input-given[zero-length present payloads pass as empty input] and xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-numeric-compare[encoding identifiers compare numerically, including identifier 0], xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-zero-reaches-zero-wire-only[identifier 0 reaches only wires declaring identifier 0]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-present-empty[Present empty payload acceptance] (check 2: presence and encoding)
+
+[.rule-id]
+~<<req-ssr-metadata-empty-payload-passes-check-presence,[req&#126;ssr-metadata-empty-payload-passes-check-presence&#126;2]>>~
+
+[[req-ssr-metadata-empty-payload-passes-check-presence]]
+[.specitem,oft-sid="req~ssr-metadata-empty-payload-passes-check-presence~2",oft-title="A frame of length zero whose metadata indicates a present payload and supplies an encoding identifier, encoding identifier 0 included, passes check 3 once reached",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, when a frame of physical payload length zero whose metadata indicates a present payload and supplies a payload encoding identifier (encoding identifier `0` included) passes checks 1 and 2 and reaches the third check, the element *MUST* let that frame pass the third check (<<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-presence-extent,metadata without payload encoding implies zero payload length>>); what its empty input means is decided later, by the wire of its encoding (xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-empty-input-given[zero-length present payloads pass as empty input] and xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-numeric-compare[encoding identifiers compare numerically, including identifier 0], xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-zero-reaches-zero-wire-only[identifier 0 reaches only wires declaring identifier 0]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection (<<case-bs47,BS47>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-present-empty[Present empty payload acceptance] (check 3: presence-extent agreement)
+
+[.rule-id]
+~<<req-ssr-metadata-checks-ordered,[req&#126;ssr-metadata-checks-ordered&#126;1]>>~
+
+[[req-ssr-metadata-checks-ordered]]
+[.specitem,oft-sid="req~ssr-metadata-checks-ordered~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes the five metadata checks in their fixed order",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* execute the five numbered metadata checks in their fixed cross-check order (1 → 2 → 3 → 4 → 5; no particular sub-order is required among the sub-checks within check 2 or within check 4):
+
+. *Check 1 (decode):* <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-decodes,selected wire decodes metadata in stated format>>.
+. *Check 2 (fields and encoding):* <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-fields,Check 2 refuses frames missing required metadata fields>>, <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-fields-in-range,Check 2 refuses out-of-range required metadata fields>>, <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-payload-has-encoding,Check 2 refuses present payload without encoding>> and <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-no-payload-no-encoding,Check 2 refuses encoding on absent payload>>.
+. *Check 3 (presence and length):* <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-presence-extent,metadata without payload encoding implies zero payload length>>.
+. *Check 4 (route admissibility):* <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-route-admits,Check 4 refuses wires disallowed by the route>>, <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-route-admits-family,Check 4 refuses payload families disallowed by route>> and <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-route-admits-layout,Check 4 refuses metadata layouts disallowed by route>>.
+. *Check 5 (receive filters):* <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-filters,metadata matches a route receive filter>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection, test (<<case-bs49,BS49>>, <<case-bs63,BS63>>)
+
+[.rule-id]
+~<<req-ssr-metadata-checks-once,[req&#126;ssr-metadata-checks-once&#126;1]>>~
+
+[[req-ssr-metadata-checks-once]]
+[.specitem,oft-sid="req~ssr-metadata-checks-once~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element makes each metadata check at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* make each of the component checks that <<req-ssr-metadata-checks-ordered,Element runs the five metadata checks in order>> lists at most once per frame: the check-1 decode check, the four check-2 checks, the check-3 presence check, the three check-4 checks and the check-5 filter check.
+The limit applies to each component check that the frame reaches, not only to each of the five numbered stages, so a check-2 or check-4 subcheck that runs twice within one stage breaks it.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection, test (<<case-bs50,BS50>>, <<case-bs63,BS63>>)
+
+[.rule-id]
+~<<req-ssr-metadata-refused-at-first-failed-check,[req&#126;ssr-metadata-refused-at-first-failed-check&#126;1]>>~
+
+[[req-ssr-metadata-refused-at-first-failed-check]]
+[.specitem,oft-sid="req~ssr-metadata-refused-at-first-failed-check~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element refuses a frame at the first metadata check that it fails",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, within the same receive step and before a frame reaches its route, the element *MUST* refuse a frame at the first of the checks that <<req-ssr-metadata-checks-ordered,Element runs the five metadata checks in order>> orders that it fails.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection, test (<<case-bs51,BS51>>, <<case-bs63,BS63>>)
+
+[.rule-id]
+~<<req-ssr-metadata-no-filters-after-refusal,[req&#126;ssr-metadata-no-filters-after-refusal&#126;1]>>~
+
+[[req-ssr-metadata-no-filters-after-refusal]]
+[.specitem,oft-sid="req~ssr-metadata-no-filters-after-refusal~1",oft-title="Where a Zero-Copy binding's profile invokes shared metadata transfer, the element evaluates no receive's filters for a frame that an earlier check refused",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, the element *MUST NOT* evaluate a receive's filters for a frame that an earlier check refused.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element (where the binding's applicable profile or sample-layout contract explicitly invokes this procedure)
+Verification:: fault-injection, test (<<case-bs52,BS52>>, <<case-bs63,BS63>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-no-late-filter[Receive filters after metadata checks]
+
+[[sec-bs-metadata-admission-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bs47]]BS47
+| fault-injection
+a|
+* Fixture A1:
+** Stimulus: malformed envelopes, truncated control data, out-of-range lengths, undecodable metadata (check 1), frames missing a required field or with an out-of-range field or payload/encoding mismatch (check 2), frames naming no payload encoding with non-zero physical payload length (check 3), frames naming an unadmitted wire, payload family or metadata layout (check 4), frames matching no receive filter (check 5), and multi-defect frames, all sent by a faulty peer.
+** Expect: each failing frame is refused within the same receive step before reaching its route at the earliest failing check, returned or counted once by the refusing part (always counted once for check-3 refusals and on pull routes), with no panic and no part reaching payload decode or an application.
+* Zero-length paired boundaries: (a) positive control — a frame of physical payload length zero whose metadata indicates a present payload and supplies a payload encoding identifier (including encoding identifier `0`) passes check 2's payload-presence and encoding checks and, once checks 1 and 2 pass and check 3 is reached, passes check 3; (b) negative control — a frame of physical payload length zero whose metadata indicates a present payload while omitting an encoding identifier is refused at check 2 under <<metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-payload-has-encoding,Check 2 refuses present payload without encoding>> and never reaches check 3.
+* Checked here: each frame physically refused by the binding incurs zero metadata checks; each frame handed to the element executes the ordered prefix of checks 1–5 ending at its first failing check (running all five checks only for frames that pass checks 1–4 and reach check 5) before the frame reaches its route; and the paired zero-length controls distinguish a supplied encoding identifier (including `0`) from a missing encoding identifier.
+a|
+* <<req-ssr-binding-metadata-admission,Common binding metadata admission>>
+* <<req-ssr-metadata-admission-makes-check-fields,Element runs check-2 required-field presence before routing>>
+* <<req-ssr-metadata-admission-makes-check-fields-in-range,Element runs check-2 required-field range before routing>>
+* <<req-ssr-metadata-admission-makes-check-payload-has-encoding,Element runs check-2 payload-encoding presence before routing>>
+* <<req-ssr-metadata-admission-makes-check-no-payload-no-encoding,Element runs check-2 absent-payload encoding check before routing>>
+* <<req-ssr-metadata-admission-makes-check-presence,Element runs third metadata presence check before routing>>
+* <<req-ssr-metadata-admission-makes-check-route,Element runs check-4 wire admissibility before routing>>
+* <<req-ssr-metadata-admission-makes-check-route-family,Element runs check-4 payload-family admissibility before routing>>
+* <<req-ssr-metadata-admission-makes-check-route-layout,Element runs check-4 metadata-layout admissibility before routing>>
+* <<req-ssr-metadata-admission-makes-check-filters,Element runs fifth metadata filter check before routing>>
+* <<req-ssr-metadata-empty-payload-passes-check-fields,Empty present payload passes check 2 encoding checks>>
+* <<req-ssr-metadata-empty-payload-passes-check-presence,Empty present payload passes check 3 presence check>>
+
+| [[case-bs48]]BS48
+| test
+a|
+* Negative control: a structurally similar Zero-Copy binding whose profile and sample-layout contract neither invoke the procedure.
+* Positive control: a Zero-Copy binding invoked solely by its sample-layout contract (as well as one invoked by its profile).
+* Expect: zero procedure duties are applied to the negative control, and the full procedure applies to each explicitly invoking binding.
+| <<req-ssr-binding-metadata-admission,Common binding metadata admission>>
+
+| [[case-bs49]]BS49
+| fault-injection
+a|
+* Fixture A1 (see <<case-bs47,BS47>>), with ordered stage-entry trace instrumentation across the five numbered metadata stages (`1 -> 2 -> 3 -> 4 -> 5`).
+* Checked here: every frame handed to the element produces an execution trace whose recorded stage sequence is the exact ordered prefix of stages `1, 2, 3, 4, 5` ending at its first failing stage (or `1 -> 2 -> 3 -> 4 -> 5` when checks 1–4 pass), while keeping free sub-order among subchecks within stage 2 and within stage 4 (refusal at the earliest failing check is verified separately in <<case-bs51,BS51>>, and cross-stage ordering on valid/multi-defect test inputs is also checked in <<case-bs63,BS63>>).
+* Negative control: an instrumented element that runs stage 3 before stage 2 (or stage 4 before stage 3) and then reports the earliest-numbered error fails the trace assertion.
+| <<req-ssr-metadata-checks-ordered,Element runs the five metadata checks in order>>
+
+| [[case-bs50]]BS50
+| fault-injection
+a|
+* Fixture A1 (see <<case-bs47,BS47>>), with invocation instrumentation on each of the ten component checks (the check-1 decode, the four check-2 checks, the check-3 presence check, the three check-4 checks and the check-5 filter check) as well as on the five stage entries.
+* Checked here: each component check that a frame reaches runs at most once per frame, including within checks 2 and 4, and each of the five stages is entered at most once; later stages record zero invocations after the first failure. These counts are observed separately from refusal-count multiplicity.
+* Negative control: an instrumented element that runs one check-2 subcheck twice within a single stage entry fails the case although its stage-entry count is one.
+| <<req-ssr-metadata-checks-once,Element runs each metadata check at most once>>
+
+| [[case-bs51]]BS51
+| fault-injection
+a|
+* Fixture A1 (see <<case-bs47,BS47>>).
+* Checked here: each refused at the earliest failing check, with no part reaching payload decode or an application.
+| <<req-ssr-metadata-refused-at-first-failed-check,Element refuses frames at the first failed check>>
+
+| [[case-bs52]]BS52
+| fault-injection
+a|
+* Fixture A1 (see <<case-bs47,BS47>>), with receive-filter invocation instrumentation.
+* Checked here: frames refused at checks 1–4 incur zero receive-filter evaluations, while a frame that passes checks 1–4 and matches no receive filter evaluates receive filters at check 5 and is refused there.
+| <<req-ssr-metadata-no-filters-after-refusal,Element skips receive filters after earlier check refusal>>
+
+| [[case-bs63]]BS63
+| test
+a|
+* Setup: an instrumented receive path.
+* Stimulus: valid frames, and frames that violate each of the five metadata checks, including frames with several defects.
+* Expect: the five checks run in fixed order, each at most once per frame; refusal happens at the earliest failing check; no receive filter is evaluated after an earlier refusal.
+a|
+* <<req-ssr-metadata-checks-ordered,Element runs the five metadata checks in order>>
+* <<req-ssr-metadata-checks-once,Element runs each metadata check at most once>>
+* <<req-ssr-metadata-refused-at-first-failed-check,Element refuses frames at the first failed check>>
+* <<req-ssr-metadata-no-filters-after-refusal,Element skips receive filters after earlier check refusal>>
+|===
+
+[[sec-bs-physical-copy-route]]
+=== Physical checks and the copy route
+
+Within the invoked scope, the binding enforces its physical-check boundary in fixed stages (<<req-ssr-binding-physical-checks,checks before transfer ranges>>, <<req-ssr-binding-physical-checks-no-overflow,overflow-safe arithmetic>>):
+
+. *Pre-acquisition enclosing-extent bound:* distinct from checks on acquired bytes, the binding enforces any contract-specified enclosing-extent bound before bounded raw-copy acquisition on a copy route (and confirms fixed-header length before reading header fields).
+. *Fixed-header access and overflow-free arithmetic:* on the sample (or on the acquired raw copy on a copy route), the binding reads fixed-width control fields only after confirming the fixed header fits, and validates every header length and offset with arithmetic that cannot overflow before forming any dependent byte range or slice from them.
+. *Bounded parser inspection vs metadata transfer:* only after all header-length and offset extent arithmetic passes is the binding permitted to form a bounded read-only slice over an already extent-checked control subfield (such as a routing hint in LoLa) solely for remaining physical parser checks; no metadata or payload transfer range is formed or passed to the element, a wire or an application until every physical check of the sample-layout contract passes.
+
+Outside the copy-route exception for bounded raw control-data and metadata acquisition, no part of a sample that these checks refuse reaches the element, and no part reaches a wire or an application (<<req-ssr-binding-refused-sample-no-reach,not the element>>, <<req-ssr-binding-refused-sample-no-reach-wire,not a wire>>, <<req-ssr-binding-refused-sample-no-reach-app,not an application>>).
+On a copy route, the element acquires the bounded raw copy of control data and metadata into its own storage and the binding makes its physical checks on that acquired copy; a refusal there keeps the binding's cause and count, is counted at most once, and stops metadata decode and payload copy (<<req-ssr-binding-copy-route-physical-checks,copy-route checks>>, <<req-ssr-binding-copy-route-refusal-cause,cause kept>>, <<req-ssr-binding-copy-route-refusal-count,count kept>>, <<req-ssr-binding-copy-route-refusal-count-once,counted once>>).
+
+[.rule-id]
+~<<req-ssr-binding-physical-checks,[req&#126;ssr-binding-physical-checks&#126;1]>>~
+
+[[req-ssr-binding-physical-checks]]
+[.specitem,oft-sid="req~ssr-binding-physical-checks~1",oft-title="An invoking binding makes its physical checks before transfer ranges, with bounded parser inspection after extent checks",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, before forming any range from a received sample's physical control data or envelope except the bounded read-only parser slice defined below, an invoking binding *MUST* make the physical checks that its sample-layout contract states.
+
+*Boundary and sequence.*
+Any contract-specified pre-acquisition enclosing-extent bound precedes raw-copy acquisition on a copy route (and fixed-header length verification precedes reading fixed header fields).
+All header-length and offset extent checks complete before any dependent byte range or slice is formed; once all length and offset extent checks pass, a bounded read-only slice over an already extent-checked subfield (such as a routing hint) is permitted solely for remaining physical parser checks, and every physical check completes before any metadata or payload transfer range is formed.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding whose profile or sample-layout contract explicitly invokes this procedure, for making its physical checks before handing over only the verified metadata extent and physical payload length
+Verification:: review, test (<<case-bs53,BS53>>, <<case-bs54,BS54>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-sample-range-before-use[Sample bounds before use]
+
+[.rule-id]
+~<<req-ssr-binding-physical-checks-no-overflow,[req&#126;ssr-binding-physical-checks-no-overflow&#126;1]>>~
+
+[[req-ssr-binding-physical-checks-no-overflow]]
+[.specitem,oft-sid="req~ssr-binding-physical-checks-no-overflow~1",oft-title="An invoking binding makes its physical checks with arithmetic that cannot overflow",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, when an invoking binding makes the physical checks required by <<req-ssr-binding-physical-checks,invoking binding runs physical checks before transfer ranges>>, the invoking binding *MUST* perform those checks with arithmetic that cannot overflow.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding whose profile or sample-layout contract explicitly invokes this procedure, for making its physical checks with arithmetic that cannot overflow
+Verification:: review (<<case-bs55,BS55>>)
+
+[.rule-id]
+~<<req-ssr-binding-refused-sample-no-reach,[req&#126;ssr-binding-refused-sample-no-reach&#126;1]>>~
+
+[[req-ssr-binding-refused-sample-no-reach]]
+[.specitem,oft-sid="req~ssr-binding-refused-sample-no-reach~1",oft-title="No part of a sample that the binding's physical checks refuse reaches the element",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, the binding *MUST NOT* let any part of a sample that its physical checks refuse reach the element, with the single exception stated for a receive route that takes the copy route (the copy-route admission extent items below, "Admission on the copy route", and the no-reread and no-decision items below): there the element acquires the sample's physical control data and metadata as a bounded raw copy into storage of its own (with the binding's physical checks on that acquired control data stated in <<req-ssr-binding-copy-route-physical-checks,copy-route binding checks acquired control data physically>>, and the element's stop before metadata decode and payload copy stated in the admission-stop and no-copy items below).
+
+* <<sec-scope-storage-copy-route-admission-extents,Copy-route admission extent items>>
+
+.No-reread and no-decision items
+* xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-no-reread-element[Element never rereads acquired shared metadata]
+* xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-no-decision-element[Element makes no post-acquisition shared-memory decisions]
+* xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-no-reread-binding[Zero-Copy binding never rereads acquired shared metadata]
+* xref:../../integrity/copy-route-setup-and-heap.adoc#req-ssr-integrity-no-decision-binding[Zero-Copy binding makes no post-acquisition shared decisions]
+
+.Admission-stop and no-copy items
+* xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-stops-on-refusal[Refused copy-route frame skips metadata decoding]
+* xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-refusal-no-payload-copy[Refused copy-route frame skips payload copy]
+* xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-refusal-no-later-step[Refused copy-route frame skips later admission steps]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding whose profile or sample-layout contract explicitly invokes this procedure, for keeping any physically refused sample from reaching the element outside the copy-route exception
+Verification:: test (<<case-bs56,BS56>>)
+
+[.rule-id]
+~<<req-ssr-binding-refused-sample-no-reach-wire,[req&#126;ssr-binding-refused-sample-no-reach-wire&#126;1]>>~
+
+[[req-ssr-binding-refused-sample-no-reach-wire]]
+[.specitem,oft-sid="req~ssr-binding-refused-sample-no-reach-wire~1",oft-title="No part of a sample that the binding's physical checks refuse reaches a wire",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, the binding *MUST NOT* let any part of a sample that its physical checks refuse reach a wire.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding whose profile or sample-layout contract explicitly invokes this procedure, for keeping any physically refused sample from reaching a wire
+Verification:: test (<<case-bs57,BS57>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-refused-sample-isolation[Downstream exclusion after final refusal]
+
+[.rule-id]
+~<<req-ssr-binding-refused-sample-no-reach-app,[req&#126;ssr-binding-refused-sample-no-reach-app&#126;1]>>~
+
+[[req-ssr-binding-refused-sample-no-reach-app]]
+[.specitem,oft-sid="req~ssr-binding-refused-sample-no-reach-app~1",oft-title="No part of a sample that the binding's physical checks refuse reaches an application",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, the binding *MUST NOT* let any part of a sample that its physical checks refuse reach an application.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding whose profile or sample-layout contract explicitly invokes this procedure, for keeping any physically refused sample from reaching an application
+Verification:: test (<<case-bs58,BS58>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-refused-sample-isolation[Downstream exclusion after final refusal]
+
+[.rule-id]
+~<<req-ssr-binding-copy-route-refusal-cause,[req&#126;ssr-binding-copy-route-refusal-cause&#126;1]>>~
+
+[[req-ssr-binding-copy-route-refusal-cause]]
+[.specitem,oft-sid="req~ssr-binding-copy-route-refusal-cause~1",oft-title="On a copy route, a binding's physical refusal on acquired control data keeps the binding's refusal cause",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, on a receive route that takes the copy route (under the copy-route exception of <<req-ssr-binding-refused-sample-no-reach,physically refused samples never reach the element>>), when the binding's physical checks on the acquired control data refuse a sample, the binding *MUST* keep the binding's refusal cause for that refusal.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding whose profile or sample-layout contract explicitly invokes this procedure, for keeping its refusal cause on a copy-route physical refusal
+Verification:: test (<<case-bs59,BS59>>)
+
+[.rule-id]
+~<<req-ssr-binding-copy-route-refusal-count,[req&#126;ssr-binding-copy-route-refusal-count&#126;1]>>~
+
+[[req-ssr-binding-copy-route-refusal-count]]
+[.specitem,oft-sid="req~ssr-binding-copy-route-refusal-count~1",oft-title="On a copy route, a binding's physical refusal on acquired control data keeps the binding's refusal count",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, on a receive route that takes the copy route (under the copy-route exception of <<req-ssr-binding-refused-sample-no-reach,physically refused samples never reach the element>>), when the binding's physical checks on the acquired control data refuse a sample, the binding *MUST* keep the binding's count for that refusal.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding whose profile or sample-layout contract explicitly invokes this procedure, for keeping its refusal count on a copy-route physical refusal
+Verification:: test (<<case-bs60,BS60>>)
+
+[.rule-id]
+~<<req-ssr-binding-copy-route-refusal-count-once,[req&#126;ssr-binding-copy-route-refusal-count-once&#126;1]>>~
+
+[[req-ssr-binding-copy-route-refusal-count-once]]
+[.specitem,oft-sid="req~ssr-binding-copy-route-refusal-count-once~1",oft-title="On a copy route, a binding's physical refusal on acquired control data is counted at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, where the binding keeps its count for a copy-route physical refusal under <<req-ssr-binding-copy-route-refusal-count,copy-route physical refusal preserves binding refusal count>>, the binding *MUST* count that refusal at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding whose profile or sample-layout contract explicitly invokes this procedure, for counting a copy-route physical refusal at most once
+Verification:: test (<<case-bs61,BS61>>)
+
+[.rule-id]
+~<<req-ssr-binding-copy-route-physical-checks,[req&#126;ssr-binding-copy-route-physical-checks&#126;1]>>~
+
+[[req-ssr-binding-copy-route-physical-checks]]
+[.specitem,oft-sid="req~ssr-binding-copy-route-physical-checks~1",oft-title="On a copy route under an invoking profile, the binding makes its physical checks on the acquired control data",oft-needs="impl,utest",oft-tags="SafetyUpRustCore,SafetyBinding,SafetyBindingPull"]
+--
+Under <<def-ssr-metadata-admission-invoked-scope,invoked metadata-admission scope>>, on a receive route that takes the copy route (under the copy-route exception of <<req-ssr-binding-refused-sample-no-reach,physically refused samples never reach the element>>), where the element acquires the sample's physical control data and metadata as a bounded raw copy into storage of its own, the binding *MUST* make its physical checks on that acquired control data.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each Zero-Copy binding whose profile or sample-layout contract explicitly invokes this procedure, for making its physical checks before handing over only the verified metadata extent and physical payload length
+Verification:: test (<<case-bs62,BS62>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-metadata-copy-input[Control validation from acquired copy]
+
+[[sec-scope-storage-copy-route-admission-extents]]
+==== Copy-route admission extent items
+
+This scope gathers the copy-route enclosing-extent, raw-copy acquisition, physical-check, and refusal-stop requirements while excluding the four layout-fact, refusal-cause/end, and post-metadata payload-bound items listed below.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Included copy-route admission requirements
+| All requirements in xref:../../integrity/copy-route-admission.adoc[copy-route admission and physical checks]
+
+| Excluded items
+| Excludes xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-stable-layout-facts[Step-1 copy admission supplies stable layout facts], xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-binding-refusal-cause[Physical-check refusal preserves binding's cause] through xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-binding-refusal-ends[Physical-check refusal ends frame admission], and xref:../../integrity/copy-route-admission.adoc#req-ssr-integrity-admission-copy-extent-after-metadata[Payload copy bounds taken after metadata admission]
+|===
+
+[[sec-bs-physical-copy-route-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bs53]]BS53
+| test
+a|
+* Fixture A2:
+** Stimulus: on both a non-copy route and a copy route, (a) samples failing any contract-specified pre-acquisition enclosing-extent bound, (b) samples whose enclosing-extent bound holds but whose header/control data fails length or offset extent checks (including boundary offsets/lengths that would form an out-of-bounds range if range formation came first), and (c) samples whose length and offset extent checks pass but that fail a later physical parser check (such as a malformed routing hint).
+** Expect (pre-acquisition bound failure, and non-copy route extent failure): refused before raw-copy acquisition (where applicable) and before any dependent byte range or slice is formed, with binding refusal cause and at-most-once count, and zero bytes reaching the element, a wire or an application. For non-copy case (c), permit only bounded read-only inspection of the validated hint, and refuse under the binding's physical cause, with no metadata or payload transfer, no element, wire or application access and the invoking profile's refusal accounting.
+** Expect (copy route with valid enclosing-extent bound and failing control data): the element acquires only the bounded raw control data and metadata into element storage, the binding checks fixed-header size and every length/offset with overflow-free arithmetic on that acquired copy before forming any dependent range (permitting only a bounded read-only slice over an already extent-checked subfield for remaining physical parser checks), and physical refusal keeps the binding's cause and at-most-once count while stopping metadata decode, payload copy and metadata transfer.
+* Checked here: pre-acquisition bound separated from post-acquisition physical checks, all length/offset checks precede dependent range formation, and all physical checks precede metadata/payload transfer.
+| <<req-ssr-binding-physical-checks,Invoking binding runs physical checks before transfer ranges>>
+
+| [[case-bs54]]BS54
+| review
+a|
+* Fixture A3:
+** Artifact: the invoking binding's receive path and the element's admission path.
+** Accept when the procedure runs only under an explicit invocation; any pre-acquisition enclosing-extent bound precedes raw-copy acquisition or fixed-header access; every header length and offset uses overflow-safe arithmetic strictly before any dependent byte range or slice is formed (allowing only a bounded read-only parser slice over an already extent-checked subfield after extent checks pass); all physical checks complete before transferring only the verified metadata extent and physical payload length; the five-step admission runs once before the frame reaches its route; and the pre-reserved whole-owner return transfer is kept distinct from physical completion, with no double count.
+* Accept when the review shows both boundaries of the binding's physical checks: all header-length and offset extent arithmetic completes before any dependent byte range or slice is formed (a bounded read-only parser slice over an already extent-checked subfield being permitted after that point), and all physical checks complete before any metadata or payload transfer range is formed.
+| <<req-ssr-binding-physical-checks,Invoking binding runs physical checks before transfer ranges>>
+
+| [[case-bs55]]BS55
+| review
+a|
+* Fixture A3 (see <<case-bs54,BS54>>).
+* Accept when the review shows overflow-safe arithmetic in the binding's physical checks, with the same two boundaries as <<case-bs54,BS54>>: the extent arithmetic is complete and overflow-safe before any dependent byte range or slice is formed, and every physical check, including any check made over the permitted bounded parser slice, is complete before any transfer range is formed.
+| <<req-ssr-binding-physical-checks-no-overflow,Invoking binding uses overflow-free physical check arithmetic>>
+
+| [[case-bs56]]BS56
+| test
+a|
+* Fixture A2 (see <<case-bs53,BS53>>).
+* Checked here: no part reaching the element outside the copy-route exception.
+| <<req-ssr-binding-refused-sample-no-reach,Physically refused samples never reach the element>>
+
+| [[case-bs57]]BS57
+| test
+a|
+* Fixture A2 (see <<case-bs53,BS53>>).
+* Checked here: no part reaching a wire.
+| <<req-ssr-binding-refused-sample-no-reach-wire,Physically refused samples never reach a wire>>
+
+| [[case-bs58]]BS58
+| test
+a|
+* Fixture A2 (see <<case-bs53,BS53>>).
+* Checked here: no part reaching an application.
+| <<req-ssr-binding-refused-sample-no-reach-app,Physically refused samples never reach an application>>
+
+| [[case-bs59]]BS59
+| test
+a|
+* Fixture A2 (see <<case-bs53,BS53>>).
+* Checked here: copy-route physical refusal on acquired bytes keeps the binding's cause.
+| <<req-ssr-binding-copy-route-refusal-cause,Copy-route physical refusal preserves binding refusal cause>>
+
+| [[case-bs60]]BS60
+| test
+a|
+* Fixture A2 (see <<case-bs53,BS53>>).
+* Checked here: copy-route physical refusal on acquired bytes keeps the binding's count.
+| <<req-ssr-binding-copy-route-refusal-count,Copy-route physical refusal preserves binding refusal count>>
+
+| [[case-bs61]]BS61
+| test
+a|
+* Fixture A2 (see <<case-bs53,BS53>>).
+* Checked here: copy-route physical refusal on acquired bytes counted at most once.
+| <<req-ssr-binding-copy-route-refusal-count-once,Copy-route physical refusal is counted at most once>>
+
+| [[case-bs62]]BS62
+| test
+a|
+* Fixture A2 (see <<case-bs53,BS53>>), on a receive route that takes the copy route.
+* Checked here: for A2(a), the pre-acquisition enclosing-extent failure is refused with zero raw-copy acquisition; for A2(b, c), the element acquires the bounded raw copy of control data and metadata, the binding physically checks that same acquired snapshot (without rereading shared memory), and a physical refusal stops metadata decode and payload copy.
+| <<req-ssr-binding-copy-route-physical-checks,Copy-route binding checks acquired control data physically>>
+|===

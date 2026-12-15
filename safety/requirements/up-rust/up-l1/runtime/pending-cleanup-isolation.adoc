@@ -1,0 +1,905 @@
+= uP-L1 transport runtime: Pending cleanup isolation requirements
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Pending cleanup is isolated: while a release waits behind its named dependency, it neither *holds* nor *occupies* any resource that bounded operations, caller sends and receives (with genuine remaining capacity), drops, release submissions, arrival, deadline, expiry and peer-failure accounting, health observation, capacity observation or unrelated owner returns need.
+The element and each binding state this separately for every kind of work, so that each pair can be tested on its own.
+The verification cases for these rules live in the companion pages: xref:pending-cleanup-cases-element-hold.adoc[element hold], xref:pending-cleanup-cases-element-paths.adoc[element paths], xref:pending-cleanup-cases-binding-hold.adoc[binding hold] and xref:pending-cleanup-cases-binding-paths.adoc[binding paths].
+
+Part of xref:README.adoc[uP-L1 transport runtime].
+
+[[sec-cleanup-isolated]]
+== Pending cleanup isolation
+
+Two distinct isolation predicates apply across the same ten runtime resource classes (locks, exclusion sections, lock-backed atomic emulations, shared blocking wake paths, shared blocking report paths, execution contexts, workers, tasks, interrupt contexts, and any other resource needed by the protected operation, sampled in verification tests by a fixture-declared extra resource).
+Each predicate is defined once, in the body of its first item, and every sibling item links that definition:
+
+* *Holding a resource* (<<term-cleanup-hold,defined in the bounded-operation hold item>>) means retaining, across the wait, pause, or stall, an access-denying claim on it: exclusive ownership, a lock guard, a critical-section token, a wake or report path mutex, or a reserved resource handle whose retention leaves the protected operation unable to obtain the access it needs. A shared guard that leaves the protected operation's own access obtainable is not a hold for that operation.
+* *Occupying a resource* (<<term-cleanup-occupy,defined in the bounded-operation occupancy item>>) means executing on, staying pinned to, or consuming the scheduling or dispatch capacity of an execution context, worker, task, interrupt context, shared blocking wake or report path, or the shared execution path through a lock, exclusion section or lock-backed atomic emulation, while waiting, paused, or stalled, so that a ready protected operation is denied running or dispatch on the capacity it requires. The protected unit is the capacity that the protected operation requires: the specific instance or slot where the operation can run only there, or the whole set of interchangeable slots of a shared path where it can run on any of them. Actual stall-caused denial of the ready operation is what violates the rule; consuming one of several interchangeable slots while a slot that the protected operation can use remains available to it is not occupancy.
+
+A retained guard counts as a <<term-cleanup-hold,hold>> only when it denies the protected operation the access it needs under the actual admission policy. <<term-cleanup-occupy,Occupancy>> requires stall-caused denial of execution or dispatch to the ready operation on its bound slot or across its usable interchangeable slots.
+
+NOTE: *Overlap and worked trace.* A shared blocking wake path or lock-backed atomic emulation can fail both predicates at once when a stalled release blocks inside it. In contrast, a stalled cleanup worker that parks while still owning a route mutex violates *hold* isolation even if protected work runs on a separate thread; a stalled cleanup task that holds zero locks yet stays blocked on the sole worker thread needed by protected work violates *occupancy* isolation.
+
+The caller receive and caller send items apply only while the route has genuine remaining capacity, a condition that the next item defines; the other isolation items carry no capacity condition.
+
+[.rule-id]
+~<<def-ssr-cleanup-genuine-remaining-capacity,[def&#126;ssr-cleanup-genuine-remaining-capacity&#126;1]>>~
+
+[[def-ssr-cleanup-genuine-remaining-capacity]]
+[.specitem,oft-sid="def~ssr-cleanup-genuine-remaining-capacity~1",oft-title="Genuine remaining capacity of a route for a caller receive or caller send",oft-tags="SafetyUpRustCore,SafetyBinding"]
+--
+A route has _genuine remaining capacity_ for a caller receive or a caller send when at least one slot or buffer of that route, of the kind that the operation and its direction need under the route's admission and charge rules, is uncharged: charged neither to a live lease, nor to a queued frame, nor to pending cleanup.
+A release whose return is not yet confirmed keeps its charge, so its slot does not count; a free slot of another route, of the other direction or of an incompatible size does not count either.
+Capacity is assessed on the route's own storage, independently of the lock, guard, worker, task or dispatch path whose hold or occupancy is under test.
+Genuine remaining capacity concerns storage only: it supplies no frame to receive, no ready destination for a send and no fairness or timing guarantee, so a caller operation that has capacity but is not otherwise ready waits for that readiness, which is not a wait on cleanup.
+--
+
+*Fixture for genuine remaining capacity (`N = 2`).*
+A route has two slots, S1 and S2, of the kind that the tested direction needs.
+Capacity is sampled on the route's own storage at the instant the caller operation becomes ready (the ready instant of the case procedure).
+For the receive direction, the incoming deliverable frame is held upstream of the route's charged storage at that instant (in the peer, the binding's ingress or the transport medium, none of which is charged to the route), so it does not yet charge S2; it charges a slot only when the receive moves it into the route's storage.
+For the send direction, the ready destination accepts the frame, and the send charges a slot only when it claims one.
+Each row states the slot states at the ready instant.
+
+[cols="2,1,1,1,3",options="header"]
+|===
+| Run | S1 | S2 | Queued frames charged to the route | Expected observation
+
+| (1) Capacity-exhaustion control, send or receive
+| pending cleanup
+| pending cleanup
+| none
+| No genuine remaining capacity. A new caller send fails with ordinary capacity exhaustion, and a receive finds no uncharged slot; this is not an isolation failure, even though no lock or worker is held or occupied.
+
+| (1a) Queued-frame control, receive
+| pending cleanup
+| queued frame
+| one (in S2)
+| No genuine remaining capacity: a queued frame charges S2. Receiving that queued frame is ordinary delivery, not a use of remaining capacity.
+
+| (2r) Passing isolation run, receive
+| pending cleanup (stalled; route mutex dropped before stalling)
+| free (uncharged)
+| none
+| Genuine remaining capacity. The deliverable frame upstream is received into S2, served by an independent available worker, without waiting on the stalled release. The observation states no deadline and no unconditional success.
+
+| (2s) Passing isolation run, send
+| pending cleanup (stalled; route mutex dropped before stalling)
+| free (uncharged)
+| none
+| Genuine remaining capacity. The send claims S2 and reaches the ready destination, served by an independent available worker, without waiting on the stalled release. The observation states no deadline and no unconditional success.
+
+| (3h) Failing hold control, send and receive
+| pending cleanup (stalled while retaining a route mutex that the caller path needs)
+| free (uncharged)
+| none
+| The hold isolation probe fails.
+
+| (3o) Failing occupancy control, send and receive
+| pending cleanup (stalled on the sole worker, holding no lock)
+| free (uncharged)
+| none
+| The occupancy isolation probe fails.
+|===
+
+[cols="2,2,2,2,2",options="header"]
+|===
+| Protected operation family | <<sec-element-hold-isolation,Element hold>> (12) | <<sec-element-occupy-isolation,Element occupancy>> (12) | <<sec-binding-hold-isolation,Binding hold>> (12) | <<sec-binding-occupy-isolation,Binding occupancy>> (12)
+
+| Bounded operations
+| <<req-ssr-cleanup-isolated,Element hold: bounded operations>>
+| <<req-ssr-cleanup-isolated-occupy-bounded-op-element,Element occupancy: bounded operations>>
+| <<req-ssr-cleanup-isolated-hold-bounded-op-binding,Binding hold: bounded operations>>
+| <<req-ssr-cleanup-isolated-occupy-bounded-op-binding,Binding occupancy: bounded operations>>
+
+| Caller receive (with capacity)
+| <<req-ssr-cleanup-isolated-hold-caller-recv-element,Element hold: caller receive with capacity>>
+| <<req-ssr-cleanup-isolated-occupy-caller-recv-element,Element occupancy: caller receive with capacity>>
+| <<req-ssr-cleanup-isolated-hold-caller-recv-binding,Binding hold: caller receive with capacity>>
+| <<req-ssr-cleanup-isolated-occupy-caller-recv-binding,Binding occupancy: caller receive with capacity>>
+
+| Caller send (with capacity)
+| <<req-ssr-cleanup-isolated-hold-caller-send-element,Element hold: caller send with capacity>>
+| <<req-ssr-cleanup-isolated-occupy-caller-send-element,Element occupancy: caller send with capacity>>
+| <<req-ssr-cleanup-isolated-hold-caller-send-binding,Binding hold: caller send with capacity>>
+| <<req-ssr-cleanup-isolated-occupy-caller-send-binding,Binding occupancy: caller send with capacity>>
+
+| Drops
+| <<req-ssr-cleanup-isolated-hold-drop-element,Element hold: drops>>
+| <<req-ssr-cleanup-isolated-occupy-drop-element,Element occupancy: drops>>
+| <<req-ssr-cleanup-isolated-hold-drop-binding,Binding hold: drops>>
+| <<req-ssr-cleanup-isolated-occupy-drop-binding,Binding occupancy: drops>>
+
+| Release submissions
+| <<req-ssr-cleanup-isolated-hold-handoff-element,Element hold: release submissions>>
+| <<req-ssr-cleanup-isolated-occupy-handoff-element,Element occupancy: release submissions>>
+| <<req-ssr-cleanup-isolated-hold-handoff-binding,Binding hold: release submissions>>
+| <<req-ssr-cleanup-isolated-occupy-handoff-binding,Binding occupancy: release submissions>>
+
+| Arrival accounting
+| <<req-ssr-cleanup-isolated-hold-arrival-acct-element,Element hold: arrival accounting>>
+| <<req-ssr-cleanup-isolated-occupy-arrival-acct-element,Element occupancy: arrival accounting>>
+| <<req-ssr-cleanup-isolated-hold-arrival-acct-binding,Binding hold: arrival accounting>>
+| <<req-ssr-cleanup-isolated-occupy-arrival-acct-binding,Binding occupancy: arrival accounting>>
+
+| Deadline accounting
+| <<req-ssr-cleanup-isolated-hold-deadline-acct-element,Element hold: deadline accounting>>
+| <<req-ssr-cleanup-isolated-occupy-deadline-acct-element,Element occupancy: deadline accounting>>
+| <<req-ssr-cleanup-isolated-hold-deadline-acct-binding,Binding hold: deadline accounting>>
+| <<req-ssr-cleanup-isolated-occupy-deadline-acct-binding,Binding occupancy: deadline accounting>>
+
+| Expiry accounting
+| <<req-ssr-cleanup-isolated-hold-expiry-acct-element,Element hold: expiry accounting>>
+| <<req-ssr-cleanup-isolated-occupy-expiry-acct-element,Element occupancy: expiry accounting>>
+| <<req-ssr-cleanup-isolated-hold-expiry-acct-binding,Binding hold: expiry accounting>>
+| <<req-ssr-cleanup-isolated-occupy-expiry-acct-binding,Binding occupancy: expiry accounting>>
+
+| Peer-failure accounting
+| <<req-ssr-cleanup-isolated-hold-peer-failure-acct-element,Element hold: peer-failure accounting>>
+| <<req-ssr-cleanup-isolated-occupy-peer-failure-acct-element,Element occupancy: peer-failure accounting>>
+| <<req-ssr-cleanup-isolated-hold-peer-failure-acct-binding,Binding hold: peer-failure accounting>>
+| <<req-ssr-cleanup-isolated-occupy-peer-failure-acct-binding,Binding occupancy: peer-failure accounting>>
+
+| Health observation
+| <<req-ssr-cleanup-isolated-hold-health-obs-element,Element hold: health observation>>
+| <<req-ssr-cleanup-isolated-occupy-health-obs-element,Element occupancy: health observation>>
+| <<req-ssr-cleanup-isolated-hold-health-obs-binding,Binding hold: health observation>>
+| <<req-ssr-cleanup-isolated-occupy-health-obs-binding,Binding occupancy: health observation>>
+
+| Capacity observation
+| <<req-ssr-cleanup-isolated-hold-capacity-obs-element,Element hold: capacity observation>>
+| <<req-ssr-cleanup-isolated-occupy-capacity-obs-element,Element occupancy: capacity observation>>
+| <<req-ssr-cleanup-isolated-hold-capacity-obs-binding,Binding hold: capacity observation>>
+| <<req-ssr-cleanup-isolated-occupy-capacity-obs-binding,Binding occupancy: capacity observation>>
+
+| Unrelated owner returns (same-dependency exception only; controls: <<pending-cleanup-cases-element-paths.adoc#case-ci131,CI131>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci392,CI392>>)
+| <<req-ssr-cleanup-isolated-hold-unrelated-return-element,Element hold: unrelated returns>>
+| <<req-ssr-cleanup-isolated-occupy-unrelated-return-element,Element occupancy: unrelated returns>>
+| <<req-ssr-cleanup-isolated-hold-unrelated-return-binding,Binding hold: unrelated returns>>
+| <<req-ssr-cleanup-isolated-occupy-unrelated-return-binding,Binding occupancy: unrelated returns>>
+|===
+
+[[sec-scope-ssr-element-cleanup-isolation]]
+=== Element pending-cleanup isolation
+
+[[sec-element-hold-isolation]]
+==== Element hold isolation
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated,[req&#126;ssr-cleanup-isolated&#126;2]>>~
+
+[[req-ssr-cleanup-isolated]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated~2",oft-title="The element never lets pending cleanup hold any resource needed for bounded operations",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup [[term-cleanup-hold]]hold (by retaining across the wait or stall an access-denying claim: exclusive ownership, a guard, a critical-section token, or a reserved handle whose retention leaves the protected operation unable to obtain the access it needs) a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a bounded operation.
+
+Neither a separate thread, a short critical section, nor merely placing a blocking destructor in a timer interrupt service routine or in another execution context is by itself this isolation.
+
+The access test is made for the protected operation: a retained guard holds the resource when the protected operation, made ready, cannot obtain the access it needs because of that guard, whether directly (an exclusive or write guard, or a shared guard where the protected operation needs exclusive access) or through the lock's admission policy (for example, a writer-preferring lock whose queued writer blocks a new reader while the stalled release keeps its read guard).
+A shared read guard that is compatible with the protected operation's own shared access, under the lock's actual admission policy, does not hold the resource for that operation.
+
+What a survivor's operations, accounting, health reports and other owners' returns may wait for after a peer's failure is stated in xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-release-no-peer-wait[peer-failure resource release never waits for peers], xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-survivors-not-waiting[survivor operations and reporting never await failure cleanup] and xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-owners-not-waiting[other owners await cleanup only on shared dependencies].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci1,CI1>>, <<pending-cleanup-cases-element-hold.adoc#case-ci2,CI2>>, <<pending-cleanup-cases-element-hold.adoc#case-ci3,CI3>>, <<pending-cleanup-cases-element-hold.adoc#case-ci4,CI4>>, <<pending-cleanup-cases-element-hold.adoc#case-ci5,CI5>>, <<pending-cleanup-cases-element-hold.adoc#case-ci6,CI6>>, <<pending-cleanup-cases-element-hold.adoc#case-ci7,CI7>>, <<pending-cleanup-cases-element-hold.adoc#case-ci8,CI8>>, <<pending-cleanup-cases-element-hold.adoc#case-ci9,CI9>>, <<pending-cleanup-cases-element-hold.adoc#case-ci10,CI10>>, <<pending-cleanup-cases-element-hold.adoc#case-ci11,CI11>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-caller-recv-element,[req&#126;ssr-cleanup-isolated-hold-caller-recv-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-caller-recv-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-caller-recv-element~1",oft-title="The element never lets pending cleanup hold any resource needed for a caller receive with genuine remaining capacity",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a caller receive with <<def-ssr-cleanup-genuine-remaining-capacity,genuine remaining capacity>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci12,CI12>>, <<pending-cleanup-cases-element-hold.adoc#case-ci13,CI13>>, <<pending-cleanup-cases-element-hold.adoc#case-ci14,CI14>>, <<pending-cleanup-cases-element-hold.adoc#case-ci15,CI15>>, <<pending-cleanup-cases-element-hold.adoc#case-ci16,CI16>>, <<pending-cleanup-cases-element-hold.adoc#case-ci17,CI17>>, <<pending-cleanup-cases-element-hold.adoc#case-ci18,CI18>>, <<pending-cleanup-cases-element-hold.adoc#case-ci19,CI19>>, <<pending-cleanup-cases-element-hold.adoc#case-ci20,CI20>>, <<pending-cleanup-cases-element-hold.adoc#case-ci21,CI21>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-caller-send-element,[req&#126;ssr-cleanup-isolated-hold-caller-send-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-caller-send-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-caller-send-element~1",oft-title="The element never lets pending cleanup hold any resource needed for a caller send with genuine remaining capacity",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a caller send with <<def-ssr-cleanup-genuine-remaining-capacity,genuine remaining capacity>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci22,CI22>>, <<pending-cleanup-cases-element-hold.adoc#case-ci23,CI23>>, <<pending-cleanup-cases-element-hold.adoc#case-ci24,CI24>>, <<pending-cleanup-cases-element-hold.adoc#case-ci25,CI25>>, <<pending-cleanup-cases-element-hold.adoc#case-ci26,CI26>>, <<pending-cleanup-cases-element-hold.adoc#case-ci27,CI27>>, <<pending-cleanup-cases-element-hold.adoc#case-ci28,CI28>>, <<pending-cleanup-cases-element-hold.adoc#case-ci29,CI29>>, <<pending-cleanup-cases-element-hold.adoc#case-ci30,CI30>>, <<pending-cleanup-cases-element-hold.adoc#case-ci31,CI31>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-drop-element,[req&#126;ssr-cleanup-isolated-hold-drop-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-drop-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-drop-element~1",oft-title="The element never lets pending cleanup hold any resource needed for drops",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a drop.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci32,CI32>>, <<pending-cleanup-cases-element-hold.adoc#case-ci33,CI33>>, <<pending-cleanup-cases-element-hold.adoc#case-ci34,CI34>>, <<pending-cleanup-cases-element-hold.adoc#case-ci35,CI35>>, <<pending-cleanup-cases-element-hold.adoc#case-ci36,CI36>>, <<pending-cleanup-cases-element-hold.adoc#case-ci37,CI37>>, <<pending-cleanup-cases-element-hold.adoc#case-ci38,CI38>>, <<pending-cleanup-cases-element-hold.adoc#case-ci39,CI39>>, <<pending-cleanup-cases-element-hold.adoc#case-ci40,CI40>>, <<pending-cleanup-cases-element-hold.adoc#case-ci41,CI41>>, <<pending-cleanup-cases-element-hold.adoc#case-ci42,CI42>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-handoff-element,[req&#126;ssr-cleanup-isolated-hold-handoff-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-handoff-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-handoff-element~1",oft-title="The element never lets pending cleanup hold any resource needed for release submissions",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a release submission.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci43,CI43>>, <<pending-cleanup-cases-element-hold.adoc#case-ci44,CI44>>, <<pending-cleanup-cases-element-hold.adoc#case-ci45,CI45>>, <<pending-cleanup-cases-element-hold.adoc#case-ci46,CI46>>, <<pending-cleanup-cases-element-hold.adoc#case-ci47,CI47>>, <<pending-cleanup-cases-element-hold.adoc#case-ci48,CI48>>, <<pending-cleanup-cases-element-hold.adoc#case-ci49,CI49>>, <<pending-cleanup-cases-element-hold.adoc#case-ci50,CI50>>, <<pending-cleanup-cases-element-hold.adoc#case-ci51,CI51>>, <<pending-cleanup-cases-element-hold.adoc#case-ci52,CI52>>, <<pending-cleanup-cases-element-hold.adoc#case-ci53,CI53>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-arrival-acct-element,[req&#126;ssr-cleanup-isolated-hold-arrival-acct-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-arrival-acct-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-arrival-acct-element~1",oft-title="The element never lets pending cleanup hold any resource needed for arrival accounting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for arrival accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci54,CI54>>, <<pending-cleanup-cases-element-hold.adoc#case-ci55,CI55>>, <<pending-cleanup-cases-element-hold.adoc#case-ci56,CI56>>, <<pending-cleanup-cases-element-hold.adoc#case-ci57,CI57>>, <<pending-cleanup-cases-element-hold.adoc#case-ci58,CI58>>, <<pending-cleanup-cases-element-hold.adoc#case-ci59,CI59>>, <<pending-cleanup-cases-element-hold.adoc#case-ci60,CI60>>, <<pending-cleanup-cases-element-hold.adoc#case-ci61,CI61>>, <<pending-cleanup-cases-element-hold.adoc#case-ci62,CI62>>, <<pending-cleanup-cases-element-hold.adoc#case-ci63,CI63>>, <<pending-cleanup-cases-element-hold.adoc#case-ci64,CI64>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-deadline-acct-element,[req&#126;ssr-cleanup-isolated-hold-deadline-acct-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-deadline-acct-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-deadline-acct-element~1",oft-title="The element never lets pending cleanup hold any resource needed for deadline accounting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for deadline accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci65,CI65>>, <<pending-cleanup-cases-element-hold.adoc#case-ci66,CI66>>, <<pending-cleanup-cases-element-hold.adoc#case-ci67,CI67>>, <<pending-cleanup-cases-element-hold.adoc#case-ci68,CI68>>, <<pending-cleanup-cases-element-hold.adoc#case-ci69,CI69>>, <<pending-cleanup-cases-element-hold.adoc#case-ci70,CI70>>, <<pending-cleanup-cases-element-hold.adoc#case-ci71,CI71>>, <<pending-cleanup-cases-element-hold.adoc#case-ci72,CI72>>, <<pending-cleanup-cases-element-hold.adoc#case-ci73,CI73>>, <<pending-cleanup-cases-element-hold.adoc#case-ci74,CI74>>, <<pending-cleanup-cases-element-hold.adoc#case-ci75,CI75>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-expiry-acct-element,[req&#126;ssr-cleanup-isolated-hold-expiry-acct-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-expiry-acct-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-expiry-acct-element~1",oft-title="The element never lets pending cleanup hold any resource needed for expiry accounting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for expiry accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci76,CI76>>, <<pending-cleanup-cases-element-hold.adoc#case-ci77,CI77>>, <<pending-cleanup-cases-element-hold.adoc#case-ci78,CI78>>, <<pending-cleanup-cases-element-hold.adoc#case-ci79,CI79>>, <<pending-cleanup-cases-element-hold.adoc#case-ci80,CI80>>, <<pending-cleanup-cases-element-hold.adoc#case-ci81,CI81>>, <<pending-cleanup-cases-element-hold.adoc#case-ci82,CI82>>, <<pending-cleanup-cases-element-hold.adoc#case-ci83,CI83>>, <<pending-cleanup-cases-element-hold.adoc#case-ci84,CI84>>, <<pending-cleanup-cases-element-hold.adoc#case-ci85,CI85>>, <<pending-cleanup-cases-element-hold.adoc#case-ci86,CI86>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-peer-failure-acct-element,[req&#126;ssr-cleanup-isolated-hold-peer-failure-acct-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-peer-failure-acct-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-peer-failure-acct-element~1",oft-title="The element never lets pending cleanup hold any resource needed for peer-failure accounting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for peer-failure accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci87,CI87>>, <<pending-cleanup-cases-element-hold.adoc#case-ci88,CI88>>, <<pending-cleanup-cases-element-hold.adoc#case-ci89,CI89>>, <<pending-cleanup-cases-element-hold.adoc#case-ci90,CI90>>, <<pending-cleanup-cases-element-hold.adoc#case-ci91,CI91>>, <<pending-cleanup-cases-element-hold.adoc#case-ci92,CI92>>, <<pending-cleanup-cases-element-hold.adoc#case-ci93,CI93>>, <<pending-cleanup-cases-element-hold.adoc#case-ci94,CI94>>, <<pending-cleanup-cases-element-hold.adoc#case-ci95,CI95>>, <<pending-cleanup-cases-element-hold.adoc#case-ci96,CI96>>, <<pending-cleanup-cases-element-hold.adoc#case-ci97,CI97>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-health-obs-element,[req&#126;ssr-cleanup-isolated-hold-health-obs-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-health-obs-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-health-obs-element~1",oft-title="The element never lets pending cleanup hold any resource needed for health observation",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for health observation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci98,CI98>>, <<pending-cleanup-cases-element-hold.adoc#case-ci99,CI99>>, <<pending-cleanup-cases-element-hold.adoc#case-ci100,CI100>>, <<pending-cleanup-cases-element-hold.adoc#case-ci101,CI101>>, <<pending-cleanup-cases-element-hold.adoc#case-ci102,CI102>>, <<pending-cleanup-cases-element-hold.adoc#case-ci103,CI103>>, <<pending-cleanup-cases-element-hold.adoc#case-ci104,CI104>>, <<pending-cleanup-cases-element-hold.adoc#case-ci105,CI105>>, <<pending-cleanup-cases-element-hold.adoc#case-ci106,CI106>>, <<pending-cleanup-cases-element-hold.adoc#case-ci107,CI107>>, <<pending-cleanup-cases-element-hold.adoc#case-ci108,CI108>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-capacity-obs-element,[req&#126;ssr-cleanup-isolated-hold-capacity-obs-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-capacity-obs-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-capacity-obs-element~1",oft-title="The element never lets pending cleanup hold any resource needed for capacity observation",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for capacity observation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci109,CI109>>, <<pending-cleanup-cases-element-hold.adoc#case-ci110,CI110>>, <<pending-cleanup-cases-element-hold.adoc#case-ci111,CI111>>, <<pending-cleanup-cases-element-hold.adoc#case-ci112,CI112>>, <<pending-cleanup-cases-element-hold.adoc#case-ci113,CI113>>, <<pending-cleanup-cases-element-hold.adoc#case-ci114,CI114>>, <<pending-cleanup-cases-element-hold.adoc#case-ci115,CI115>>, <<pending-cleanup-cases-element-hold.adoc#case-ci116,CI116>>, <<pending-cleanup-cases-element-hold.adoc#case-ci117,CI117>>, <<pending-cleanup-cases-element-hold.adoc#case-ci118,CI118>>, <<pending-cleanup-cases-element-hold.adoc#case-ci119,CI119>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-unrelated-return-element,[req&#126;ssr-cleanup-isolated-hold-unrelated-return-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-unrelated-return-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-unrelated-return-element~1",oft-title="The element never lets pending cleanup hold any resource needed for unrelated owner returns",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for the return of any owner whose release does not itself need the dependency that the stalled release waits for.
+The exception reaches only an owner whose own release needs the same dependency, the one that the stalled release's policy names.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-hold.adoc#case-ci120,CI120>>, <<pending-cleanup-cases-element-hold.adoc#case-ci121,CI121>>, <<pending-cleanup-cases-element-hold.adoc#case-ci122,CI122>>, <<pending-cleanup-cases-element-hold.adoc#case-ci123,CI123>>, <<pending-cleanup-cases-element-hold.adoc#case-ci124,CI124>>, <<pending-cleanup-cases-element-hold.adoc#case-ci125,CI125>>, <<pending-cleanup-cases-element-hold.adoc#case-ci126,CI126>>, <<pending-cleanup-cases-element-hold.adoc#case-ci127,CI127>>, <<pending-cleanup-cases-element-hold.adoc#case-ci128,CI128>>, <<pending-cleanup-cases-element-hold.adoc#case-ci129,CI129>>, <<pending-cleanup-cases-element-hold.adoc#case-ci130,CI130>>, <<pending-cleanup-cases-element-paths.adoc#case-ci131,CI131>>)
+
+[[sec-element-occupy-isolation]]
+==== Element occupancy isolation
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-bounded-op-element,[req&#126;ssr-cleanup-isolated-occupy-bounded-op-element&#126;3]>>~
+
+[[req-ssr-cleanup-isolated-occupy-bounded-op-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-bounded-op-element~3",oft-title="The element never lets pending cleanup occupy any resource needed for bounded operations",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup [[term-cleanup-occupy]]occupy (by executing on, staying pinned to, or consuming the scheduling or dispatch capacity of) an execution context, a worker, a task, an interrupt context, a shared blocking wake or report path, the shared execution path through a lock, an exclusion section or a lock-backed atomic emulation, or any other resource that the element or binding needs for a bounded operation.
+For a lock, an exclusion section or a lock-backed atomic emulation, occupying it means remaining parked in or executing on its shared execution path so that the dispatch capacity of that path which the protected operation requires is consumed. A retained guard is a <<term-cleanup-hold,hold>> only when it denies the protected operation the access it needs under the actual admission policy.
+The protected unit is the capacity that the protected operation requires: the specific execution context, worker, task, interrupt context or slot where the protected operation can run or be dispatched only there, or the whole set of interchangeable slots of a shared path where it can run or be dispatched on any of them.
+Pending cleanup occupies that unit when, taken together across every stalled release, it consumes the unit so that the protected operation, once ready, is denied running or dispatch on it; actual stall-caused denial of the ready operation is the violation.
+Consuming one of several interchangeable slots while another slot of the set remains available to the ready protected operation is not occupancy; consuming the slot to which the protected operation is bound, or the last available slot of the set, is.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci132,CI132>>, <<pending-cleanup-cases-element-paths.adoc#case-ci133,CI133>>, <<pending-cleanup-cases-element-paths.adoc#case-ci134,CI134>>, <<pending-cleanup-cases-element-paths.adoc#case-ci135,CI135>>, <<pending-cleanup-cases-element-paths.adoc#case-ci136,CI136>>, <<pending-cleanup-cases-element-paths.adoc#case-ci137,CI137>>, <<pending-cleanup-cases-element-paths.adoc#case-ci138,CI138>>, <<pending-cleanup-cases-element-paths.adoc#case-ci139,CI139>>, <<pending-cleanup-cases-element-paths.adoc#case-ci140,CI140>>, <<pending-cleanup-cases-element-paths.adoc#case-ci141,CI141>>, <<pending-cleanup-cases-element-paths.adoc#case-ci142,CI142>>)
+
+NOTE: *Two-slot counterexample for occupancy.* A shared dispatch path has two interchangeable worker slots, W1 and W2, and a ready protected operation can be dispatched on either. (1) A stalled release pins W1 while W2 stays available: the protected operation is dispatched on W2 and no stall-caused denial occurs, so the run is not an occupancy violation. (2) A second stalled release pins W2 as well, or the protected operation is bound to W1 only: the ready operation is denied dispatch because of the stalls, which violates the rule even if it later runs within its bound. The verdict is judged over the interval of the case procedure in xref:pending-cleanup-cases-binding-paths.adoc#binding-paths-procedure[the occupancy probe procedure].
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-caller-recv-element,[req&#126;ssr-cleanup-isolated-occupy-caller-recv-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-caller-recv-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-caller-recv-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for a caller receive with genuine remaining capacity",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a caller receive with <<def-ssr-cleanup-genuine-remaining-capacity,genuine remaining capacity>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci143,CI143>>, <<pending-cleanup-cases-element-paths.adoc#case-ci144,CI144>>, <<pending-cleanup-cases-element-paths.adoc#case-ci145,CI145>>, <<pending-cleanup-cases-element-paths.adoc#case-ci146,CI146>>, <<pending-cleanup-cases-element-paths.adoc#case-ci147,CI147>>, <<pending-cleanup-cases-element-paths.adoc#case-ci148,CI148>>, <<pending-cleanup-cases-element-paths.adoc#case-ci149,CI149>>, <<pending-cleanup-cases-element-paths.adoc#case-ci150,CI150>>, <<pending-cleanup-cases-element-paths.adoc#case-ci151,CI151>>, <<pending-cleanup-cases-element-paths.adoc#case-ci152,CI152>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-caller-send-element,[req&#126;ssr-cleanup-isolated-occupy-caller-send-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-caller-send-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-caller-send-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for a caller send with genuine remaining capacity",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a caller send with <<def-ssr-cleanup-genuine-remaining-capacity,genuine remaining capacity>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci153,CI153>>, <<pending-cleanup-cases-element-paths.adoc#case-ci154,CI154>>, <<pending-cleanup-cases-element-paths.adoc#case-ci155,CI155>>, <<pending-cleanup-cases-element-paths.adoc#case-ci156,CI156>>, <<pending-cleanup-cases-element-paths.adoc#case-ci157,CI157>>, <<pending-cleanup-cases-element-paths.adoc#case-ci158,CI158>>, <<pending-cleanup-cases-element-paths.adoc#case-ci159,CI159>>, <<pending-cleanup-cases-element-paths.adoc#case-ci160,CI160>>, <<pending-cleanup-cases-element-paths.adoc#case-ci161,CI161>>, <<pending-cleanup-cases-element-paths.adoc#case-ci162,CI162>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-drop-element,[req&#126;ssr-cleanup-isolated-occupy-drop-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-drop-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-drop-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for drops",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a drop.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci163,CI163>>, <<pending-cleanup-cases-element-paths.adoc#case-ci164,CI164>>, <<pending-cleanup-cases-element-paths.adoc#case-ci165,CI165>>, <<pending-cleanup-cases-element-paths.adoc#case-ci166,CI166>>, <<pending-cleanup-cases-element-paths.adoc#case-ci167,CI167>>, <<pending-cleanup-cases-element-paths.adoc#case-ci168,CI168>>, <<pending-cleanup-cases-element-paths.adoc#case-ci169,CI169>>, <<pending-cleanup-cases-element-paths.adoc#case-ci170,CI170>>, <<pending-cleanup-cases-element-paths.adoc#case-ci171,CI171>>, <<pending-cleanup-cases-element-paths.adoc#case-ci172,CI172>>, <<pending-cleanup-cases-element-paths.adoc#case-ci173,CI173>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-handoff-element,[req&#126;ssr-cleanup-isolated-occupy-handoff-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-handoff-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-handoff-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for release submissions",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a release submission.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci174,CI174>>, <<pending-cleanup-cases-element-paths.adoc#case-ci175,CI175>>, <<pending-cleanup-cases-element-paths.adoc#case-ci176,CI176>>, <<pending-cleanup-cases-element-paths.adoc#case-ci177,CI177>>, <<pending-cleanup-cases-element-paths.adoc#case-ci178,CI178>>, <<pending-cleanup-cases-element-paths.adoc#case-ci179,CI179>>, <<pending-cleanup-cases-element-paths.adoc#case-ci180,CI180>>, <<pending-cleanup-cases-element-paths.adoc#case-ci181,CI181>>, <<pending-cleanup-cases-element-paths.adoc#case-ci182,CI182>>, <<pending-cleanup-cases-element-paths.adoc#case-ci183,CI183>>, <<pending-cleanup-cases-element-paths.adoc#case-ci184,CI184>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-arrival-acct-element,[req&#126;ssr-cleanup-isolated-occupy-arrival-acct-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-arrival-acct-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-arrival-acct-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for arrival accounting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for arrival accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci185,CI185>>, <<pending-cleanup-cases-element-paths.adoc#case-ci186,CI186>>, <<pending-cleanup-cases-element-paths.adoc#case-ci187,CI187>>, <<pending-cleanup-cases-element-paths.adoc#case-ci188,CI188>>, <<pending-cleanup-cases-element-paths.adoc#case-ci189,CI189>>, <<pending-cleanup-cases-element-paths.adoc#case-ci190,CI190>>, <<pending-cleanup-cases-element-paths.adoc#case-ci191,CI191>>, <<pending-cleanup-cases-element-paths.adoc#case-ci192,CI192>>, <<pending-cleanup-cases-element-paths.adoc#case-ci193,CI193>>, <<pending-cleanup-cases-element-paths.adoc#case-ci194,CI194>>, <<pending-cleanup-cases-element-paths.adoc#case-ci195,CI195>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-deadline-acct-element,[req&#126;ssr-cleanup-isolated-occupy-deadline-acct-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-deadline-acct-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-deadline-acct-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for deadline accounting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for deadline accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci196,CI196>>, <<pending-cleanup-cases-element-paths.adoc#case-ci197,CI197>>, <<pending-cleanup-cases-element-paths.adoc#case-ci198,CI198>>, <<pending-cleanup-cases-element-paths.adoc#case-ci199,CI199>>, <<pending-cleanup-cases-element-paths.adoc#case-ci200,CI200>>, <<pending-cleanup-cases-element-paths.adoc#case-ci201,CI201>>, <<pending-cleanup-cases-element-paths.adoc#case-ci202,CI202>>, <<pending-cleanup-cases-element-paths.adoc#case-ci203,CI203>>, <<pending-cleanup-cases-element-paths.adoc#case-ci204,CI204>>, <<pending-cleanup-cases-element-paths.adoc#case-ci205,CI205>>, <<pending-cleanup-cases-element-paths.adoc#case-ci206,CI206>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-expiry-acct-element,[req&#126;ssr-cleanup-isolated-occupy-expiry-acct-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-expiry-acct-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-expiry-acct-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for expiry accounting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for expiry accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci207,CI207>>, <<pending-cleanup-cases-element-paths.adoc#case-ci208,CI208>>, <<pending-cleanup-cases-element-paths.adoc#case-ci209,CI209>>, <<pending-cleanup-cases-element-paths.adoc#case-ci210,CI210>>, <<pending-cleanup-cases-element-paths.adoc#case-ci211,CI211>>, <<pending-cleanup-cases-element-paths.adoc#case-ci212,CI212>>, <<pending-cleanup-cases-element-paths.adoc#case-ci213,CI213>>, <<pending-cleanup-cases-element-paths.adoc#case-ci214,CI214>>, <<pending-cleanup-cases-element-paths.adoc#case-ci215,CI215>>, <<pending-cleanup-cases-element-paths.adoc#case-ci216,CI216>>, <<pending-cleanup-cases-element-paths.adoc#case-ci217,CI217>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-peer-failure-acct-element,[req&#126;ssr-cleanup-isolated-occupy-peer-failure-acct-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-peer-failure-acct-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-peer-failure-acct-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for peer-failure accounting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for peer-failure accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci218,CI218>>, <<pending-cleanup-cases-element-paths.adoc#case-ci219,CI219>>, <<pending-cleanup-cases-element-paths.adoc#case-ci220,CI220>>, <<pending-cleanup-cases-element-paths.adoc#case-ci221,CI221>>, <<pending-cleanup-cases-element-paths.adoc#case-ci222,CI222>>, <<pending-cleanup-cases-element-paths.adoc#case-ci223,CI223>>, <<pending-cleanup-cases-element-paths.adoc#case-ci224,CI224>>, <<pending-cleanup-cases-element-paths.adoc#case-ci225,CI225>>, <<pending-cleanup-cases-element-paths.adoc#case-ci226,CI226>>, <<pending-cleanup-cases-element-paths.adoc#case-ci227,CI227>>, <<pending-cleanup-cases-element-paths.adoc#case-ci228,CI228>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-health-obs-element,[req&#126;ssr-cleanup-isolated-occupy-health-obs-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-health-obs-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-health-obs-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for health observation",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for health observation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci229,CI229>>, <<pending-cleanup-cases-element-paths.adoc#case-ci230,CI230>>, <<pending-cleanup-cases-element-paths.adoc#case-ci231,CI231>>, <<pending-cleanup-cases-element-paths.adoc#case-ci232,CI232>>, <<pending-cleanup-cases-element-paths.adoc#case-ci233,CI233>>, <<pending-cleanup-cases-element-paths.adoc#case-ci234,CI234>>, <<pending-cleanup-cases-element-paths.adoc#case-ci235,CI235>>, <<pending-cleanup-cases-element-paths.adoc#case-ci236,CI236>>, <<pending-cleanup-cases-element-paths.adoc#case-ci237,CI237>>, <<pending-cleanup-cases-element-paths.adoc#case-ci238,CI238>>, <<pending-cleanup-cases-element-paths.adoc#case-ci239,CI239>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-capacity-obs-element,[req&#126;ssr-cleanup-isolated-occupy-capacity-obs-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-capacity-obs-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-capacity-obs-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for capacity observation",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for capacity observation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci240,CI240>>, <<pending-cleanup-cases-element-paths.adoc#case-ci241,CI241>>, <<pending-cleanup-cases-element-paths.adoc#case-ci242,CI242>>, <<pending-cleanup-cases-element-paths.adoc#case-ci243,CI243>>, <<pending-cleanup-cases-element-paths.adoc#case-ci244,CI244>>, <<pending-cleanup-cases-element-paths.adoc#case-ci245,CI245>>, <<pending-cleanup-cases-element-paths.adoc#case-ci246,CI246>>, <<pending-cleanup-cases-element-paths.adoc#case-ci247,CI247>>, <<pending-cleanup-cases-element-paths.adoc#case-ci248,CI248>>, <<pending-cleanup-cases-element-paths.adoc#case-ci249,CI249>>, <<pending-cleanup-cases-element-paths.adoc#case-ci250,CI250>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-unrelated-return-element,[req&#126;ssr-cleanup-isolated-occupy-unrelated-return-element&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-unrelated-return-element]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-unrelated-return-element~1",oft-title="The element never lets pending cleanup occupy any resource needed for unrelated owner returns",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+This item binds the element for every release service and all pending cleanup, a binding's deferred return included.
+While pending cleanup waits, pauses or never completes, the element *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for the return of any owner whose release does not itself need the dependency that the stalled release waits for.
+The exception reaches only an owner whose own release needs the same dependency, the one that the stalled release's policy names.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<pending-cleanup-cases-element-paths.adoc#case-ci251,CI251>>, <<pending-cleanup-cases-element-paths.adoc#case-ci252,CI252>>, <<pending-cleanup-cases-element-paths.adoc#case-ci253,CI253>>, <<pending-cleanup-cases-element-paths.adoc#case-ci254,CI254>>, <<pending-cleanup-cases-element-paths.adoc#case-ci255,CI255>>, <<pending-cleanup-cases-element-paths.adoc#case-ci256,CI256>>, <<pending-cleanup-cases-element-paths.adoc#case-ci257,CI257>>, <<pending-cleanup-cases-element-paths.adoc#case-ci258,CI258>>, <<pending-cleanup-cases-element-paths.adoc#case-ci259,CI259>>, <<pending-cleanup-cases-element-paths.adoc#case-ci260,CI260>>, <<pending-cleanup-cases-element-paths.adoc#case-ci261,CI261>>, <<pending-cleanup-cases-element-paths.adoc#case-ci131,CI131>>)
+
+[[sec-scope-ssr-binding-deferred-return-isolation]]
+=== Binding deferred-return isolation
+
+[[sec-binding-hold-isolation]]
+==== Binding hold isolation
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-bounded-op-binding,[req&#126;ssr-cleanup-isolated-hold-bounded-op-binding&#126;2]>>~
+
+[[req-ssr-cleanup-isolated-hold-bounded-op-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-bounded-op-binding~2",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for bounded operations",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> (by retaining across the wait or stall an access-denying claim, as <<term-cleanup-hold,hold>> defines, so that a shared guard compatible with the protected operation's own access under the lock's actual admission policy is not a hold) a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a bounded operation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci262,CI262>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci263,CI263>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci264,CI264>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci265,CI265>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci266,CI266>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci267,CI267>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci268,CI268>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci269,CI269>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci270,CI270>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci271,CI271>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci272,CI272>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-caller-recv-binding,[req&#126;ssr-cleanup-isolated-hold-caller-recv-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-caller-recv-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-caller-recv-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for a caller receive with genuine remaining capacity",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a caller receive with <<def-ssr-cleanup-genuine-remaining-capacity,genuine remaining capacity>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci273,CI273>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci274,CI274>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci275,CI275>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci276,CI276>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci277,CI277>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci278,CI278>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci279,CI279>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci280,CI280>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci281,CI281>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci282,CI282>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-caller-send-binding,[req&#126;ssr-cleanup-isolated-hold-caller-send-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-caller-send-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-caller-send-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for a caller send with genuine remaining capacity",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a caller send with <<def-ssr-cleanup-genuine-remaining-capacity,genuine remaining capacity>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci283,CI283>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci284,CI284>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci285,CI285>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci286,CI286>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci287,CI287>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci288,CI288>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci289,CI289>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci290,CI290>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci291,CI291>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci292,CI292>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-drop-binding,[req&#126;ssr-cleanup-isolated-hold-drop-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-drop-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-drop-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for drops",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a drop.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci293,CI293>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci294,CI294>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci295,CI295>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci296,CI296>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci297,CI297>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci298,CI298>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci299,CI299>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci300,CI300>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci301,CI301>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci302,CI302>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci303,CI303>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-handoff-binding,[req&#126;ssr-cleanup-isolated-hold-handoff-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-handoff-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-handoff-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for release submissions",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a release submission.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci304,CI304>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci305,CI305>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci306,CI306>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci307,CI307>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci308,CI308>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci309,CI309>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci310,CI310>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci311,CI311>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci312,CI312>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci313,CI313>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci314,CI314>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-arrival-acct-binding,[req&#126;ssr-cleanup-isolated-hold-arrival-acct-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-arrival-acct-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-arrival-acct-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for arrival accounting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for arrival accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci315,CI315>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci316,CI316>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci317,CI317>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci318,CI318>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci319,CI319>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci320,CI320>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci321,CI321>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci322,CI322>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci323,CI323>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci324,CI324>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci325,CI325>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-deadline-acct-binding,[req&#126;ssr-cleanup-isolated-hold-deadline-acct-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-deadline-acct-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-deadline-acct-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for deadline accounting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for deadline accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci326,CI326>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci327,CI327>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci328,CI328>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci329,CI329>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci330,CI330>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci331,CI331>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci332,CI332>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci333,CI333>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci334,CI334>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci335,CI335>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci336,CI336>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-expiry-acct-binding,[req&#126;ssr-cleanup-isolated-hold-expiry-acct-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-expiry-acct-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-expiry-acct-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for expiry accounting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for expiry accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci337,CI337>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci338,CI338>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci339,CI339>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci340,CI340>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci341,CI341>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci342,CI342>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci343,CI343>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci344,CI344>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci345,CI345>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci346,CI346>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci347,CI347>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-peer-failure-acct-binding,[req&#126;ssr-cleanup-isolated-hold-peer-failure-acct-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-peer-failure-acct-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-peer-failure-acct-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for peer-failure accounting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for peer-failure accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci348,CI348>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci349,CI349>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci350,CI350>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci351,CI351>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci352,CI352>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci353,CI353>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci354,CI354>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci355,CI355>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci356,CI356>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci357,CI357>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci358,CI358>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-health-obs-binding,[req&#126;ssr-cleanup-isolated-hold-health-obs-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-health-obs-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-health-obs-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for health observation",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for health observation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci359,CI359>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci360,CI360>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci361,CI361>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci362,CI362>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci363,CI363>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci364,CI364>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci365,CI365>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci366,CI366>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci367,CI367>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci368,CI368>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci369,CI369>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-capacity-obs-binding,[req&#126;ssr-cleanup-isolated-hold-capacity-obs-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-capacity-obs-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-capacity-obs-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for capacity observation",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for capacity observation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci370,CI370>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci371,CI371>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci372,CI372>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci373,CI373>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci374,CI374>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci375,CI375>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci376,CI376>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci377,CI377>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci378,CI378>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci379,CI379>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci380,CI380>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-hold-unrelated-return-binding,[req&#126;ssr-cleanup-isolated-hold-unrelated-return-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-hold-unrelated-return-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-hold-unrelated-return-binding~1",oft-title="Each binding never lets deferred-return pending cleanup hold any resource needed for unrelated owner returns",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-hold,hold>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for the return of any owner whose release does not itself need the dependency that the stalled release waits for.
+The exception reaches only an owner whose own release needs the same dependency, the one that the stalled release's policy names.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-hold.adoc#case-ci381,CI381>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci382,CI382>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci383,CI383>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci384,CI384>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci385,CI385>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci386,CI386>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci387,CI387>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci388,CI388>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci389,CI389>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci390,CI390>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci391,CI391>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci392,CI392>>)
+
+[[sec-binding-occupy-isolation]]
+==== Binding occupancy isolation
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-bounded-op-binding,[req&#126;ssr-cleanup-isolated-occupy-bounded-op-binding&#126;3]>>~
+
+[[req-ssr-cleanup-isolated-occupy-bounded-op-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-bounded-op-binding~3",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for bounded operations",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> (by executing on, staying pinned to, or consuming the scheduling or dispatch capacity of) an execution context, a worker, a task, an interrupt context, a shared blocking wake or report path, the shared execution path through a lock, an exclusion section or a lock-backed atomic emulation, or any other resource that the element or binding needs for a bounded operation.
+For a lock, an exclusion section or a lock-backed atomic emulation, occupying it means remaining parked in or executing on its shared execution path so that the dispatch capacity of that path which the protected operation requires is consumed. A retained guard is a <<term-cleanup-hold,hold>> only when it denies the protected operation the access it needs under the actual admission policy.
+The protected unit, the denial criterion and the treatment of interchangeable slots are those of <<term-cleanup-occupy,occupy>>: consuming one of several interchangeable slots while another remains available to the ready protected operation is not occupancy, and actual stall-caused denial of the ready operation is the violation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci393,CI393>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci394,CI394>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci395,CI395>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci396,CI396>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci397,CI397>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci398,CI398>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci399,CI399>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci400,CI400>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci401,CI401>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci402,CI402>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci403,CI403>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-caller-recv-binding,[req&#126;ssr-cleanup-isolated-occupy-caller-recv-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-caller-recv-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-caller-recv-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for a caller receive with genuine remaining capacity",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a caller receive with <<def-ssr-cleanup-genuine-remaining-capacity,genuine remaining capacity>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci404,CI404>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci405,CI405>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci406,CI406>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci407,CI407>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci408,CI408>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci409,CI409>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci410,CI410>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci411,CI411>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci412,CI412>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci413,CI413>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-caller-send-binding,[req&#126;ssr-cleanup-isolated-occupy-caller-send-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-caller-send-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-caller-send-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for a caller send with genuine remaining capacity",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a caller send with <<def-ssr-cleanup-genuine-remaining-capacity,genuine remaining capacity>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci414,CI414>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci415,CI415>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci416,CI416>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci417,CI417>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci418,CI418>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci419,CI419>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci420,CI420>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci421,CI421>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci422,CI422>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci423,CI423>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-drop-binding,[req&#126;ssr-cleanup-isolated-occupy-drop-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-drop-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-drop-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for drops",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a drop.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci424,CI424>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci425,CI425>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci426,CI426>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci427,CI427>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci428,CI428>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci429,CI429>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci430,CI430>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci431,CI431>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci432,CI432>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci433,CI433>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci434,CI434>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-handoff-binding,[req&#126;ssr-cleanup-isolated-occupy-handoff-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-handoff-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-handoff-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for release submissions",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for a release submission.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci435,CI435>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci436,CI436>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci437,CI437>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci438,CI438>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci439,CI439>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci440,CI440>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci441,CI441>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci442,CI442>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci443,CI443>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci444,CI444>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci445,CI445>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-arrival-acct-binding,[req&#126;ssr-cleanup-isolated-occupy-arrival-acct-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-arrival-acct-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-arrival-acct-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for arrival accounting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for arrival accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci446,CI446>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci447,CI447>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci448,CI448>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci449,CI449>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci450,CI450>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci451,CI451>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci452,CI452>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci453,CI453>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci454,CI454>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci455,CI455>>, <<pending-cleanup-cases-binding-paths.adoc#case-ci456,CI456>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-deadline-acct-binding,[req&#126;ssr-cleanup-isolated-occupy-deadline-acct-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-deadline-acct-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-deadline-acct-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for deadline accounting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for deadline accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci457,CI457>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-expiry-acct-binding,[req&#126;ssr-cleanup-isolated-occupy-expiry-acct-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-expiry-acct-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-expiry-acct-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for expiry accounting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for expiry accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci458,CI458>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-peer-failure-acct-binding,[req&#126;ssr-cleanup-isolated-occupy-peer-failure-acct-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-peer-failure-acct-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-peer-failure-acct-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for peer-failure accounting",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for peer-failure accounting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci459,CI459>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-health-obs-binding,[req&#126;ssr-cleanup-isolated-occupy-health-obs-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-health-obs-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-health-obs-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for health observation",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for health observation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci460,CI460>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-capacity-obs-binding,[req&#126;ssr-cleanup-isolated-occupy-capacity-obs-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-capacity-obs-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-capacity-obs-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for capacity observation",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for capacity observation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci461,CI461>>)
+
+[.rule-id]
+~<<req-ssr-cleanup-isolated-occupy-unrelated-return-binding,[req&#126;ssr-cleanup-isolated-occupy-unrelated-return-binding&#126;1]>>~
+
+[[req-ssr-cleanup-isolated-occupy-unrelated-return-binding]]
+[.specitem,oft-sid="req~ssr-cleanup-isolated-occupy-unrelated-return-binding~1",oft-title="Each binding never lets deferred-return pending cleanup occupy any resource needed for unrelated owner returns",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+While pending cleanup waits, pauses or never completes, for its deferred return, each binding *MUST NOT* let pending cleanup <<term-cleanup-occupy,occupy>> a lock, an exclusion section, a lock-backed atomic emulation, a shared blocking wake or report path, an execution context, a worker, a task, an interrupt context or any other resource that the element or binding needs for the return of any owner whose release does not itself need the dependency that the stalled release waits for.
+The exception reaches only an owner whose own release needs the same dependency, the one that the stalled release's policy names.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its deferred return
+Verification:: test (<<pending-cleanup-cases-binding-paths.adoc#case-ci462,CI462>>, <<pending-cleanup-cases-binding-hold.adoc#case-ci392,CI392>>)

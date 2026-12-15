@@ -1,0 +1,559 @@
+= uP-L2: uStreamer: Monitors, trip latching and watchdog hooks
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Monitors supervise every Streamer worker and transport leg by observing completed work—never bare timer ticks or heartbeats—against thresholds taken from deployment data.
+A trip latches each affected enabled gate to tripped by a monitor for the life of the process without releasing resources. The Streamer records a further cause on each affected gate already disabled by an operator or tripped by a monitor and leaves unaffected gates unchanged. Its heap-free report gives the process incarnation and shows the degraded mode whenever any gate is not enabled.
+The heap-free watchdog hook reports each worker's progress from completed forwarding passes without blocking a worker.
+
+Part of xref:README.adoc[uP-L2: uStreamer].
+
+== Monitors, trip latching, and watchdog hooks
+
+[[sec-monitors-degraded-mode-and-watchdogs]]
+=== Monitor targets and trip conditions
+
+Each monitor documents its trip condition for integrators, loads its thresholds from deployment data, and evaluates actual work completion—at minimum tripping when a worker completes no forwarding pass within its threshold, or when an egress completes a qualifying failure interval (two failed sends at least the declared interval apart by submit-start with no intervening success) at the first completion at which the last required outcome in that interval becomes known.
+Claiming an end-to-end reaction bound through a monitor or watchdog is a separate integrator responsibility covering clock independence and common-cause dependencies.
+
+The table below is the index to this page: each row names a mechanism and links the rules that own it.
+
+[[tbl-monitor-summary]]
+.Monitors, trip latching, mode reporting, and watchdog summary
+[cols="2,3,3",options="header"]
+|===
+| Mechanism | Trigger or behavior | Rules
+
+| Supervised targets & completion
+| Monitors every worker and transport leg on actual completed work (not timer ticks/heartbeats); thresholds come from deployment data; minimum trips cover stalled worker passes and sustained egress send failure.
+| <<req-up-streamer-monitors,Monitor workers>>, <<req-up-streamer-monitors-transport-legs,Monitor legs>>, <<req-up-streamer-trip-condition-stated,Conditions stated>>, <<req-up-streamer-thresholds-from-data,Data thresholds>>, <<req-up-streamer-monitor-observes-completion,Observes completion>>, <<req-up-streamer-minimum-trip-conditions,Worker pass trip>>, <<req-up-streamer-minimum-trip-egress-send-failure,Egress failure trip>>
+
+| Trip effects & one-way latch
+| Sets affected enabled gates to tripped by a monitor without releasing resources. For each affected gate already disabled by an operator or tripped by a monitor, records a further cause and preserves its state. Leaves other gates unchanged, counts each trip with its condition and keeps the latch until process exit.
+| <<req-up-streamer-trip-sets-gates,Latch affected gates>>, <<req-up-streamer-trip-no-other-gate,Unaffected unchanged>>, <<req-up-streamer-trip-cause-recorded,Further cause>>, <<req-up-streamer-trip-counted,Trip counted>>, <<req-up-streamer-trip-latched,Trip latches>>
+
+| Mode & incarnation report
+| Reports `running` (all gates enabled) or `degraded` (at least one gate not enabled) plus process incarnation, using zero heap; `degraded` is report-only and changes no route behavior.
+| <<req-up-streamer-mode-report,Running/degraded mode>>, <<req-up-streamer-mode-report-incarnation,Process incarnation>>, <<req-up-streamer-mode-report-no-heap,Zero heap>>, <<req-up-streamer-degraded-report-only,Report-only>>
+
+| External watchdog hook
+| Exposes per-worker progress derived strictly from completed forwarding passes, served without heap and without blocking any worker.
+| <<req-up-streamer-watchdog-hook,Watchdog hook>>, <<req-up-streamer-watchdog-no-heap,Zero heap>>, <<req-up-streamer-watchdog-no-block,Non-blocking>>, <<req-up-streamer-watchdog-progress-from-passes,Completed passes only>>
+|===
+
+.Stalled worker versus healthy sibling worker
+====
+Worker `W1` serves `R1` and `R2`. Worker `W2` serves `R3`. The gate states reported are enabled, disabled by an operator and tripped by a monitor; this example writes "disabled" and "tripped" as short narrative labels for the last two. An operator has disabled `R2`, so the Streamer already reports the degraded mode. The other two gates are enabled.
+
+. The forwarding loop of `W1` stalls while its OS timer interrupt keeps ticking. Because the monitor tracks completed forwarding passes (not timer ticks), it trips once the threshold of `W1` elapses.
+. The routes affected by the trip are those assigned to `W1`, namely `R1` and `R2`. The trip latches the gate of `R1` to tripped by a monitor without releasing the storage of `R1`, records the trip as a further cause on already-disabled `R2` (keeping the state of `R2` disabled by an operator), increments the trip counter with the worker-pass condition, and leaves `R3` on `W2` enabled and unchanged.
+. The Streamer continues to report the degraded mode with the same process incarnation. `R3` keeps forwarding. The external supervisor observes new completed passes only for `W2`.
+====
+
+[.rule-id]
+~<<req-up-streamer-monitors,[req&#126;up-streamer-monitors&#126;1]>>~
+
+[[req-up-streamer-monitors]]
+[.specitem,oft-sid="req~up-streamer-monitors~1",oft-title="The Streamer monitors each worker",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+The Streamer *MUST* monitor each worker.
+
+*Reaction bound.*
+A reaction bound that a deployment claims through a monitor is the integrator's to establish end to end, including the monitor's or watchdog's clock and its common-cause dependencies, and relying on no monitor or watchdog that shares the fault that it detects.
+What the Streamer's startup report states of it, declared or not established, is stated in <<startup-and-reports.adoc#req-up-streamer-startup-report-reaction-bound,startup report reaction-bound field>>.
+
+What each monitor states, takes, observes and trips on, and what a trip does, are indexed in the <<tbl-monitor-summary,monitor summary table>>.
+A monitor that setup refuses refuses the startup under <<startup-and-reports.adoc#req-up-streamer-startup-refused-before-entry,Startup consequence of refusing a monitor>>.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mw1,MW1>>)
+
+*Rationale.*
+A trip turns a stalled worker or a failing egress into a counted, reported change of just the routes it affects, instead of silence with no cause on record (<<req-up-streamer-mode-report,the Streamer reports its mode, running or degraded>>, <<req-up-streamer-mode-report-incarnation,the Streamer reports its process incarnation>> and <<req-up-streamer-mode-report-no-heap,Mode and incarnation reporting uses no heap>>).
+
+_Reaction time._
+A monitor can support a fail-silent reaction even where delivery has no hard deadline.
+But only a configuration that bounds the whole chain, with a monitor that does not share the fault it detects, can claim a reaction time.
+A monitor alone cannot correct a memory-safety fault or show that a route will serve its later frames.
+
+[.rule-id]
+~<<req-up-streamer-monitors-transport-legs,[req&#126;up-streamer-monitors-transport-legs&#126;1]>>~
+
+[[req-up-streamer-monitors-transport-legs]]
+[.specitem,oft-sid="req~up-streamer-monitors-transport-legs~1",oft-title="The Streamer monitors each transport leg",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+The Streamer *MUST* monitor each transport leg.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mw2,MW2>>)
+
+[.rule-id]
+~<<req-up-streamer-trip-condition-stated,[req&#126;up-streamer-trip-condition-stated&#126;1]>>~
+
+[[req-up-streamer-trip-condition-stated]]
+[.specitem,oft-sid="req~up-streamer-trip-condition-stated~1",oft-title="Each monitor's trip condition is stated for integrators",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+The Streamer *MUST* state each monitor's trip condition for integrators.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: review (<<case-mw3,MW3>>)
+
+[.rule-id]
+~<<req-up-streamer-thresholds-from-data,[req&#126;up-streamer-thresholds-from-data&#126;1]>>~
+
+[[req-up-streamer-thresholds-from-data]]
+[.specitem,oft-sid="req~up-streamer-thresholds-from-data~1",oft-title="Each monitor's thresholds are taken from deployment data",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+The Streamer *MUST* take the thresholds of each monitor's trip condition from deployment data.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: review (<<case-mw4,MW4>>)
+
+*Rationale.*
+The latch turns a peer's normal restart into an outage where a threshold is shorter than that restart.
+So setting monitor thresholds to allow for peers' normal restarts is the integrator's responsibility.
+
+[.rule-id]
+~<<req-up-streamer-monitor-observes-completion,[req&#126;up-streamer-monitor-observes-completion&#126;1]>>~
+
+[[req-up-streamer-monitor-observes-completion]]
+[.specitem,oft-sid="req~up-streamer-monitor-observes-completion~1",oft-title="Each monitor observes the completion of the work that it supervises",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+*Completion.*
+The Streamer *MUST* have each monitor observe the completion of the work that it supervises.
+A timer tick, an interrupt or a heartbeat that continues whether or not that work completes is not completion.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mw5,MW5>>)
+
+*Rationale.*
+_Completion._
+A heartbeat from an interrupt can keep ticking while the forwarding loop is stuck, so only completed work counts as progress.
+
+[.rule-id]
+~<<req-up-streamer-minimum-trip-conditions,[req&#126;up-streamer-minimum-trip-conditions&#126;2]>>~
+
+[[req-up-streamer-minimum-trip-conditions]]
+[.specitem,oft-sid="req~up-streamer-minimum-trip-conditions~2",oft-title="A monitor trips on a worker that completes no forwarding pass within its monitor's threshold",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+*Minimum trip conditions.*
+At the least, the Streamer *MUST* have a monitor trip on a worker that completes no forwarding pass (<<workers-and-route-gates.adoc#req-up-streamer-forwarding-loop,Streamer runs forwarding loop per worker's assigned routes>>) within its monitor's threshold.
+
+*Interval.*
+The first interval starts when the worker starts its forwarding loop.
+Each later interval starts when the worker completes a forwarding pass, and that completion ends the interval in progress.
+A pass that completes at or before the threshold has elapsed since the interval started completes within the threshold.
+Where a pass completes at the same instant that the threshold elapses, that completion takes precedence: it resets the interval and the monitor does not trip.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mw5,MW5>>)
+
+[.rule-id]
+~<<req-up-streamer-minimum-trip-egress-send-failure,[req&#126;up-streamer-minimum-trip-egress-send-failure&#126;3]>>~
+
+[[req-up-streamer-minimum-trip-egress-send-failure]]
+[.specitem,oft-sid="req~up-streamer-minimum-trip-egress-send-failure~3",oft-title="A monitor trips on an egress whose sends fail, with no success, from a first failure until a further failure at least the declared time later",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+*Minimum trip conditions.*
+At minimum, the Streamer *MUST* have a monitor trip on an egress at the first completion at which a qualifying failure interval is known.
+
+*Qualifying failure interval.*
+Attempts on that leg are ordered by submit-start, with a stable per-leg order of starts for equal clock readings, independent of completion order.
+A qualifying interval contains two distinct endpoints and all starts between them in that order.
+The elapsed time between the endpoint starts is at least the declared interval.
+Every attempt in the interval, including both endpoints, has completed with failure.
+A success breaks the run.
+An unresolved outcome prevents that interval from qualifying.
+A different fully known sufficient interval need not wait for work outside it.
+A deployment can still declare a stricter trigger (<<req-up-streamer-trip-condition-stated,each monitor's trip condition is stated for integrators>>).
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mw6,MW6>>)
+
+.Minimum egress trip only: how attempts, successes and idle time affect it (declared time 500 ms)
+====
+The cases below are for a monitor that implements only the minimum egress condition above.
+A deployment can declare a stricter condition, such as a trip on idle time; that condition is the one its monitor states for integrators (<<req-up-streamer-trip-condition-stated,each monitor's trip condition is stated for integrators>>), and the negative conclusions below do not apply to it.
+
+Each start time below is the submit-start instant on the leg (with a stable per-leg order for equal clock readings), and a trip occurs at the completion instant when the last required outcome of a qualifying interval becomes known.
+
+* *Sustained failure:* sends fail at 0, 100, ... and 500 ms with no success. The failed attempt at 500 ms is at least the declared time after the first, so the monitor trips once every attempt in that interval has completed with failure.
+* *Isolated failure, then silence:* one send fails at 0 ms and no further send is attempted. No later failed attempt exists, so the minimum condition is not met and the monitor does not trip; under the minimum condition, idle time alone never trips it.
+* *Two failures only:* one send fails at 0 ms and the next send, attempted at exactly 500 ms, also fails, with no send in between. The second failure is exactly the declared time after the first, which meets "at least", so the monitor trips.
+* *Recovery:* sends fail from 0 to 400 ms and the send at 450 ms succeeds. The success ends the run of failures; a later failure starts a new one from its own time.
+* *Unequal durations (no outstanding member):* sends start at 0 ms and 500 ms and both fail, completing at 20 ms and 501 ms. The start times are 500 ms apart and no attempt lies unresolved between them, so the monitor trips when the second attempt completes at 501 ms, although the completions are only 481 ms apart.
+* *Unresolved middle attempt:* on a shared leg, A, B and C start at 0, 250 and 500 ms; A fails at 20 ms and C fails at 501 ms, while B completes at 550 ms. At 501 ms B is still unresolved, so the interval `[A, C]` does not yet qualify and the monitor does not trip at 501 ms. If B succeeds at 550 ms, it breaks the run and no trip occurs; if B fails at 550 ms, the last required outcome becomes known and the monitor trips at 550 ms (similarly at 505 ms if B started at 499 ms and failed at 505 ms, or at 600 ms if B failed at 600 ms).
+* *Reversed endpoint completions:* two sends start at 0 ms and 500 ms; the 500 ms send fails at 501 ms while the 0 ms send fails at 550 ms. No trip occurs at 501 ms because the first endpoint is unresolved; the monitor trips at 550 ms when the last required outcome becomes known.
+* *Equal-clock tie:* three sends start at 0, 0 and 500 ms under the leg's recorded stable start order. If a success is ordered before the first failure at 0 ms, it lies outside the interval from that failure to the 500 ms failure and does not block the trip; if ordered after that first failure, it lies between the endpoints and breaks the interval.
+====
+
+=== Trip latching and route-gate effects
+
+[.rule-id]
+~<<req-up-streamer-trip-sets-gates,[req&#126;up-streamer-trip-sets-gates&#126;1]>>~
+
+[[req-up-streamer-trip-sets-gates]]
+[.specitem,oft-sid="req~up-streamer-trip-sets-gates~1",oft-title="A trip sets to tripped the enabled gate of each affected route, releasing nothing",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+*What a trip does.*
+When a monitor trips, the Streamer *MUST* set to tripped the gate of each affected route whose gate is enabled.
+A trip releases none of the affected routes' storage or resources: a trip is a change of their gates, which releases nothing (<<workers-and-route-gates.adoc#req-up-streamer-gate-change-no-release,a gate changes without releasing anything>>).
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw7,MW7>>)
+
+The affected routes of a trip follow from what the monitor supervises: for a worker monitor, every route assigned to that worker; for a transport-leg monitor, every route that uses that leg, whichever worker serves it.
+For example, routes `R1` on worker `W1` and `R3` on worker `W2` share egress leg `L`, and both gates are enabled. A trip of the monitor of `L` sets the gates of both `R1` and `R3` to tripped by a monitor; a trip of the monitor of `W1` affects `R1` and the other routes of `W1` only. Had an operator already disabled `R3`, the trip of `L` would leave `R3` disabled by an operator and only record the trip as a further cause on it (<<req-up-streamer-trip-cause-recorded,further trip recorded on each non-enabled gate>>).
+
+[.rule-id]
+~<<req-up-streamer-trip-no-other-gate,[req&#126;up-streamer-trip-no-other-gate&#126;1]>>~
+
+[[req-up-streamer-trip-no-other-gate]]
+[.specitem,oft-sid="req~up-streamer-trip-no-other-gate~1",oft-title="A trip changes the gate of no route that it does not affect",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+When a monitor trips, the Streamer *MUST* change the gate of no route other than the routes that the trip affects.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw8,MW8>>)
+
+[.rule-id]
+~<<req-up-streamer-trip-cause-recorded,[req&#126;up-streamer-trip-cause-recorded&#126;1]>>~
+
+[[req-up-streamer-trip-cause-recorded]]
+[.specitem,oft-sid="req~up-streamer-trip-cause-recorded~1",oft-title="A trip is recorded as a further cause on each affected route whose gate is already not enabled",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+When a monitor trips, the Streamer *MUST* record the trip as a further cause on each affected route whose gate is already not enabled, as <<workers-and-route-gates.adoc#req-up-streamer-gate-later-cause-recorded,later disable or trip recorded as further cause>>, <<workers-and-route-gates.adoc#req-up-streamer-gate-later-cause-state-unchanged,later disable or trip leaves gate state unchanged>> state.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw9,MW9>>)
+
+[.rule-id]
+~<<req-up-streamer-trip-counted,[req&#126;up-streamer-trip-counted&#126;1]>>~
+
+[[req-up-streamer-trip-counted]]
+[.specitem,oft-sid="req~up-streamer-trip-counted~1",oft-title="Each trip is counted with the condition that caused it",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+When a monitor trips, the Streamer *MUST* count the trip with the condition that caused it.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw10,MW10>>)
+
+[.rule-id]
+~<<req-up-streamer-trip-latched,[req&#126;up-streamer-trip-latched&#126;1]>>~
+
+[[req-up-streamer-trip-latched]]
+[.specitem,oft-sid="req~up-streamer-trip-latched~1",oft-title="A trip latches",oft-needs="impl,utest,uman",oft-tags="uStreamer"]
+--
+*Latching.*
+Once a monitor trips a route, the Streamer *MUST NOT* let a monitor, a cleared condition or an operator return that route's gate to enabled during the Streamer's process.
+The latch holds in accordance with <<workers-and-route-gates.adoc#req-up-streamer-gate-no-reenable,disabled or tripped gate never re-enables in-process>> and preserves the gate state of any affected route that was already not enabled (<<req-up-streamer-trip-cause-recorded,trip recorded as further cause on disabled routes>>), while setting monitor thresholds to allow for peers' normal restarts rests with the integrator.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mw11,MW11>>), test (<<case-mw12,MW12>>)
+
+*Rationale.*
+_Latching._
+Because a trip latches, a route whose fault comes and goes cannot flap between forwarding and silence.
+Only a fresh Streamer process can enable the route again, after successful initialization and activation (<<workers-and-route-gates.adoc#req-up-streamer-gate-no-reenable,gate lifetime>>).
+
+=== Running and degraded mode reporting
+
+[.rule-id]
+~<<req-up-streamer-mode-report,[req&#126;up-streamer-mode-report&#126;1]>>~
+
+[[req-up-streamer-mode-report]]
+[.specitem,oft-sid="req~up-streamer-mode-report~1",oft-title="The Streamer reports its mode, running or degraded",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* report a mode: running, or degraded when at least one route's gate is not enabled.
+
+What the degraded mode may not change is stated in <<req-up-streamer-degraded-report-only,degraded mode is report-only without behaviour change>>.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw13,MW13>>)
+
+*Rationale.*
+The mode tells a reader at a glance that some route is silenced, while the routes that are not affected keep their unchanged behaviour (<<req-up-streamer-degraded-report-only,degraded mode is report-only>>).
+
+[.rule-id]
+~<<req-up-streamer-mode-report-incarnation,[req&#126;up-streamer-mode-report-incarnation&#126;1]>>~
+
+[[req-up-streamer-mode-report-incarnation]]
+[.specitem,oft-sid="req~up-streamer-mode-report-incarnation~1",oft-title="The Streamer reports its process incarnation",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* report its process incarnation.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw14,MW14>>)
+
+*Rationale.*
+The incarnation lets a reader see that a restart has reset the counters it compares.
+
+[.rule-id]
+~<<req-up-streamer-mode-report-no-heap,[req&#126;up-streamer-mode-report-no-heap&#126;1]>>~
+
+[[req-up-streamer-mode-report-no-heap]]
+[.specitem,oft-sid="req~up-streamer-mode-report-no-heap~1",oft-title="When reporting its mode or process incarnation, the Streamer uses no heap",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+When reporting its mode (<<req-up-streamer-mode-report,the Streamer reports its mode, running or degraded>>) or its process incarnation (<<req-up-streamer-mode-report-incarnation,the Streamer reports its process incarnation>>), the Streamer *MUST* use no heap.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: heap-window (<<case-mw15,MW15>>)
+
+[.rule-id]
+~<<req-up-streamer-degraded-report-only,[req&#126;up-streamer-degraded-report-only&#126;1]>>~
+
+[[req-up-streamer-degraded-report-only]]
+[.specitem,oft-sid="req~up-streamer-degraded-report-only~1",oft-title="The degraded mode is a report only and changes no route's behaviour",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The degraded mode that the Streamer reports (<<req-up-streamer-mode-report,the Streamer reports its mode, running or degraded>>) is a report only, and *MUST NOT* change any route's behaviour.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw16,MW16>>)
+
+*Rationale.*
+A degraded mode that changed behaviour would let one route's fault act on the others (<<egress-metadata-and-invariants.adoc#req-up-streamer-containment,Streamer holds each route to its declared budget>>, <<egress-metadata-and-invariants.adoc#req-up-streamer-containment-other-route-budget,one route's fault never consumes another route's budget>>), so it only reports.
+
+=== Progress-based watchdog hook
+
+[.rule-id]
+~<<req-up-streamer-watchdog-hook,[req&#126;up-streamer-watchdog-hook&#126;1]>>~
+
+[[req-up-streamer-watchdog-hook]]
+[.specitem,oft-sid="req~up-streamer-watchdog-hook~1",oft-title="A watchdog hook shows progress",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* offer a hook through which an external watchdog or supervisor learns that each worker's loop is making progress.
+
+How the Streamer serves the hook, and what it reports through it, is stated in <<req-up-streamer-watchdog-no-heap,the watchdog hook is served without heap>>, <<req-up-streamer-watchdog-no-block,serving the watchdog hook blocks no worker>> and <<req-up-streamer-watchdog-progress-from-passes,watchdog hook reports progress solely from completed passes>>.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw17,MW17>>)
+
+*Rationale.*
+A worker that is stuck, or looping without progress, can look alive from inside the process.
+So a watchdog outside it, told of progress, can see the stall and act on it.
+
+A worker's loop never returns (<<workers-and-route-gates.adoc#req-up-streamer-loop-not-return,worker forwarding loop never returns in runtime mode>>), so its progress is what a watchdog can check.
+
+The hook reports progress.
+It establishes neither the watchdog's independence from the faults it detects nor an end-to-end reaction bound (including the monitor's or watchdog's clock and its common-cause dependencies), which an integrator who claims one has to establish.
+
+[.rule-id]
+~<<req-up-streamer-watchdog-no-heap,[req&#126;up-streamer-watchdog-no-heap&#126;1]>>~
+
+[[req-up-streamer-watchdog-no-heap]]
+[.specitem,oft-sid="req~up-streamer-watchdog-no-heap~1",oft-title="The watchdog hook is served without heap",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST* serve the watchdog hook of <<req-up-streamer-watchdog-hook,a watchdog hook shows progress>> without heap.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: heap-window (<<case-mw18,MW18>>)
+
+[.rule-id]
+~<<req-up-streamer-watchdog-no-block,[req&#126;up-streamer-watchdog-no-block&#126;1]>>~
+
+[[req-up-streamer-watchdog-no-block]]
+[.specitem,oft-sid="req~up-streamer-watchdog-no-block~1",oft-title="Serving the watchdog hook blocks no worker",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+The Streamer *MUST NOT* let serving the watchdog hook of <<req-up-streamer-watchdog-hook,a watchdog hook shows progress>> block a worker.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw19,MW19>>)
+
+[.rule-id]
+~<<req-up-streamer-watchdog-progress-from-passes,[req&#126;up-streamer-watchdog-progress-from-passes&#126;1]>>~
+
+[[req-up-streamer-watchdog-progress-from-passes]]
+[.specitem,oft-sid="req~up-streamer-watchdog-progress-from-passes~1",oft-title="The watchdog hook reports a worker's progress only from the forwarding passes that the worker completes",oft-needs="impl,utest",oft-tags="uStreamer"]
+--
+Progress is a completed forwarding pass, and the Streamer *MUST* report a worker's progress through the watchdog hook of <<req-up-streamer-watchdog-hook,a watchdog hook shows progress>> only from the passes that the worker completes.
+A timer tick, an interrupt or a heartbeat that continues whether or not a pass completes is not progress.
+--
+
+[horizontal]
+Allocated to:: the Streamer
+Verification:: test (<<case-mw20,MW20>>)
+
+[[sec-monitors-degraded-mode-and-watchdogs-verification]]
+=== Verification cases
+
+For each injection, record the affected routes, gate states, trip counts and causes first. Start a fresh process for each run that needs an enabled gate. Keep other monitors healthy where possible and record any additional trips separately. For a case with multiple workers or routes, exercise the available instances and document any unreachable combination. Check each monitor against completion of its own work, including when unrelated ticks continue.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-mw1]]MW1
+| fault-injection
+a|
+* Stall each configured worker in a separate run. Withhold completed passes for its declared threshold. Check that the worker monitor trips with that cause and that every affected enabled gate becomes tripped.
+* In a separate run, have the worker complete its first pass at exactly the declared threshold after it starts its forwarding loop, and each later pass at exactly the declared threshold after the previous completion. Check that the worker monitor does not trip.
+| <<req-up-streamer-monitors,The Streamer monitors each worker>>
+
+| [[case-mw2]]MW2
+| fault-injection
+a|
+* Stimulus: for each transport leg in turn, inject the fault that its monitor's stated trip condition names (for an egress leg, a first failed send and a further failed send at least the declared time later, with no successful send in between).
+* Pass when: each injection trips the enabled routes that use that leg.
+| <<req-up-streamer-monitors-transport-legs,The Streamer monitors each transport leg>>
+
+| [[case-mw3]]MW3
+| review
+| Artifact: the Streamer's integrator documentation of its monitors. Accept when: it states the trip condition of every monitor that the Streamer runs, including the worker-pass and egress-send-failure conditions.
+| <<req-up-streamer-trip-condition-stated,Each monitor's trip condition is stated for integrators>>
+
+| [[case-mw4]]MW4
+| review
+| Artifact: each monitor's stated trip condition and the code that loads its thresholds. Accept when: every threshold comes from deployment data, and no threshold is fixed in code.
+| <<req-up-streamer-thresholds-from-data,Each monitor's thresholds are taken from deployment data>>
+
+| [[case-mw5]]MW5
+| fault-injection
+a|
+* Stall a worker so it completes no forwarding pass within its monitor's threshold while its timer interrupt keeps running; expect the monitor to detect the lack of completed passes, trip, and latch the affected routes' enabled gates.
+* Keep timer ticks, interrupts and heartbeats running on each supervised leg in turn. Check that they produce no work completions. Inject each leg's stated trip condition as in <<case-mw2,MW2>>, withholding completions only for a stall trigger. For minimum egress complete two failures at least the declared interval apart by start, with no intervening success. Check the trip when the interval is known and latching on all enabled routes using that leg, including across workers where supported. In a separate minimum-only run, one completed failure followed by silence gives no trip.
+a|
+* <<req-up-streamer-monitor-observes-completion,Monitor observes completion of its supervised work>>
+* <<req-up-streamer-minimum-trip-conditions,Monitor trips when worker misses forwarding-pass threshold>>
+
+| [[case-mw6]]MW6
+| fault-injection
+a|
+* Kill or fault an egress so that sends fail with no success. For a monitor that implements only the minimum condition, with a declared interval of 500 ms, time each send by its submit-start (recording the stable per-leg start order for equal clock readings) and observe the trip when the last required outcome of a qualifying interval becomes known. Run the baseline controls: (1) one failed send followed by silence, expecting no trip; (2) two failed sends starting exactly 500 ms apart, expecting a trip that latches the enabled gates of the affected routes; (3) failures from 0 to 400 ms with a successful send at 450 ms, expecting no trip from that run of failures; and (4) two failed sends starting at 0 ms and 500 ms and completing at 20 ms and 501 ms with no outstanding member between them, expecting a trip at 501 ms. Add out-of-order and tie controls: (5) A, B and C starting at 0, 250 and 500 ms with A failing at 20 ms and C failing at 501 ms, expecting no trip at 501 ms, then in separate runs B completing at 550 ms with success (no trip) and with failure (trip at 550 ms); (6) repeat with B starting at 499 ms and failing at 505 ms (trip at 505 ms) and with B failing at 600 ms (trip at 600 ms); (7) reversed endpoints in a two-send run with start at 0 ms failing at 550 ms and start at 500 ms failing at 501 ms (no trip at 501 ms, trip at 550 ms); and (8) an equal-clock tie using starts 0, 0 and 500 ms under the recorded stable per-leg order, ordering a success just before the first failure at 0 ms (does not block the interval from the 0 ms failure to the 500 ms failure; trips) and separately just after the first failure at 0 ms (breaks the interval; no trip).
+| <<req-up-streamer-minimum-trip-egress-send-failure,Monitor trips on sustained egress send failure>>
+
+| [[case-mw7]]MW7
+| test
+a|
+* Record the storage and resources held for enabled routes R1 and R2. Trace heap and other release operations while triggering a monitor that affects both routes.
+* Pass when: both gates read `tripped by a monitor`, and no storage or resource of R1 or R2 is released.
+| <<req-up-streamer-trip-sets-gates,Trip latches affected route gates without releasing resources>>
+
+| [[case-mw8]]MW8
+| test
+a|
+* Stimulus: trip a monitor that affects only route R1, while routes R2 and R3 are enabled.
+* Pass when: the gates of R2 and R3 are unchanged.
+| <<req-up-streamer-trip-no-other-gate,Trip leaves unaffected routes' gates unchanged>>
+
+| [[case-mw9]]MW9
+| test
+a|
+* Trip a monitor after an operator disable, then repeat with a gate already tripped. In another run, disable a tripped route through the declared operator interface. Check that each later cause is counted and shown and that each gate retains its first non-enabled state.
+| <<req-up-streamer-trip-cause-recorded,Further trip recorded on each non-enabled gate>>
+
+| [[case-mw10]]MW10
+| test
+a|
+* Record the trip counts. Inject a worker stall and sustained egress failure in separate runs. Trace each monitor trip and the condition that triggered it.
+* Compare the increments with the observed trips by condition. With exactly one trip per injection, the combined increase is two.
+| <<req-up-streamer-trip-counted,Each monitor trip counted with causing condition>>
+
+| [[case-mw11]]MW11
+| fault-injection
+a|
+* Start each run with an enabled gate and a healthy worker. Record the egress monitor's condition, threshold, gate state and trip count. Isolate other trip conditions.
+* In one run, restart the peer and restore successful sends before the threshold. With no other trip condition met and no disable request, check that the gate stays enabled.
+* In a fresh run, restart the peer and make sends fail under sustained traffic on the <<case-mw6,MW6>> timeline (declared interval 500 ms): a first failed attempt at t0 and a further failed attempt at or after t0 + 500 ms, with no successful send between them. A run whose failures stop before t0 + 500 ms (for example, failures at 0 to 490 ms followed by a success) does not meet the condition and is not this case. Confirm the egress trip and its cause. Only after observing the trip, restore successful service at the peer and check that the gate stays tripped in the same process.
+| <<req-up-streamer-trip-latched,A trip latches>>
+
+| [[case-mw12]]MW12
+| test
+a|
+* A tripped route stays not enabled once its condition clears, on monitor activity, and after every operator request, while an affected route already disabled by an operator retains its disabled state.
+| <<req-up-streamer-trip-latched,A trip latches>>
+
+| [[case-mw13]]MW13
+| test
+a|
+* With every route's gate enabled after activation, the Streamer's mode report reports running; once at least one route's gate leaves enabled (by operator disable or by monitor trip), the Streamer's mode report reports degraded.
+| <<req-up-streamer-mode-report,The Streamer reports its mode, running or degraded>>
+
+| [[case-mw14]]MW14
+| test
+a|
+* Across repeated reads during one running process instance and across a restart into a fresh process instance: the Streamer reports its process incarnation (ancillary observation: stable non-empty value within one instance and distinct value after restart so a reader can distinguish the new instance).
+| <<req-up-streamer-mode-report-incarnation,The Streamer reports its process incarnation>>
+
+| [[case-mw15]]MW15
+| heap-window
+a|
+* Reading the Streamer's mode report and process incarnation in both running and degraded modes while forwarding traffic: zero heap allocations and zero heap releases occur during the reporting path.
+| <<req-up-streamer-mode-report-no-heap,Mode and incarnation reporting uses no heap>>
+
+| [[case-mw16]]MW16
+| test
+a|
+* With one route's gate taken out of enabled so the Streamer reports degraded mode, every other route whose gate remains enabled continues forwarding frames with unchanged filtering, capacity, QoS, TTL, overflow and counter behaviour compared to running mode.
+| <<req-up-streamer-degraded-report-only,Degraded mode is report-only without behaviour change>>
+
+| [[case-mw17]]MW17
+| test
+| Record completed passes and observe the hook through its supported interface. Stall W1 after accounting for earlier reports. Check that W1 reports no new progress while the hook continues to report W2's completed passes. With one worker, compare a healthy interval with a stalled interval and record the missing sibling.
+| <<req-up-streamer-watchdog-hook,A watchdog hook shows progress>>
+
+| [[case-mw18]]MW18
+| heap-window
+a|
+* Serving repeated watchdog-hook queries in runtime mode—both while workers are completing forwarding passes and while a worker is stalled—with heap observation active: zero heap allocations and zero heap releases occur on the watchdog-hook path.
+| <<req-up-streamer-watchdog-no-heap,The watchdog hook is served without heap>>
+
+| [[case-mw19]]MW19
+| test
+| Under steady traffic, trace each worker's pass completions. Suspend an external observer during hook service wherever possible. Verify that all workers keep completing passes independently of the observer. For a one-way hook, stall the consumer and check the same result.
+| <<req-up-streamer-watchdog-no-block,Serving the watchdog hook blocks no worker>>
+
+| [[case-mw20]]MW20
+| test
+| Correlate W1's hook reports with its completed passes. Stall W1 with timers and interrupts active. Account for delayed reports of earlier passes and check that no tick or interrupt creates new progress.
+| <<req-up-streamer-watchdog-progress-from-passes,Watchdog hook reports progress solely from completed passes>>
+
+|===

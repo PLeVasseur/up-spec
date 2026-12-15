@@ -1,0 +1,1162 @@
+= uProtocol Zero-Copy Transport Layer API: Receive, frame return and teardown
+:toc: preamble
+:sectnums:
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+On routes that grant shared storage, a Zero-Copy binding hands the Language Library a read-only lease on the arrival slot without copying the payload.
+<<zerocopy-pull,Pull receive>> uses `receive`. <<zerocopy-push,Push delivery>> serializes callbacks per route and passes either a borrowed or a retained frame.
+<<zerocopy-teardown,Route teardown>> and successful <<zerocopy-transport-teardown,transport teardown>> cancel undelivered frames and stop new sink calls (<<zerocopy-teardown-caller-context,outcomes by caller context>>). Held frames and slots retain their access rights until their lifetimes end.
+A transport teardown requested inside one of its own sink calls fails with `UCode.FailedPrecondition` and tears down no route.
+
+Part of xref:README.adoc[uProtocol Zero-Copy Transport Layer API].
+
+== The Zero-Copy binding interface
+
+[[zerocopy-receive]]
+=== Receive
+
+The route's xref:overview-slots-and-send.adoc#req-utransport-zerocopy-capability-route-method[delivery method] selects a queue for pull or an attached `FrameSink` for push.
+On a route granting shared storage, the xref:../bindings/zerocopy.adoc#sec-zc-held-storage[held frame] stays live, mapped, contiguous, aligned and readable for its full length. Neither the binding nor its middleware writes it in this process.
+The binding checks its envelope and leaves payload interpretation to the endpoint. The Language Library validates `UAttributes` and uses the route's wire for xref:wire-formats-and-library-duties.adoc#req-sdk-lending-wire-reads-in-frame[typed payload reads].
+For a typed read that requires a value, xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-absent-payload-refused[absent payloads] and xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-wire-identifier-mismatch-refused[mismatched encodings] fail with `UCode.InvalidArgument` before decoding.
+
+[.rule-id]
+~<<req-utransport-zerocopy-receive-in-arrival-slot,[req&#126;utransport-zerocopy-receive-in-arrival-slot&#126;1]>>~
+
+[[req-utransport-zerocopy-receive-in-arrival-slot]]
+[.specitem,oft-sid="req~utransport-zerocopy-receive-in-arrival-slot~1",oft-title="A Zero-Copy binding hands each received frame to the Language Library in the slot in which it arrived",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+On each route that it serves by granting shared storage, a Zero-Copy binding *MUST* hand each received frame to the Language Library in the slot in which the frame arrived.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by granting shared storage
+Verification:: test, review (<<case-zrcv1,ZRCV1>>, <<case-zrcv2,ZRCV2>>)
+
+*Rationale.*
+Where a route is served by a copy instead, the copied storage is not presented as granted (xref:../bindings/zerocopy.adoc#req-binding-lending-copy-not-lent[copied storage is not presented as granted]), and the route's report says so.
+
+[.rule-id]
+~<<req-utransport-zerocopy-receive-read-only,[req&#126;utransport-zerocopy-receive-read-only&#126;1]>>~
+
+[[req-utransport-zerocopy-receive-read-only]]
+[.specitem,oft-sid="req~utransport-zerocopy-receive-read-only~1",oft-title="A Zero-Copy binding hands each received frame to the Language Library read-only",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+On each route that it serves by granting shared storage, a Zero-Copy binding *MUST NOT* hand the Language Library a received frame through access that can write the frame's slot.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by granting shared storage
+Verification:: review, test (<<case-zrcv3,ZRCV3>>, <<case-zrcv4,ZRCV4>>)
+
+*Rationale.*
+Other receivers read the same slot, so a receiver that could write it would change what they read (xref:../bindings/zerocopy.adoc#req-binding-lending-frame-unwritten[binding never writes held frame storage]).
+
+[.rule-id]
+~<<req-utransport-zerocopy-receive-no-copy,[req&#126;utransport-zerocopy-receive-no-copy&#126;1]>>~
+
+[[req-utransport-zerocopy-receive-no-copy]]
+[.specitem,oft-sid="req~utransport-zerocopy-receive-no-copy~1",oft-title="A Zero-Copy binding copies no received payload",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+On each route that it serves by granting shared storage, a Zero-Copy binding *MUST NOT* copy the payload of a frame that it hands to the Language Library.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by granting shared storage
+Verification:: review (<<case-zrcv5,ZRCV5>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-receive-attributes-unchanged,[req&#126;utransport-zerocopy-receive-attributes-unchanged&#126;1]>>~
+
+[[req-utransport-zerocopy-receive-attributes-unchanged]]
+[.specitem,oft-sid="req~utransport-zerocopy-receive-attributes-unchanged~1",oft-title="A Zero-Copy binding hands the Language Library each received frame's attributes as they arrived",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* hand the Language Library the `UAttributes` of each received frame with no change to any attribute that arrived with it.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrcv6,ZRCV6>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-receive-payload-presence,[req&#126;utransport-zerocopy-receive-payload-presence&#126;1]>>~
+
+[[req-utransport-zerocopy-receive-payload-presence]]
+[.specitem,oft-sid="req~utransport-zerocopy-receive-payload-presence~1",oft-title="A Zero-Copy binding hands the Language Library whether each received frame has a payload",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* hand the Language Library, with each received frame, whether the frame arrived with a payload.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrcv7,ZRCV7>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-receive-payload-length,[req&#126;utransport-zerocopy-receive-payload-length&#126;1]>>~
+
+[[req-utransport-zerocopy-receive-payload-length]]
+[.specitem,oft-sid="req~utransport-zerocopy-receive-payload-length~1",oft-title="A Zero-Copy binding hands the Language Library each received payload with the length that was sent",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* hand the Language Library each received payload with a usable length equal to the payload length that the sender's Language Library gave the frame.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrcv8,ZRCV8>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-receive-malformed-not-handed,[req&#126;utransport-zerocopy-receive-malformed-not-handed&#126;1]>>~
+
+[[req-utransport-zerocopy-receive-malformed-not-handed]]
+[.specitem,oft-sid="req~utransport-zerocopy-receive-malformed-not-handed~1",oft-title="A Zero-Copy binding hands the Language Library no arrival that does not hold a frame of the route",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* hand the Language Library an arrival whose envelope does not hold a frame of the route on which it arrived.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test, review, fault-injection (<<case-zrcv9,ZRCV9>>, <<case-zrcv10,ZRCV10>>, xref:../bindings/lola/routing-hints-and-general-rules.adoc#case-hu8[HU8])
+
+*Rationale.*
+The binding reads its own envelope, never the payload; whether the payload's bytes decode is the route's wire's question, asked only by an endpoint (<<wire-formats-and-library-duties.adoc#zerocopy-wires,in-place Pluggable-Wire formats>>).
+
+==== Verification cases
+
+For all verification cases in this chapter, record the binding's capabilities and each route's delivery method, frame lifetime, queue depth, slot limits and overflow policy.
+Run each reachable variant on a prepared route with the required method and state. Record the constraint and review the relevant path for every unreachable variant.
+Use separate runs for incompatible settings. Use an external scheduler to pause and resume a callback at a recorded event without making the sink wait.
+Match callbacks by route and arrival, including delayed and repeated calls. Record initial storage counts. Release all remaining received frame leases and unsent slots at the end of each run.
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+| [[case-zrcv1]]ZRCV1 | test | On a granted-storage route, identify the published slot and payload offset. Verify the receiver exposes the same backing slot at that offset using the receiver's mapping. | <<req-utransport-zerocopy-receive-in-arrival-slot,Received frame delivered in its arrival slot>>
+| [[case-zrcv2]]ZRCV2 | review | Artifact: the binding's receive path on granted-storage routes. Accept when every delivered `ReceivedFrame` points directly to the arrival slot rather than copied or staging storage. | <<req-utransport-zerocopy-receive-in-arrival-slot,Received frame delivered in its arrival slot>>
+| [[case-zrcv3]]ZRCV3 | review | Review the granted-storage receive path and `ReceivedFrame` interface. Accept when the access handed to the Language Library cannot write the slot. | <<req-utransport-zerocopy-receive-read-only,Received frame handed to library read-only>>
+| [[case-zrcv4]]ZRCV4 | test | On granted storage, exercise each frame operation with a fresh lease. Compare bytes against the arrival snapshot while held. Trace release for writes through the issued access without dereferencing an expired lease. | <<req-utransport-zerocopy-receive-read-only,Received frame handed to library read-only>>
+| [[case-zrcv5]]ZRCV5 | review | Artifact: the binding's receive path on granted-storage routes. Accept when zero payload byte copies occur between arrival and transfer. | <<req-utransport-zerocopy-receive-no-copy,A Zero-Copy binding copies no received payload>>
+| [[case-zrcv6]]ZRCV6 | test | Use separate valid frames for each supported message type. Cover each applicable common and type-specific attribute across those frames and compare the transferred attributes to the arriving values. | <<req-utransport-zerocopy-receive-attributes-unchanged,Received frame attributes arrive unchanged at library>>
+| [[case-zrcv7]]ZRCV7 | test | a frame sent with a payload and a frame sent without one, each handed to the Language Library with the same presence | <<req-utransport-zerocopy-receive-payload-presence,Received frame reports whether payload is present>>
+| [[case-zrcv8]]ZRCV8 | test | For each reachable payload length among zero, one, intermediate lengths and the route bound, compare the usable length at transfer to the length the sender recorded. | <<req-utransport-zerocopy-receive-payload-length,Received payload preserves transmitted byte length>>
+| [[case-zrcv9]]ZRCV9 | test | an arrival with a damaged envelope and an arrival for another route, neither handed to the Language Library | <<req-utransport-zerocopy-receive-malformed-not-handed,Malformed arrivals never handed to Language Library>>
+| [[case-zrcv10]]ZRCV10 | review | Review every path from arrival to transfer. Accept when an envelope lacking a frame of the arrival route can never reach the Language Library as that route's frame. | <<req-utransport-zerocopy-receive-malformed-not-handed,Malformed arrivals never handed to Language Library>>
+|===
+
+[[zerocopy-pull]]
+=== Pull receive
+
+A pull `receive` is a nonblocking attempt returning one of these outcomes: a read-only lease to the least recent queued frame, an empty outcome, or an error carrying a cause `UCode`.
+A fault takes precedence even when the queue holds a frame. Applying the xref:../../basics/operations.adoc#term-overflow-policy[declared overflow policy], for example `evict-oldest` or `refuse-newest`, is ordinary operation under the xref:../../basics/operations.adoc#def-up-pull-overrun-fault[pull overrun definition].
+The guide below applies to a known route served by pull; route lookup and delivery-method dispatch run first — for direct binding calls, an unknown or torn-down route on a pull-capable binding fails `UCode.NotFound` (<<req-utransport-zerocopy-unknown-route-pull-not-found,unknown-route pull>>), while Language Library pull calls on unknown or push routes follow xref:../utransport-owned/wire-formats-and-library-duties.adoc#owned-frame-outcomes[Language Library outcomes] (`UCode.NotFound` for unknown routes, `UCode.Unimplemented` on push-only bindings, and `UCode.FailedPrecondition` on dual-method bindings for a known push route).
+
+.Zero-Copy pull-route outcome guide for a known, pull-served route
+[cols="3,3,4",options="header"]
+|===
+| Operation and queue state | Outcome | Governing rules
+| `receive` meets no fault and queue holds frames | Least recent frame lease returned without waiting | <<req-utransport-zerocopy-pull-one-of-three,Pull outcomes>>, <<req-utransport-zerocopy-pull-least-recent,queue order>>, <<req-utransport-zerocopy-pull-no-wait,arrival wait prohibition>>
+| `receive` meets no fault and queue is empty | Empty outcome (no error) returned without waiting | <<req-utransport-zerocopy-pull-empty-outcome,Empty queue outcome>>, <<req-utransport-zerocopy-pull-no-wait,arrival wait prohibition>>
+| `receive` encounters a fault, such as link loss or a pull overrun, at any queue depth | Error carrying the fault's `UCode` (never empty, never masked by a queued frame) | <<req-utransport-zerocopy-pull-fault-not-empty,Empty outcome exclusion>>, <<req-utransport-zerocopy-pull-fault-error,fault precedence>>, <<req-utransport-zerocopy-pull-error-cause,error cause>>
+| Frame arrives while pull queue is at route `queue_depth` | Declared overflow policy applied | <<req-utransport-zerocopy-pull-queue-overflow,pull queue overflow policy>>
+| `activate` or `detachSink` called on a pull route | `UCode.FailedPrecondition` (queue stays served) | <<req-utransport-zerocopy-pull-activate-refused,activate pull refused>>; <<req-utransport-zerocopy-pull-detach-refused,detach pull refused>>
+|===
+
+[source]
+----
+receive(route: PreparedRoute) : PullOutcome
+----
+
+.`receive` parameters
+[horizontal]
+`route` (`PreparedRoute`):: The route whose queue to take the least recent frame from.
+`result` (`PullOutcome`):: `frame` (a read-only lease), `empty` or `error(UCode)`. The <<zerocopy-pull,decision table>> gives fault priority and queue order.
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-one-of-three,[req&#126;utransport-zerocopy-pull-one-of-three&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-one-of-three]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-one-of-three~1",oft-title="A Zero-Copy binding ends each pull receive with a frame, an empty outcome or an error",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST* end each receive on a route that it serves by pull with exactly one of these outcomes: a frame, an empty outcome, or an error that carries a `UCode`.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test (<<case-zpul1,ZPUL1>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-least-recent,[req&#126;utransport-zerocopy-pull-least-recent&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-least-recent]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-least-recent~1",oft-title="A Zero-Copy binding ends a fault-free pull receive on a nonempty queue with the least recent queued frame",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST* end a receive on a route that it serves by pull, where the receive meets no fault (importing xref:../../basics/operations.adoc#def-up-pull-overrun-fault[pull overrun fault definition]) and the route's queue holds at least one frame, with read-only access to the least recent frame of the route's queue.
+
+The least recent frame is the frame that has been in the queue longest by arrival at the binding. Returning it removes it from the queue, so the next receive sees the following frame. For this rule, the queue holds each frame that has been admitted to this receiver's pull queue under the route's declared overflow policy and has not since been returned by a receive, evicted under the route's declared overflow policy, lost to a pull overrun fault or released by teardown. An earlier receive that ended with the empty outcome or with an error is none of these, so the frame that it left least recent is still the least recent frame.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test (<<case-zpul2,ZPUL2>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-empty-outcome,[req&#126;utransport-zerocopy-pull-empty-outcome&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-empty-outcome]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-empty-outcome~1",oft-title="A Zero-Copy binding ends a fault-free pull receive on an empty queue with the empty outcome",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST* end a receive on a route that it serves by pull with the empty outcome where the receive meets no fault (importing xref:../../basics/operations.adoc#def-up-pull-overrun-fault[pull overrun fault definition], under which normal execution of the route's declared overflow policy is not a fault) and the route's queue holds no frame.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test (<<case-zpul3,ZPUL3>>)
+
+*Rationale.*
+An empty queue is an ordinary state of a pull route and not a failure, so it is an outcome of its own and never an error code; a receive that meets a fault is not empty, whatever the queue holds (<<req-utransport-zerocopy-pull-fault-not-empty,Pull receive fault never reported as empty>>).
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-fault-not-empty,[req&#126;utransport-zerocopy-pull-fault-not-empty&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-fault-not-empty]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-fault-not-empty~1",oft-title="A Zero-Copy binding does not report a pull receive that meets a fault as empty",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST NOT* end a receive on a route that it serves by pull with the empty outcome where the receive meets a fault (importing xref:../../basics/operations.adoc#def-up-pull-overrun-fault[pull overrun fault definition], under which normal execution of the route's declared overflow policy is not a fault).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test (<<case-zpul4,ZPUL4>>, <<case-zpul5,ZPUL5>>)
+
+*Rationale.*
+Masking a fault as an empty queue would let a reader poll a broken route forever; the receive ends with an error instead (<<req-utransport-zerocopy-pull-fault-error,Pull receive encountering a fault returns error>>), which carries the `UCode` of the fault (<<req-utransport-zerocopy-pull-error-cause,Pull receive error names cause via UCode>>).
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-fault-error,[req&#126;utransport-zerocopy-pull-fault-error&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-fault-error]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-fault-error~1",oft-title="A Zero-Copy binding ends a pull receive that meets a fault with an error",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST* end a receive on a route that it serves by pull with an error where the receive meets a fault (importing xref:../../basics/operations.adoc#def-up-pull-overrun-fault[pull overrun fault definition], under which normal execution of the route's declared overflow policy is not a fault), whether or not the route's queue holds a frame.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test (<<case-zpul2,ZPUL2>>, <<case-zpul6,ZPUL6>>, <<case-zpul7,ZPUL7>>)
+
+*Rationale.*
+Returning a queued frame would hide the fault. The failed receive itself takes no frame from the queue (<<req-utransport-zerocopy-pull-least-recent,least recent frame rule>>), so a later fault-free receive returns the oldest frame still queued, or the empty outcome if none is. Whether frames are still queued then depends on what happened meanwhile, not on the failed receive: a frame can leave the queue by eviction under `evict-oldest` or by route teardown, and a destructive fault such as a pull overrun can mean that frames were lost before they reached the queue (xref:../../basics/operations.adoc#def-up-pull-overrun-fault[pull overrun fault definition]). Which `UCode` the error carries is stated by <<req-utransport-zerocopy-pull-error-cause,Pull receive error names cause via UCode>>.
+An overrun fault is strictly a xref:../../basics/operations.adoc#term-pull-overrun-fault[pull overrun fault] outside the route's declared overflow policy; an eviction under `evict-oldest` or a refusal under `refuse-newest` is normal overflow-policy execution and is not a fault, and any per-receiver drop counters stay in binding-specific records.
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-no-wait,[req&#126;utransport-zerocopy-pull-no-wait&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-no-wait]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-no-wait~1",oft-title="A Zero-Copy binding does not wait for an arrival in a pull receive",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST NOT* wait for a frame to arrive in a receive on a route that it serves by pull.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test, review (<<case-zpul8,ZPUL8>>, <<case-zpul9,ZPUL9>>)
+
+*Rationale.*
+Waiting receives live in the Language Library above this nonblocking attempt (xref:../utransport-owned/receive-and-teardown.adoc#rationale-pull-nonblocking-attempt[pull nonblocking-attempt rationale]).
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-error-cause,[req&#126;utransport-zerocopy-pull-error-cause&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-error-cause]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-error-cause~1",oft-title="A Zero-Copy binding names the cause of a pull receive's error with its UCode",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST* give each error outcome of a receive on a route that it serves by pull a `UCode` that names the cause of the failure.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test (<<case-zpul10,ZPUL10>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-queue-overflow,[req&#126;utransport-zerocopy-pull-queue-overflow&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-queue-overflow]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-queue-overflow~1",oft-title="A Zero-Copy binding applies the route's declared overflow policy to a full pull queue",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST* apply the route's declared overflow policy to a frame that arrives on a route that it serves by pull while that route's queue holds as many frames as the route's queue depth.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test (<<case-zpul11,ZPUL11>>)
+
+*Rationale.*
+A route's queue depth is computed from its declared load (xref:../../basics/resources/startup-capacities.adoc#req-sdk-memory-queue-depth-computed[route queue depth computed from worst-case load]), and its overflow policy is part of its QoS; where the policy waits, the Language Library's xref:../../basics/operations.adoc#term-nonblocking-attempt[nonblocking attempt] says that it cannot proceed now instead.
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-activate-refused,[req&#126;utransport-zerocopy-pull-activate-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-activate-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-activate-refused~1",oft-title="A Zero-Copy binding refuses the activation of a route that it serves by pull",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.FailedPrecondition`, the activation of a route that it serves by pull.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test (<<case-zpul12,ZPUL12>>)
+
+*Rationale.*
+The same `UCode.FailedPrecondition` versus `UCode.Unimplemented` distinction applies as on Owned routes (xref:../utransport-owned/receive-and-teardown.adoc#rationale-pull-activate-detach-precondition[pull activation and detach refusal rationale]).
+
+[.rule-id]
+~<<req-utransport-zerocopy-pull-detach-refused,[req&#126;utransport-zerocopy-pull-detach-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-pull-detach-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-pull-detach-refused~1",oft-title="A Zero-Copy binding refuses a sink detach on a route that it serves by pull",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.FailedPrecondition`, the detach of a sink from a route that it serves by pull.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by pull
+Verification:: test (<<case-zpul13,ZPUL13>>)
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+| [[case-zpul1]]ZPUL1 | test | pull receives on a route with queued frames, on a route with an empty queue and on a route whose middleware fails, each ending with exactly one outcome | <<req-utransport-zerocopy-pull-one-of-three,Pull receive returns frame, empty outcome, or error>>
+| [[case-zpul2]]ZPUL2 | test | Queue three distinguishable frames in known arrival order where capacity permits. Otherwise use the largest supported batch below three and repeat to cover three arrivals. With no fault or overflow, verify each receive returns a frame, never the empty outcome, that it is the oldest remaining frame, and release it; a further receive returns the empty outcome. Then, with no other consumer of the route and no further arrivals, queue one frame, inject a non-destructive fault such as a lost middleware link that leaves the queue intact, and receive (error, per ZPUL7). Clear the fault and receive again: the same frame is returned, because the failed receive removed none. A destructive pull overrun is outside this step; ZPUL5 and ZPUL7 cover its error. | <<req-utransport-zerocopy-pull-least-recent,Pull receive returns least recent queued frame>>, <<req-utransport-zerocopy-pull-fault-error,Pull receive encountering a fault returns error>>
+| [[case-zpul3]]ZPUL3 | test | a pull receive that meets no fault on a route whose queue holds no frame, ending with the empty outcome and with no error | <<req-utransport-zerocopy-pull-empty-outcome,Fault-free pull on empty queue returns empty outcome>>
+| [[case-zpul4]]ZPUL4 | test | a pull receive on a route whose queue holds no frame while the middleware's link is lost, ending with an error (for example `UCode.Unavailable`) and not with the empty outcome | <<req-utransport-zerocopy-pull-fault-not-empty,Pull receive fault never reported as empty>>
+| [[case-zpul5]]ZPUL5 | test | a pull receive on a route whose queue holds no frame after the middleware reported a xref:../../basics/operations.adoc#term-pull-overrun-fault[pull overrun fault] on the route's queue, ending with an error (for example `UCode.DataLoss`) and not with the empty outcome | <<req-utransport-zerocopy-pull-fault-not-empty,Pull receive fault never reported as empty>>
+| [[case-zpul6]]ZPUL6 | test | a pull receive on a route whose queue holds no frame while the middleware's link is lost, ending with an error (for example `UCode.Unavailable`) | <<req-utransport-zerocopy-pull-fault-error,Pull receive encountering a fault returns error>>
+| [[case-zpul7]]ZPUL7 | test | a pull receive on a route whose queue holds a frame while the middleware's link is lost, and one after the middleware reported a xref:../../basics/operations.adoc#term-pull-overrun-fault[pull overrun fault] on the route's queue, each ending with an error (for example `UCode.Unavailable` or `UCode.DataLoss`) and not with the queued frame | <<req-utransport-zerocopy-pull-fault-error,Pull receive encountering a fault returns error>>
+| [[case-zpul8]]ZPUL8 | test | With an empty queue and no fault, call `receive` without supplying an arrival. Verify an empty outcome and no wait for arrival. Apply a setup bound only where separately specified. A harness watchdog guards the run. | <<req-utransport-zerocopy-pull-no-wait,Pull receive never waits for frame arrival>>
+| [[case-zpul9]]ZPUL9 | review | Review every binding `receive` path. Accept when no path waits for a frame to arrive. | <<req-utransport-zerocopy-pull-no-wait,Pull receive never waits for frame arrival>>
+| [[case-zpul10]]ZPUL10 | test | a pull receive during an injected middleware failure, ending with an error whose `UCode` names that failure | <<req-utransport-zerocopy-pull-error-cause,Pull receive error names cause via UCode>>
+| [[case-zpul11]]ZPUL11 | test | frames arriving on a full pull queue under each overflow policy that the binding serves, each handled as the route declares | <<req-utransport-zerocopy-pull-queue-overflow,Full pull queue applies declared overflow policy>>
+| [[case-zpul12]]ZPUL12 | test | an activation on a pull route, refused with `UCode.FailedPrecondition`, with the route's queue still served | <<req-utransport-zerocopy-pull-activate-refused,Zero-Copy binding refuses activating a pull route>>
+| [[case-zpul13]]ZPUL13 | test | a sink detach on a pull route, refused with `UCode.FailedPrecondition`, with the route's queue still served | <<req-utransport-zerocopy-pull-detach-refused,Zero-Copy binding refuses sink detach on pull route>>
+|===
+
+[[zerocopy-push]]
+=== Push delivery: attaching, activating and detaching a sink
+
+The Language Library attaches one `FrameSink` to each push route in initialization mode and activates delivery in runtime mode.
+Calls to one route's sink arrive in order and never overlap; a sink can send on another route, detach itself, or tear down its own route from within its callback without self-deadlocking.
+Detaching a route's sink attachment stops future calls on that attachment and waits only for any running call dispatched for that target route's sink attachment to return (never for another route's independent attachment of the same sink object), unless the detach is made from within that very call: whether it waits depends on the identity of the calling callback, not on the thread it runs on. It also cancels queued undelivered frames on that route, returning their storage to the route; state exclusive to that attachment can be reclaimed once an outside detach returns, while any state shared with remaining users (including another live attachment of the same sink object) or referenced by a self-detaching callback stays valid until every such callback returns (xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-sink-state-kept-while-called[sink state stays valid during sink invocation]).
+<<zerocopy-push-outcomes,The Zero-Copy push outcomes table>> shows successful transitions and the errors for the listed route states. Check delivery support before applying a binding rule scoped to push.
+
+[source]
+----
+attachSink(route: PreparedRoute, sink: FrameSink) : UStatus
+activate(route: PreparedRoute) : UStatus
+detachSink(route: PreparedRoute) : UStatus
+onFrame(frame: ReceivedFrame)
+----
+
+.Push delivery parameters
+[horizontal]
+`route` (`PreparedRoute`):: The route that the binding serves by push.
+`sink` (`FrameSink`):: (attachSink) The sink that the binding calls for each frame of the route.
+`frame` (`ReceivedFrame`):: (onFrame) A borrowed frame, valid for the call, or a retained frame that the Language Library keeps until it releases it, as the binding declares for the route.
+
+[[zerocopy-push-outcomes]]
+.Outcomes of the push-delivery operations of a Zero-Copy binding
+[cols="3,2,3",options="header"]
+|===
+| Operation, and the state of the route | Outcome | Item
+| An attach on a push route with no sink attached, in initialization mode | On success the sink is attached. Delivery awaits activation. | <<req-utransport-zerocopy-push-not-before-activate,Activation barrier>>, xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-sink-attach-initialization[attachment phase]
+| An attach on a push route that already has a sink | `UCode.AlreadyExists` | <<req-utransport-zerocopy-push-second-sink-refused,Zero-Copy binding refuses second push-route sink>>
+| An activation on a push route that has a sink and whose delivery is not yet active | On success the sink receives each new QoS-kept arrival unless canceled before transfer. | <<req-utransport-zerocopy-push-each-kept-frame,Active delivery and cancellation>>
+| An activation on a push route that has no sink attached | `UCode.FailedPrecondition` | <<req-utransport-zerocopy-push-activate-no-sink-refused,Zero-Copy binding refuses activating sinkless push route>>
+| An activation on a route whose delivery has already been activated | `UCode.FailedPrecondition` | <<req-utransport-zerocopy-push-activate-repeat-refused,Zero-Copy binding refuses duplicate route activation>>
+| A detach on a push route that has a sink | On success no new call to the detached sink starts after return. | <<req-utransport-zerocopy-push-detach-no-new-call,Detach cutoff>>
+| A detach on a push route that has no sink attached | `UCode.FailedPrecondition` | <<req-utransport-zerocopy-push-detach-no-sink-refused,Zero-Copy binding refuses detaching sinkless push route>>
+| An activation or a detach on a route served by pull | `UCode.FailedPrecondition` | <<req-utransport-zerocopy-pull-activate-refused,Zero-Copy binding refuses activating a pull route>>, <<req-utransport-zerocopy-pull-detach-refused,Zero-Copy binding refuses sink detach on pull route>>
+| Binding implementing push, unknown or torn-down route, `attachSink`, `activate` or `detachSink` | `UCode.NotFound` | <<req-utransport-zerocopy-unknown-route-attach-not-found,Unknown route attachment>>, <<req-utransport-zerocopy-unknown-route-activate-not-found,unknown route activation>>, <<req-utransport-zerocopy-unknown-route-detach-not-found,unknown route detachment>>
+| Language Library sink attachment on an offered route whose binding lacks push delivery | `UCode.Unimplemented` | xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-attach-unimplemented[Missing push support]
+| Language Library attach on a known pull route served by a dual-method binding | `UCode.FailedPrecondition` | xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-attach-failed-precondition[Pull route attachment]
+| Language Library attach, activation or detach on an unknown or torn-down route | `UCode.NotFound` | xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-unknown-route-attach[Unknown route attachment], xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-unknown-route-activate[unknown route activation], xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-unknown-route-detach[unknown route detachment]
+|===
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-second-sink-refused,[req&#126;utransport-zerocopy-push-second-sink-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-push-second-sink-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-second-sink-refused~1",oft-title="A Zero-Copy binding refuses a second sink on a push route",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.AlreadyExists`, an attach of a sink to a route that already has a sink attached.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh1,ZPSH1>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-activate-no-sink-refused,[req&#126;utransport-zerocopy-push-activate-no-sink-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-push-activate-no-sink-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-activate-no-sink-refused~1",oft-title="A Zero-Copy binding refuses the activation of a push route that has no sink",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.FailedPrecondition`, the activation of a push route that has no sink attached.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh2,ZPSH2>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-activate-repeat-refused,[req&#126;utransport-zerocopy-push-activate-repeat-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-push-activate-repeat-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-activate-repeat-refused~1",oft-title="A Zero-Copy binding refuses a second activation of a route",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.FailedPrecondition`, the activation of a route whose delivery has already been activated.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh3,ZPSH3>>)
+
+*Rationale.*
+The same repeat-activation refusal rule applies as on Owned routes (xref:../utransport-owned/receive-and-teardown.adoc#rationale-push-repeat-activation-refused[repeat activation refusal rationale]).
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-detach-no-sink-refused,[req&#126;utransport-zerocopy-push-detach-no-sink-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-push-detach-no-sink-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-detach-no-sink-refused~1",oft-title="A Zero-Copy binding refuses a detach from a push route that has no sink",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.FailedPrecondition`, the detach of a sink from a push route that has no sink attached.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh4,ZPSH4>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-not-before-activate,[req&#126;utransport-zerocopy-push-not-before-activate&#126;1]>>~
+
+[[req-utransport-zerocopy-push-not-before-activate]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-not-before-activate~1",oft-title="A Zero-Copy binding calls no sink before its route's delivery is activated",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* call a route's sink before the route's delivery has been activated.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh5,ZPSH5>>)
+
+*Rationale.*
+This rule and <<req-utransport-zerocopy-push-each-kept-frame,Active push route delivers every kept frame>> together leave one case open on purpose: the fate of a frame that arrives before activation is implementation-defined. A binding can drop it, or keep it under the route's QoS and queue depth and hand it to the sink after activation in arrival order; either way no call happens before activation, and a kept frame still occupies the route's queue.
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-attached-sink-only,[req&#126;utransport-zerocopy-push-attached-sink-only&#126;2]>>~
+
+[[req-utransport-zerocopy-push-attached-sink-only]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-attached-sink-only~2",oft-title="A Zero-Copy binding hands a push route's frames only through that route's sink attachment",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* dispatch a frame that arrived on one route through another route's sink attachment.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh6,ZPSH6>>)
+
+*Rationale.*
+Each attachment of a sink object to a route is an independent sink attachment (xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-sink-state-kept-while-called[independent per-route sink attachments]).
+Where a binding permits attaching one sink object `S` independently to two routes `A` and `B`, the delivery target for frames arriving on `A` is ``A``'s attachment of `S`; frames arriving on `A` are dispatched only through ``A``'s attachment and never through ``B``'s attachment.
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-each-kept-frame,[req&#126;utransport-zerocopy-push-each-kept-frame&#126;1]>>~
+
+[[req-utransport-zerocopy-push-each-kept-frame]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-each-kept-frame~1",oft-title="A Zero-Copy binding hands each kept frame of an active push route to its sink",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* hand each frame that arrives on an active push route, and that the route's QoS keeps, to the route's sink, other than a frame that a detach of that sink, a teardown of that route or a teardown of its transport cancels before the frame is handed to the sink.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh7,ZPSH7>>, <<case-zpsh8,ZPSH8>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-at-most-once,[req&#126;utransport-zerocopy-push-at-most-once&#126;1]>>~
+
+[[req-utransport-zerocopy-push-at-most-once]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-at-most-once~1",oft-title="A Zero-Copy binding hands each arrived frame to its sink at most once",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* hand one arrived frame to a route's sink more than once.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh9,ZPSH9>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-arrival-order,[req&#126;utransport-zerocopy-push-arrival-order&#126;1]>>~
+
+[[req-utransport-zerocopy-push-arrival-order]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-arrival-order~1",oft-title="A Zero-Copy binding hands a push route's frames to its sink in order of arrival",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* hand the frames of a push route to the route's sink in the order in which they arrived on the route.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh10,ZPSH10>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-calls-serialized,[req&#126;utransport-zerocopy-push-calls-serialized&#126;1]>>~
+
+[[req-utransport-zerocopy-push-calls-serialized]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-calls-serialized~1",oft-title="A Zero-Copy binding makes no two concurrent calls to one route's sink",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* start a call to a route's sink while another call to that route's sink is running.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test, review (<<case-zpsh11,ZPSH11>>, <<case-zpsh12,ZPSH12>>)
+
+*Rationale.*
+The binding serializes callbacks for each route. Callbacks on different routes can overlap, so the Language Library cannot rely on this guarantee to protect state shared across routes.
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-overflow,[req&#126;utransport-zerocopy-push-overflow&#126;1]>>~
+
+[[req-utransport-zerocopy-push-overflow]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-overflow~1",oft-title="A Zero-Copy binding applies the route's declared overflow policy while a push route's sink is busy",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* apply the route's declared overflow policy to a frame that arrives on a push route while that route holds, undelivered, as many frames as the route's queue depth.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh13,ZPSH13>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-detach-no-new-call,[req&#126;utransport-zerocopy-push-detach-no-new-call&#126;1]>>~
+
+[[req-utransport-zerocopy-push-detach-no-new-call]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-detach-no-new-call~1",oft-title="A Zero-Copy binding starts no call to a sink after its detach returns",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* start a call to a route's sink after the detach of that sink has returned.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh14,ZPSH14>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-detach-waits-running,[req&#126;utransport-zerocopy-push-detach-waits-running&#126;2]>>~
+
+[[req-utransport-zerocopy-push-detach-waits-running]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-detach-waits-running~2",oft-title="A detach returns only after the running calls to its target route's sink attachment have ended",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* return from the detach of a target route's sink attachment while a call dispatched for that target route's sink attachment — other than a call from within which that detach was made — is running.
+A call running for another route's independent attachment of the same sink object is outside this barrier.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh15,ZPSH15>>)
+
+*Rationale.*
+Each attachment of a sink object to a route is an independent sink attachment (<<req-utransport-zerocopy-push-calls-serialized,per-route serialization>>).
+Scoping the detach barrier strictly to the target route's sink attachment (`A`) prevents a callback on another route's independent attachment (`B`) of the same shared sink object from blocking ``A``'s detach.
+Once an outside detach of `A` returns, no call for `A` is left running, so the Language Library can reclaim state **exclusive to attachment `A`**; any state **shared with remaining users (including another live attachment `B`)** stays valid and synchronized until every remaining user has detached or torn down and its running calls have returned (xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-sink-state-kept-while-called[sink state stays valid during sink invocation]).
+A self-detach made from within a call on `A` leaves that one call running until it returns.
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-detach-from-sink,[req&#126;utransport-zerocopy-push-detach-from-sink&#126;1]>>~
+
+[[req-utransport-zerocopy-push-detach-from-sink]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-detach-from-sink~1",oft-title="A detach made from within its own sink does not wait for that call",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* make the detach of a sink, called from within a call to that sink, wait for that call to end.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh16,ZPSH16>>)
+
+*Rationale.*
+Waiting for the call from which the detach was made would wait for itself.
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-detach-queued-returned,[req&#126;utransport-zerocopy-push-detach-queued-returned&#126;1]>>~
+
+[[req-utransport-zerocopy-push-detach-queued-returned]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-detach-queued-returned~1",oft-title="A Zero-Copy binding returns the storage of each undelivered frame at its sink's detach",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* return, at the detach of a route's sink, this receiver's hold on the storage of each frame of that route that it has not handed to that sink, once for each such frame.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh17,ZPSH17>>, <<case-zpsh18,ZPSH18>>)
+
+*Rationale.*
+A detach leaves no sink to hand a queued frame to, so the frame is canceled for this receiver and its hold is returned, once. Returning that hold is not the same as freeing the backing slot. Where a second receiver also holds a lease on the same published slot, that receiver keeps its read access, and the backing slot stays unavailable for a new grant until that lease has also ended and every return has completed (xref:../../basics/ownership.adoc#req-sdk-owned-frame-held-not-reused[held storage not reused]).
+The frame of the call from which a sink detaches itself is not undelivered: a borrowed frame stays valid until that call returns, and a retained frame until the Language Library releases it (<<req-utransport-zerocopy-push-borrowed-valid,Call-scoped push frame stays valid during callback>>, <<req-utransport-zerocopy-push-retained-valid,Retained push frame stays valid until released>>).
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-send-from-sink,[req&#126;utransport-zerocopy-push-send-from-sink&#126;1]>>~
+
+[[req-utransport-zerocopy-push-send-from-sink]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-send-from-sink~1",oft-title="A Zero-Copy binding completes a send made from within a sink call",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* complete a send that the Language Library makes from within a call to a sink as it completes a send made outside such a call.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh19,ZPSH19>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-borrowed-valid,[req&#126;utransport-zerocopy-push-borrowed-valid&#126;1]>>~
+
+[[req-utransport-zerocopy-push-borrowed-valid]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-borrowed-valid~1",oft-title="A Zero-Copy binding keeps a borrowed frame valid until the call that passed it returns",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* keep the storage of a frame that a call to a sink passes as a borrowed frame unchanged until that call returns.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh20,ZPSH20>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-push-retained-valid,[req&#126;utransport-zerocopy-push-retained-valid&#126;1]>>~
+
+[[req-utransport-zerocopy-push-retained-valid]]
+[.specitem,oft-sid="req~utransport-zerocopy-push-retained-valid~1",oft-title="A Zero-Copy binding keeps a retained frame valid until the Language Library releases it",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* keep the storage of a frame that a call to a sink passes as a retained frame unchanged until the Language Library releases that frame.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zpsh21,ZPSH21>>)
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-zpsh1]]ZPSH1 | test | a second attach on a push route that has a sink, refused with `UCode.AlreadyExists`, with the first sink still attached | <<req-utransport-zerocopy-push-second-sink-refused,Zero-Copy binding refuses second push-route sink>>
+| [[case-zpsh2]]ZPSH2 | test | On a prepared push route without a sink, attempt activation and expect `UCode.FailedPrecondition`. If attachment is still available in initialization mode, attach and then activate the same route in runtime mode. Otherwise verify the successful sequence on a fresh instance. | <<req-utransport-zerocopy-push-activate-no-sink-refused,Zero-Copy binding refuses activating sinkless push route>>
+| [[case-zpsh3]]ZPSH3 | test | Activate an active push route again. Expect `UCode.FailedPrecondition` and continued delivery of each subsequent QoS-kept arrival exactly once in the absence of cancellation. | <<req-utransport-zerocopy-push-activate-repeat-refused,Zero-Copy binding refuses duplicate route activation>>
+| [[case-zpsh4]]ZPSH4 | test | a detach on a prepared push route with no sink, and a second detach after a successful one, each refused with `UCode.FailedPrecondition` and not with `UCode.NotFound` | <<req-utransport-zerocopy-push-detach-no-sink-refused,Zero-Copy binding refuses detaching sinkless push route>>
+| [[case-zpsh5]]ZPSH5 | test | Frames arrive on a push route between the attach and the activation; none is handed to the sink before the activation. After activation, record whether the binding drops those frames or hands them over, and check that the behavior is one of the two that the rule's rationale allows: dropped, or handed over in arrival order, at most once and within queue depth. | <<req-utransport-zerocopy-push-not-before-activate,No sink call before push route activation>>
+| [[case-zpsh6]]ZPSH6 | test | Where two push routes can coexist, (1) attach distinct sinks to routes `A` and `B` and check each delivery against the arrival route; and (2) where the binding permits attaching one sink object `S` independently to both `A` and `B`, repeat with `S` attached twice and record the target route attachment for each invocation, verifying every arrival on `A` is dispatched only through ``A``'s attachment (never through ``B``'s) and vice versa. Where only one route is supported (or shared-object multi-attachment is not supported), record the constraint and, for single-route bindings, inject a wrong-route envelope and check the transfer boundary under ZRCV9. | <<req-utransport-zerocopy-push-attached-sink-only,Push route delivers frames only to attached sink>>
+| [[case-zpsh7]]ZPSH7 | test | Record each arrival kept by QoS on an active push route without cancellation. Match one callback to each such arrival. | <<req-utransport-zerocopy-push-each-kept-frame,Active push route delivers every kept frame>>
+| [[case-zpsh8]]ZPSH8
+| test
+a|
+* On an active push route, queue a second QoS-kept frame during the first callback where possible. In separate runs have the callback detach its sink and tear down its route. If no frame can queue, still run both self-calls.
+* Check that the self-call returns before callback exit, no call overlaps or follows it, and any frame still queued at cancellation reaches no sink.
+| <<req-utransport-zerocopy-push-each-kept-frame,Active push route delivers every kept frame>>
+| [[case-zpsh9]]ZPSH9 | test | Record each arrival on an active push route and count matching callbacks. Expect at most one for each arrival, including under overflow. Check required delivery under ZPSH7. | <<req-utransport-zerocopy-push-at-most-once,Push route delivers each frame at most once>>
+| [[case-zpsh10]]ZPSH10 | test | Record arrival order and match each callback to its frame. Check that the delivered frames form an ordered subsequence of arrivals on that route. Check completeness for valid, active, QoS-kept, uncanceled arrivals in ZPSH7. | <<req-utransport-zerocopy-push-arrival-order,Push route delivers frames in arrival order>>
+| [[case-zpsh11]]ZPSH11 | test | a burst of frames on a push route with a sink that records overlapping calls, with no overlap recorded | <<req-utransport-zerocopy-push-calls-serialized,Zero-Copy binding serializes calls to route sink>>
+| [[case-zpsh12]]ZPSH12 | review | Artifact: the binding's push dispatch and callback serialization path. Accept when mutual exclusion prevents two concurrent calls to the same route's sink. | <<req-utransport-zerocopy-push-calls-serialized,Zero-Copy binding serializes calls to route sink>>
+| [[case-zpsh13]]ZPSH13 | test | With the sink busy, bring the undelivered count to the declared queue depth and inject another arrival for each supported policy. Compare the retained and refused frame identities with that policy. | <<req-utransport-zerocopy-push-overflow,Full push queue applies declared overflow policy>>
+| [[case-zpsh14]]ZPSH14 | test | frames arriving on a push route after its sink's detach returned, none handed to the detached sink | <<req-utransport-zerocopy-push-detach-no-new-call,No sink call starts after detach returns>>
+| [[case-zpsh15]]ZPSH15 | test | Call `detachSink` from outside while the target route's sink attachment (`A`) is held inside a callback on another thread (coordinated via the external scheduler), and verify `detachSink(A)` returns only after ``A``'s callback ends. Where the binding permits attaching one sink object `S` independently to two push routes (`A` and `B`), run callbacks on `A` and `B` concurrently with shared state plus state exclusive to `A`, call `detachSink(A)` from outside while `B` remains running, and verify `detachSink(A)` waits only for ``A``'s callback (not ``B``'s), starts no further call on `A`, permits reclaiming state exclusive to `A` after `detachSink(A)` returns, and leaves `B` running with shared state valid and synchronized until `B` also detaches or tears down and drains. | <<req-utransport-zerocopy-push-detach-waits-running,Sink detach waits for running sink callbacks>>
+| [[case-zpsh16]]ZPSH16 | test | a sink that detaches itself from within its own call, with the detach returning and the call then ending | <<req-utransport-zerocopy-push-detach-from-sink,Sink detach from own callback never waits>>
+| [[case-zpsh17]]ZPSH17
+| test
+a|
+* Suspend the active callback externally, queue frames where supported and start an outside detach. Resume the callback so the detach can finish.
+* At detach, identify all frames still undelivered. Check that none reaches the sink and that this receiver's hold on each is returned exactly once.
+* Where two receivers can share one published slot, let a second receiver hold a lease on a slot whose frame is still undelivered to the detaching sink. Count the canceled receiver's return once; the second receiver still reads the slot, and a grant needing that slot stays refused until the second lease ends and every return completes.
+| <<req-utransport-zerocopy-push-detach-queued-returned,Sink detach returns undelivered frame storage>>
+| [[case-zpsh18]]ZPSH18
+| test
+a|
+* Have the active callback detach its sink with a second QoS-kept frame queued where supported.
+* Observe detach return before callback exit, no overlapping or subsequent call, and exactly one storage return for each queued frame canceled by detach.
+| <<req-utransport-zerocopy-push-detach-queued-returned,Sink detach returns undelivered frame storage>>
+| [[case-zpsh19]]ZPSH19 | test | For each supported send path, including the callback’s route if it can send, compare sends inside and outside the callback under matching route conditions. Check equivalent completion, cause on failure and slot consumption. Where reachable, check a kept, uncanceled delivery at a receiving peer. | <<req-utransport-zerocopy-push-send-from-sink,Zero-Copy binding completes send made inside sink>>
+| [[case-zpsh20]]ZPSH20 | test | For borrowed delivery, compare attributes and any present payload to the arrival at callback end. Check that access ends on return. | <<req-utransport-zerocopy-push-borrowed-valid,Call-scoped push frame stays valid during callback>>
+| [[case-zpsh21]]ZPSH21 | test | For retained delivery, read the frame after callback return and again after further arrivals where capacity allows. Verify unchanged contents until release, then release it. | <<req-utransport-zerocopy-push-retained-valid,Retained push frame stays valid until released>>
+|===
+
+[[zerocopy-return]]
+=== Returning a received frame
+
+.Who ends a received frame's lease, by delivery path
+[cols="2,3,3,4",options="header"]
+|===
+| Delivery path | Who ends the lease | Last legal access | Earliest reuse of the backing slot
+| Push, borrowed frame | The binding, when `onFrame` returns; the sink calls no `release()` | Until `onFrame` returns (<<req-utransport-zerocopy-push-borrowed-valid,borrowed lifetime>>) | Once no receiver queue still keeps a frame on the slot, every receiver lease on it has ended, and every associated physical return (including any deferred return) has completed (xref:overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-slot-back[slot recovery], xref:overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-no-early-regrant[no early regrant])
+| Push, retained frame | The Language Library, by calling `release()` once | Until that `release()` call (<<req-utransport-zerocopy-push-retained-valid,retained lifetime>>) | Same three-part condition as above
+| Pull, frame from `receive` | The Language Library, by calling `release()` once | Until that `release()` call (<<req-utransport-zerocopy-teardown-held-frames-valid,held frames across teardown>>) | Same three-part condition as above
+|===
+
+Caller access ends when the xref:../bindings/zerocopy.adoc#req-binding-lending-frame-no-other-ending[lease ends]. The frame remains held until its physical return completes. The binding returns the frame exactly once through the xref:../bindings/zerocopy.adoc#req-binding-lending-frame-drop-return-channel[release handler or deferred return] under the xref:../bindings/zerocopy.adoc#req-binding-lending-frame-drop-returns[return requirement] and xref:../bindings/zerocopy.adoc#req-binding-lending-frame-drop-returns-once[single-return limit]. A xref:../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return] remains charged to the route until completion, so a released lease leaves the backing slot unavailable until that deferred return completes. Backing storage cannot be reused while any receiver queue still keeps a frame on it, any receiver holds a lease, or any physical return remains pending (xref:../../basics/ownership.adoc#req-sdk-owned-frame-held-not-reused[held storage not reused]).
+
+[[zerocopy-teardown]]
+=== Route teardown
+
+The Language Library calls `teardownRoute` when ending a route.
+After return, the route is unknown (`UCode.NotFound` on subsequent operations for implemented delivery methods, while repeated `teardownRoute` makes zero additional state changes; xref:../utransport-owned/wire-formats-and-library-duties.adoc#owned-frame-outcomes[Outcomes and error results]), no new sink calls start, and queued undelivered frames are returned to route storage.
+Outside the target route's own sink attachment, `teardownRoute` — including an outside repeat call made while the target attachment's callback is still running after tearing down its own route — waits only for that target attachment's running call to end (never for another route's independent attachment of the same sink object). Inside the target attachment's callback it returns without waiting for the calling callback.
+A borrowed frame remains valid through callback return (when the binding ends the lease and arranges its return without a sink `release()`). Retained push frames and pulled frames stay readable until the Language Library calls `release()`, and held transmit slots stay writable until released unsent or consumed by `send`.
+Sending a held slot after teardown fails with `UCode.NotFound` and consumes the slot once.
+
+[source]
+----
+teardownRoute(route: PreparedRoute)
+----
+
+[.rule-id]
+~<<req-utransport-zerocopy-teardown-no-sink-call,[req&#126;utransport-zerocopy-teardown-no-sink-call&#126;1]>>~
+
+[[req-utransport-zerocopy-teardown-no-sink-call]]
+[.specitem,oft-sid="req~utransport-zerocopy-teardown-no-sink-call~1",oft-title="A Zero-Copy binding calls no sink of a route after the route's teardown returns",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* call the sink of a route after the teardown of that route has returned.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zrtd1,ZRTD1>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-teardown-waits-running,[req&#126;utransport-zerocopy-teardown-waits-running&#126;3]>>~
+
+[[req-utransport-zerocopy-teardown-waits-running]]
+[.specitem,oft-sid="req~utransport-zerocopy-teardown-waits-running~3",oft-title="An outside route teardown by a Zero-Copy binding returns only after the running callback to its target route's sink attachment has ended",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* return from a call to `teardownRoute` for a target route — including a repeat `teardownRoute` called from outside while a callback dispatched for that target route's sink attachment is still running after tearing down its own route — while a call dispatched for that target route's sink attachment, other than a call from within which that `teardownRoute` call was made, is running.
+A call running for another route's independent attachment of the same sink object is outside this barrier.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zrtd2,ZRTD2>>)
+
+[NOTE]
+====
+As with <<req-utransport-zerocopy-push-detach-waits-running,sink detach>>, the teardown callback barrier is scoped strictly to the target route's sink attachment (`A`), not to unrelated attachments (`B`) of the same shared sink object.
+Once any outside `teardownRoute(A)` returns (first or repeat), no call for `A` is left running, so the Language Library can reclaim state **exclusive to attachment `A`**; any state **shared with remaining users (including another live attachment `B`)** stays valid and synchronized until every remaining user has detached or torn down and its running calls have returned (xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-sink-state-kept-while-called[sink state stays valid during sink invocation]).
+Retained push frames and pulled frames remain apart from sink state and stay valid until the Language Library releases them.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-teardown-from-sink,[req&#126;utransport-zerocopy-teardown-from-sink&#126;1]>>~
+
+[[req-utransport-zerocopy-teardown-from-sink]]
+[.specitem,oft-sid="req~utransport-zerocopy-teardown-from-sink~1",oft-title="A teardown made from within its route's sink does not wait for that call",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* make the teardown of a route, called from within a call to that route's sink, wait for that call to end.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zrtd3,ZRTD3>>)
+
+[NOTE]
+====
+Waiting for the call from which the teardown was made would wait for itself; state exclusive to that target attachment stays valid until that call returns, and any state shared with other attachments stays valid until every remaining user drains. An outside repeat `teardownRoute` arriving before that callback exits still waits at the callback barrier for that target attachment under <<req-utransport-zerocopy-teardown-waits-running,outside route teardown waits for running sink callback>>.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-teardown-queued-returned,[req&#126;utransport-zerocopy-teardown-queued-returned&#126;1]>>~
+
+[[req-utransport-zerocopy-teardown-queued-returned]]
+[.specitem,oft-sid="req~utransport-zerocopy-teardown-queued-returned~1",oft-title="A Zero-Copy binding returns the storage of each undelivered frame at a route's teardown",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* return, at the teardown of a route, this receiving route's hold on the storage of each frame of that route that it has not handed to the Language Library, once for each such frame.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrtd4,ZRTD4>>, <<case-zrtd5,ZRTD5>>)
+
+[NOTE]
+====
+As at a detach, returning a canceled frame's hold ends only this route's interest in it; a lease or queued frame that another receiver holds on the same backing slot keeps that slot unavailable until all receivers and physical returns clear (<<req-utransport-zerocopy-push-detach-queued-returned,detach cancellation>>).
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-teardown-held-frames-valid,[req&#126;utransport-zerocopy-teardown-held-frames-valid&#126;2]>>~
+
+[[req-utransport-zerocopy-teardown-held-frames-valid]]
+[.specitem,oft-sid="req~utransport-zerocopy-teardown-held-frames-valid~2",oft-title="A Zero-Copy binding keeps each retained push frame and pulled frame valid across its route's teardown until released",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* keep the storage of each retained push frame and each pulled frame whose lease the Language Library holds at a route's teardown unchanged until the Language Library releases that frame via `release()`.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrtd6,ZRTD6>>)
+
+[NOTE]
+====
+Borrowed push frames are not released by the Language Library: a borrowed frame active during self-teardown stays valid through callback return under <<req-utransport-zerocopy-push-borrowed-valid,borrowed push frame valid during callback>>, at which point the binding ends the lease and arranges its single return.
+For all frame classes, physical backing retention through any xref:../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return] remains governed separately by xref:../bindings/zerocopy.adoc#req-binding-lending-lent-storage[held storage lifetime] until physical return completes.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-teardown-held-loans-valid,[req&#126;utransport-zerocopy-teardown-held-loans-valid&#126;1]>>~
+
+[[req-utransport-zerocopy-teardown-held-loans-valid]]
+[.specitem,oft-sid="req~utransport-zerocopy-teardown-held-loans-valid~1",oft-title="A Zero-Copy binding keeps each held transmit slot valid across its route's teardown",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* keep the storage of each transmit slot that the Language Library holds at a route's teardown valid for writes until the Language Library's write access to that slot ends, either by releasing it unsent or by a send that consumes it, including a send refused with `UCode.NotFound`.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrtd7,ZRTD7>>)
+
+[[rationale-zerocopy-teardown-held-slot-access]]
+*Rationale.*
+A held transmit slot stays writable until its write access ends. It ends in exactly one of two ways: the Language Library releases the slot unsent, or it sends the slot, which now fails as not found (<<req-utransport-zerocopy-teardown-held-loan-send-not-found,sending held slot after route teardown fails not-found>>) and still consumes it. Either way the storage is released once, and a consumed slot is not released again.
+
+[.rule-id]
+~<<req-utransport-zerocopy-teardown-held-loan-send-not-found,[req&#126;utransport-zerocopy-teardown-held-loan-send-not-found&#126;1]>>~
+
+[[req-utransport-zerocopy-teardown-held-loan-send-not-found]]
+[.specitem,oft-sid="req~utransport-zerocopy-teardown-held-loan-send-not-found~1",oft-title="A send of a held transmit slot after its route's teardown fails as not found",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.NotFound`, a send of a transmit slot whose route has been torn down.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrtd8,ZRTD8>>, <<case-zrtd9,ZRTD9>>)
+
+*Rationale.*
+A torn-down route is one that the transport does not know (xref:../utransport-owned/wire-formats-and-library-duties.adoc#owned-frame-outcomes[Outcomes and error results]); a transport's teardown tears each route down (<<req-utransport-zerocopy-transport-teardown-routes,Transport teardown tears down all remaining routes>>), so a transmit slot held across either teardown is refused alike.
+The send consumes the transmit slot as every failed send does, so the Language Library holds it no longer (<<wire-formats-and-library-duties.adoc#req-sdk-lending-send-failure-loan-ended,sender loses transmit slot access after send failure>>), and its storage is released once, never twice.
+
+[.rule-id]
+~<<req-utransport-zerocopy-not-found-unknown-only,[req&#126;utransport-zerocopy-not-found-unknown-only&#126;1]>>~
+
+[[req-utransport-zerocopy-not-found-unknown-only]]
+[.specitem,oft-sid="req~utransport-zerocopy-not-found-unknown-only~1",oft-title="A Zero-Copy binding reports no not-found on a route that it has prepared and not torn down",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* end an operation on a route that it has prepared and not torn down with `UCode.NotFound`.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrtd10,ZRTD10>>)
+
+*Rationale.*
+`UCode.NotFound` names a route that the transport does not know (xref:../utransport-owned/wire-formats-and-library-duties.adoc#owned-frame-outcomes[Outcomes and error results]); a known route in the wrong state is a failed precondition, and a fault on it carries the code of the fault, so the Language Library can keep a binding's code unchanged (xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-binding-code-kept[send preserves binding error code]).
+
+[.rule-id]
+~<<req-utransport-zerocopy-unknown-route-grant-not-found,[req&#126;utransport-zerocopy-unknown-route-grant-not-found&#126;1]>>~
+
+[[req-utransport-zerocopy-unknown-route-grant-not-found]]
+[.specitem,oft-sid="req~utransport-zerocopy-unknown-route-grant-not-found~1",oft-title="A Zero-Copy binding fails grantSlot on an unknown or torn-down route with not found",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* end a call to `grantSlot` for a route that it does not know (never prepared on the transport or already torn down) with `UCode.NotFound`.
+--
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrtd12,ZRTD12>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-unknown-route-pull-not-found,[req&#126;utransport-zerocopy-unknown-route-pull-not-found&#126;1]>>~
+
+[[req-utransport-zerocopy-unknown-route-pull-not-found]]
+[.specitem,oft-sid="req~utransport-zerocopy-unknown-route-pull-not-found~1",oft-title="A Zero-Copy binding implementing pull delivery fails receive on an unknown or torn-down route with not found",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPull"]
+--
+On a Zero-Copy binding that implements pull delivery, the binding *MUST* end a call to `receive` for a route that it does not know (never prepared on the transport or already torn down) with `UCode.NotFound`.
+--
+[horizontal]
+Allocated to:: each Zero-Copy binding that implements pull delivery
+Verification:: test (<<case-zrtd13,ZRTD13>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-unknown-route-attach-not-found,[req&#126;utransport-zerocopy-unknown-route-attach-not-found&#126;1]>>~
+
+[[req-utransport-zerocopy-unknown-route-attach-not-found]]
+[.specitem,oft-sid="req~utransport-zerocopy-unknown-route-attach-not-found~1",oft-title="A Zero-Copy binding implementing push delivery fails attachSink on an unknown or torn-down route with not found",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+On a Zero-Copy binding that implements push delivery, the binding *MUST* end a call to `attachSink` for a route that it does not know (never prepared on the transport or already torn down) with `UCode.NotFound`.
+--
+[horizontal]
+Allocated to:: each Zero-Copy binding that implements push delivery
+Verification:: test (<<case-zrtd14,ZRTD14>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-unknown-route-activate-not-found,[req&#126;utransport-zerocopy-unknown-route-activate-not-found&#126;1]>>~
+
+[[req-utransport-zerocopy-unknown-route-activate-not-found]]
+[.specitem,oft-sid="req~utransport-zerocopy-unknown-route-activate-not-found~1",oft-title="A Zero-Copy binding implementing push delivery fails activate on an unknown or torn-down route with not found",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+On a Zero-Copy binding that implements push delivery, the binding *MUST* end a call to `activate` for a route that it does not know (never prepared on the transport or already torn down) with `UCode.NotFound`.
+--
+[horizontal]
+Allocated to:: each Zero-Copy binding that implements push delivery
+Verification:: test (<<case-zrtd15,ZRTD15>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-unknown-route-detach-not-found,[req&#126;utransport-zerocopy-unknown-route-detach-not-found&#126;1]>>~
+
+[[req-utransport-zerocopy-unknown-route-detach-not-found]]
+[.specitem,oft-sid="req~utransport-zerocopy-unknown-route-detach-not-found~1",oft-title="A Zero-Copy binding implementing push delivery fails detachSink on an unknown or torn-down route with not found",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+On a Zero-Copy binding that implements push delivery, the binding *MUST* end a call to `detachSink` for a route that it does not know (never prepared on the transport or already torn down) with `UCode.NotFound`.
+--
+[horizontal]
+Allocated to:: each Zero-Copy binding that implements push delivery
+Verification:: test (<<case-zrtd16,ZRTD16>>)
+
+*Rationale.*
+The binding’s unknown-route rules for `receive` and for the three sink operations apply only when the binding implements the corresponding delivery method. The intended convention on a single-method binding is `UCode.Unimplemented` for the unsupported `receive` or `attachSink`, even for an unknown handle. The Language Library’s xref:../utransport-owned/wire-formats-and-library-duties.adoc#owned-frame-outcomes[operation outcomes] have their own scope.
+A <<req-utransport-zerocopy-teardown-held-loan-send-not-found,held-slot send>> after route teardown fails with `UCode.NotFound`. A <<req-utransport-zerocopy-teardown-repeat-noop,repeated route teardown>> is a safe no-op.
+
+[.rule-id]
+~<<req-utransport-zerocopy-teardown-repeat-noop,[req&#126;utransport-zerocopy-teardown-repeat-noop&#126;3]>>~
+
+[[req-utransport-zerocopy-teardown-repeat-noop]]
+[.specitem,oft-sid="req~utransport-zerocopy-teardown-repeat-noop~3",oft-title="Repeated teardown of a torn-down or unknown route makes no additional state change while outside repeats still await any running sink callback",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* cause zero additional route state changes on a call to `teardownRoute` for a route that has already been torn down or was never prepared on the transport: it cancels no queued frame a second time, affects no other route, and releases no held frame or transmit slot early.
+
+If an outside repeat `teardownRoute` is called while a callback dispatched for that target route's sink attachment is still running, that call awaits that callback's return under <<req-utransport-zerocopy-teardown-waits-running,outside route teardown waits for running sink callback>>.
+Otherwise — for a never-prepared handle or a torn-down route with no running callback on its target sink attachment — the call returns immediately as a safe no-op.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zrtd11,ZRTD11>>)
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-zrtd1]]ZRTD1 | test | frames arriving on a push route after its teardown returned, none handed to its sink | <<req-utransport-zerocopy-teardown-no-sink-call,No sink calls after route teardown returns>>
+| [[case-zrtd2]]ZRTD2
+| test
+a|
+* Suspend the target route's sink callback (`A`) externally via the external scheduler. Start outside `teardownRoute(A)`, verify it stays pending, resume the callback, and observe `teardownRoute(A)` complete only after `onFrame` exits. Run with each supported frame kind.
+* Separately, run a callback on `A` through calling `teardownRoute(A)` on its own route and observing that self-teardown return immediately without waiting for itself; then pause that callback via the external scheduler before `onFrame` exits. While paused, start an outside repeat `teardownRoute(A)` on another thread and verify it remains pending; finally resume the callback and observe the outside repeat complete only after `onFrame` returns, with zero second state change or early release. Check borrowed bytes through callback exit; for retained delivery, hold the frame across teardown, compare its bytes with the arrival and release it.
+* Where the binding permits attaching one sink object `S` independently to two push routes (`A` and `B`), run callbacks on `A` and `B` concurrently under the external scheduler with shared state plus state exclusive to `A`, call outside `teardownRoute(A)` while `B` remains running, and verify `teardownRoute(A)` waits only for ``A``'s callback (not ``B``'s), permits reclaiming state exclusive to `A` after `teardownRoute(A)` returns, and leaves `B` running with shared state valid and synchronized until `B` also detaches or tears down and drains.
+| <<req-utransport-zerocopy-teardown-waits-running,Route teardown waits for running sink callbacks>>
+| [[case-zrtd3]]ZRTD3 | test | a sink that tears its own route down from within its call, with the self-teardown returning immediately before callback exit, no further call to the sink starting, any outside repeat `teardownRoute` arriving before callback exit waiting until the callback finishes, and the callback then ending cleanly | <<req-utransport-zerocopy-teardown-from-sink,Route teardown from sink callback never waits>>
+| [[case-zrtd4]]ZRTD4 | test | A route torn down with frames queued: this route's hold on each queued frame is counted as returned once. Where another receiver holds a lease on the same backing slot, that receiver keeps read access and the slot is not granted again until no receiver queue keeps a frame on it, that lease ends, and every return completes. | <<req-utransport-zerocopy-teardown-queued-returned,Route teardown returns undelivered frame storage>>
+| [[case-zrtd5]]ZRTD5
+| test
+a|
+* Have the callback tear down its route with another QoS-kept frame queued where supported.
+* Observe teardown return before callback exit, no overlapping or subsequent callback, and exactly one storage return for each queued frame canceled by teardown.
+| <<req-utransport-zerocopy-teardown-queued-returned,Route teardown returns undelivered frame storage>>
+| [[case-zrtd6]]ZRTD6 | test | For retained push frames and pulled frames where supported, hold the lease across route teardown, compare its contents with the arrival, and then call `release()` once (and confirm physical backing stays protected through any deferred return). Separately, for borrowed push frames where supported, check callback-scoped validity through `onFrame` return during self-teardown without any sink `release()` call (the binding ends the lease and arranges its single return). | <<req-utransport-zerocopy-teardown-held-frames-valid,Held received frames survive route teardown>>
+| [[case-zrtd7]]ZRTD7 | test | a transmit slot held across its route's teardown, written after the teardown, then released once | <<req-utransport-zerocopy-teardown-held-loans-valid,Held transmit slots survive route teardown>>
+| [[case-zrtd8]]ZRTD8 | test | a transmit slot held across its route's teardown, written, then sent, refused with `UCode.NotFound`, with the transmit slot's storage counted as released once and no later release by the Language Library | <<req-utransport-zerocopy-teardown-held-loan-send-not-found,Sending held slot after route teardown fails not-found>>
+| [[case-zrtd9]]ZRTD9 | test | a transmit slot held across its transport's teardown, written, then sent, refused with `UCode.NotFound`, with the transmit slot's storage counted as released once and no later release by the Language Library | <<req-utransport-zerocopy-teardown-held-loan-send-not-found,Sending held slot after route teardown fails not-found>>
+| [[case-zrtd10]]ZRTD10 | test | On prepared routes still known to the binding, exercise slot request, send, pull, attachment, activation and detachment across all reachable combinations of fault, capacity and wrong-state conditions. Check that no operation reports `UCode.NotFound`. | <<req-utransport-zerocopy-not-found-unknown-only,Known prepared route never reports not-found error>>
+| [[case-zrtd11]]ZRTD11 | test | (1) a repeated `teardownRoute` call on an already torn-down route with no running callback and on a never-prepared route handle, each returning immediately with zero additional state change, no effect on other prepared routes (including any independent attachment `B` of the same sink object), and no early release of any held received frame or transmit slot; and (2) an outside repeat `teardownRoute` invoked after a running callback on target attachment `A` has torn down its own route while that callback is paused before `onFrame` exits, verifying it makes zero additional state changes, cancels nothing twice, releases nothing early, and waits at ``A``'s callback barrier until `onFrame` returns (without waiting on another attachment `B` of the same sink object) | <<req-utransport-zerocopy-teardown-repeat-noop,Repeated route teardown is a safe no-op>>
+| [[case-zrtd12]]ZRTD12 | test | a `grantSlot` call on an unknown route handle and on a torn-down route, each ending with `UCode.NotFound` | <<req-utransport-zerocopy-unknown-route-grant-not-found,Slot grant on unknown route fails not-found>>
+| [[case-zrtd13]]ZRTD13 | test | on a binding implementing pull delivery, a `receive` call on an unknown route handle and on a torn-down route, each ending with `UCode.NotFound` | <<req-utransport-zerocopy-unknown-route-pull-not-found,Pull receive on unknown route fails not-found>>
+| [[case-zrtd14]]ZRTD14 | test | on a binding implementing push delivery, an `attachSink` call on an unknown route handle and on a torn-down route, each ending with `UCode.NotFound` | <<req-utransport-zerocopy-unknown-route-attach-not-found,Sink attach on unknown route fails not-found>>
+| [[case-zrtd15]]ZRTD15 | test | on a binding implementing push delivery, an `activate` call on an unknown route handle and on a torn-down route, each ending with `UCode.NotFound` | <<req-utransport-zerocopy-unknown-route-activate-not-found,Route activation on unknown route fails not-found>>
+| [[case-zrtd16]]ZRTD16 | test | on a binding implementing push delivery, a `detachSink` call on an unknown route handle and on a torn-down route, each ending with `UCode.NotFound` | <<req-utransport-zerocopy-unknown-route-detach-not-found,Sink detach on unknown route fails not-found>>
+|===
+
+[[zerocopy-transport-teardown]]
+=== Transport teardown
+
+The Language Library calls `teardownTransport` outside every sink call when ending the transport.
+The first call from outside every sink call returns `UCode.Ok`, tears down every remaining prepared route, stops all sink calls, and preserves already-held retained push and pulled frames until release (and held transmit slots until released or consumed).
+Every subsequent repeat call from outside every sink call returns `UCode.Ok` with zero additional state change (<<req-utransport-zerocopy-transport-teardown-repeat-ok,Transport teardown outside sinks returns Ok>>, <<req-utransport-zerocopy-transport-teardown-repeat-no-change,repeated transport teardown causes no state change>>).
+Calling `teardownTransport` from inside any sink callback of that transport is refused with `UCode.FailedPrecondition` and tears down zero routes, preventing two sinks from deadlocking on each other.
+
+[[zerocopy-teardown-caller-context]]
+.Zero-Copy detach, route teardown, and transport teardown outcome guide
+[cols="3,3,4",options="header"]
+|===
+| Call and caller context | Outcome and actor/storage split | Governing rules
+| Outside detach or route teardown on route `A` (including an outside repeat `teardownRoute(A)` after self-teardown) while ``A``'s target sink attachment runs (even if another route `B` shares the same sink object) | Waits only for ``A``'s running callback to finish (never for `B`). No new call starts on `A` after return. The binding returns ``A``'s queued storage once and preserves outstanding access within its original lifetime; only state exclusive to `A` can be reclaimed after return, while state shared with `B` stays valid while `B` remains live. | <<req-utransport-zerocopy-push-detach-waits-running,Detach wait>>, <<req-utransport-zerocopy-push-detach-no-new-call,detach cutoff>>, <<req-utransport-zerocopy-teardown-waits-running,route teardown wait>>, <<req-utransport-zerocopy-teardown-repeat-noop,repeat teardown barrier>>, <<req-utransport-zerocopy-teardown-no-sink-call,route teardown cutoff>>, <<req-utransport-zerocopy-push-detach-queued-returned,detach cancellation>>, <<req-utransport-zerocopy-teardown-queued-returned,teardown cancellation>>, xref:../bindings/zerocopy.adoc#sec-zc-held-storage[held storage]
+| A sink attachment detaches itself or tears down its own route `A` | Returns without waiting for the calling callback (nor for another route ``B``'s independent attachment). ``A``'s queued deliveries are canceled once. State exclusive to `A` and borrowed access last through callback return (with the binding ending borrowed leases), state shared with `B` outlives ``B``'s running calls, and retained push and pulled leases last until `release()`. | <<req-utransport-zerocopy-push-detach-from-sink,Self-detach>>, <<req-utransport-zerocopy-teardown-from-sink,self-teardown>>, <<req-utransport-zerocopy-push-detach-queued-returned,detach cancellation>>, <<req-utransport-zerocopy-teardown-queued-returned,teardown cancellation>>, xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-sink-state-kept-while-called[sink lifetime], <<req-utransport-zerocopy-push-borrowed-valid,borrowed lifetime>>, <<req-utransport-zerocopy-push-retained-valid,retained lifetime>>
+| `send` of a held transmit slot after route or transport teardown | (1) *Refusal (binding):* returns `UCode.NotFound` without reviving the route. (2) *Sender access (binding + Language Library):* `send` consumes the slot once and sender access through the consumed grant ends immediately. (3) *Physical recovery (binding):* backing is withheld until no receiver queue still keeps a frame on it, every receiver lease has ended, and every associated physical return (including deferred returns) has completed. | <<req-utransport-zerocopy-teardown-held-loan-send-not-found,Post-teardown refusal>>; xref:../bindings/zerocopy.adoc#req-binding-lending-send-consumes[slot consumption], xref:wire-formats-and-library-duties.adoc#req-sdk-lending-send-failure-loan-ended[sender loses slot access]; xref:overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-slot-back[failed-send recovery], xref:overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-no-early-regrant[no early regrant]
+| `teardownTransport` from inside any sink callback of that transport | Refused with `UCode.FailedPrecondition`; zero routes torn down | <<req-utransport-zerocopy-transport-teardown-from-sink-refused,refused from sink>>; <<req-utransport-zerocopy-transport-teardown-refusal-no-change,no routes torn down>>
+| `teardownTransport` from outside every sink callback (first call vs. subsequent repeat calls) | First call returns `UCode.Ok`, tears down all remaining routes, waits for every running sink callback on the transport (including callbacks of previously self-torn-down routes), halts future sink calls, and preserves held retained/pulled frames and transmit slots; subsequent repeat calls return `UCode.Ok` with zero state change | <<req-utransport-zerocopy-transport-teardown-routes,Remaining routes>>, <<req-utransport-zerocopy-transport-teardown-no-sink-call,sink cutoff>>, <<req-utransport-zerocopy-transport-teardown-waits-running,transport teardown wait>>, <<req-utransport-zerocopy-transport-teardown-held-frames-valid,held frames>>, <<req-utransport-zerocopy-transport-teardown-held-loans-valid,held slots>>, <<req-utransport-zerocopy-transport-teardown-repeat-ok,first and repeat result>>, <<req-utransport-zerocopy-transport-teardown-repeat-no-change,repeat state>>
+|===
+
+[source]
+----
+teardownTransport() : UStatus
+----
+
+[.rule-id]
+~<<req-utransport-zerocopy-transport-teardown-routes,[req&#126;utransport-zerocopy-transport-teardown-routes&#126;1]>>~
+
+[[req-utransport-zerocopy-transport-teardown-routes]]
+[.specitem,oft-sid="req~utransport-zerocopy-transport-teardown-routes~1",oft-title="A Zero-Copy binding tears down each remaining route at its transport's teardown",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* tear down, at a teardown of its transport that succeeds (one not refused for being called from within a call to a sink of that transport), each route of that transport that has not been torn down, as the teardown of that route does.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zttd1,ZTTD1>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-transport-teardown-no-sink-call,[req&#126;utransport-zerocopy-transport-teardown-no-sink-call&#126;1]>>~
+
+[[req-utransport-zerocopy-transport-teardown-no-sink-call]]
+[.specitem,oft-sid="req~utransport-zerocopy-transport-teardown-no-sink-call~1",oft-title="A Zero-Copy binding calls no sink of a transport after the transport's teardown returns",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* call a sink of a transport after a teardown of that transport that succeeds (one not refused for being called from within a call to a sink of that transport) has returned.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zttd2,ZTTD2>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-transport-teardown-waits-running,[req&#126;utransport-zerocopy-transport-teardown-waits-running&#126;1]>>~
+
+[[req-utransport-zerocopy-transport-teardown-waits-running]]
+[.specitem,oft-sid="req~utransport-zerocopy-transport-teardown-waits-running~1",oft-title="A successful transport teardown by a Zero-Copy binding returns only after every running sink callback of that transport has ended",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* return from a teardown of its transport that succeeds (one not refused for being called from within a call to a sink of that transport) while any call already dispatched to a sink of that transport — including a callback running for a route that was previously torn down via in-sink self-teardown — is still running.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zttd2,ZTTD2>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-transport-teardown-held-frames-valid,[req&#126;utransport-zerocopy-transport-teardown-held-frames-valid&#126;2]>>~
+
+[[req-utransport-zerocopy-transport-teardown-held-frames-valid]]
+[.specitem,oft-sid="req~utransport-zerocopy-transport-teardown-held-frames-valid~2",oft-title="A Zero-Copy binding keeps each retained push frame and pulled frame valid across its transport's teardown until released",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* keep the storage of each retained push frame and each pulled frame whose lease the Language Library holds at a teardown of its transport that succeeds (one not refused for being called from within a call to a sink of that transport) unchanged until the Language Library releases that frame via `release()`.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zttd3,ZTTD3>>)
+
+[NOTE]
+====
+Borrowed push frames active during an outside transport teardown stay valid through callback return under <<req-utransport-zerocopy-push-borrowed-valid,borrowed push frame valid during callback>> (never released by the sink; the binding ends the lease and arranges its single return). Physical backing retention through any xref:../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return] remains governed separately by xref:../bindings/zerocopy.adoc#req-binding-lending-lent-storage[held storage lifetime] until physical return completes.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-transport-teardown-held-loans-valid,[req&#126;utransport-zerocopy-transport-teardown-held-loans-valid&#126;1]>>~
+
+[[req-utransport-zerocopy-transport-teardown-held-loans-valid]]
+[.specitem,oft-sid="req~utransport-zerocopy-transport-teardown-held-loans-valid~1",oft-title="A Zero-Copy binding keeps each held transmit slot valid across its transport's teardown",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* keep the storage of each transmit slot that the Language Library holds at a teardown of its transport that succeeds (one not refused for being called from within a call to a sink of that transport) valid for writes until the Language Library's write access to that slot ends, either by releasing it unsent or by a send that consumes it, including a send refused with `UCode.NotFound`.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zttd4,ZTTD4>>)
+
+*Rationale.*
+The same single-termination rule holds across transport teardown (<<rationale-zerocopy-teardown-held-slot-access,held transmit slot teardown rationale>>).
+
+[.rule-id]
+~<<req-utransport-zerocopy-transport-teardown-from-sink-refused,[req&#126;utransport-zerocopy-transport-teardown-from-sink-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-transport-teardown-from-sink-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-transport-teardown-from-sink-refused~1",oft-title="A Zero-Copy binding refuses a transport teardown made from within a sink call",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.FailedPrecondition`, a teardown of its transport that is called from within a call to a sink of that transport.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zttd5,ZTTD5>>, <<case-zttd6,ZTTD6>>)
+
+*Rationale.*
+Consider what would happen without this refusal: a transport teardown called from a sink would have to wait for the running calls to every other sink of the transport, so two sinks that each tore the transport down from within their calls would each wait for the other.
+The refusal removes that case: a self-initiated transport teardown returns `UCode.FailedPrecondition` at once and tears down no route. This differs from route teardown and detach, which a sink can call on its own route without waiting for itself.
+Refusing the teardown leaves no wait in a sink (xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-sink-no-wait[the Language Library's sink does not wait]); a sink can still detach itself or tear its own route down without waiting (<<req-utransport-zerocopy-push-detach-from-sink,sink detach from own callback never waits>>, <<req-utransport-zerocopy-teardown-from-sink,route teardown from sink callback never waits>>), and the transport is torn down outside every sink call.
+
+[.rule-id]
+~<<req-utransport-zerocopy-transport-teardown-refusal-no-change,[req&#126;utransport-zerocopy-transport-teardown-refusal-no-change&#126;1]>>~
+
+[[req-utransport-zerocopy-transport-teardown-refusal-no-change]]
+[.specitem,oft-sid="req~utransport-zerocopy-transport-teardown-refusal-no-change~1",oft-title="A transport teardown that a Zero-Copy binding refuses tears no route down",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST NOT* tear down a route in a teardown of its transport that it refuses.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zttd7,ZTTD7>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-transport-teardown-repeat-ok,[req&#126;utransport-zerocopy-transport-teardown-repeat-ok&#126;1]>>~
+
+[[req-utransport-zerocopy-transport-teardown-repeat-ok]]
+[.specitem,oft-sid="req~utransport-zerocopy-transport-teardown-repeat-ok~1",oft-title="Each teardown of a Zero-Copy transport called outside every sink call, first or repeated, returns Ok",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* end with `UCode.Ok` each call to `teardownTransport` made outside every call to a sink of that transport, both the first such call and any call on a transport that has already succeeded in tearing down.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zttd1,ZTTD1>>, <<case-zttd8,ZTTD8>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-transport-teardown-repeat-no-change,[req&#126;utransport-zerocopy-transport-teardown-repeat-no-change&#126;1]>>~
+
+[[req-utransport-zerocopy-transport-teardown-repeat-no-change]]
+[.specitem,oft-sid="req~utransport-zerocopy-transport-teardown-repeat-no-change~1",oft-title="Repeated teardown of an already torn-down Zero-Copy transport causes no state change",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* cause any state change (including invoking any sink or releasing any held frame or transmit slot early) during a call to `teardownTransport` on a transport that has already succeeded in tearing down.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zttd9,ZTTD9>>)
+
+*Rationale.*
+Transport teardown is a terminal absorbing transition, unlike `activate` and `detachSink` which reject duplicate calls with `UCode.FailedPrecondition` to surface lifecycle mistakes; keeping repeated `teardownTransport` idempotent with `UCode.Ok` and no state change preserves `UCode.FailedPrecondition` exclusively for sink-callback refusal where the transport remains live and unchanged (<<req-utransport-zerocopy-transport-teardown-from-sink-refused,Transport teardown from sink callback is refused>>, <<req-utransport-zerocopy-transport-teardown-refusal-no-change,Refused transport teardown leaves all routes intact>>).
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-zttd1]]ZTTD1 | test | a transport torn down from outside every sink call with routes still prepared, the call returning `UCode.Ok`, each route then failing as a route that the transport does not know, and each route's hold on its queued frames counted as returned once | <<req-utransport-zerocopy-transport-teardown-routes,Transport teardown tears down all remaining routes>>, <<req-utransport-zerocopy-transport-teardown-repeat-ok,Transport teardown outside sinks returns Ok>>
+| [[case-zttd2]]ZTTD2 | test | (1) frames arriving on push routes after their transport's teardown returned, none handed to a sink, and a teardown made while a sink is held inside a call on another thread, returning only after that call ended; (2) separately, have a sink call `teardownRoute` on its own route from within its callback (returning before callback exit without waiting for itself), then invoke `teardownTransport()` from an outside thread while that callback remains held open inside `onFrame`, verifying `teardownTransport()` does not return until the running callback exits and no further sink call starts after return | <<req-utransport-zerocopy-transport-teardown-no-sink-call,No sink calls after transport teardown returns>>, <<req-utransport-zerocopy-transport-teardown-waits-running,Transport teardown waits for all running sink callbacks>>
+| [[case-zttd3]]ZTTD3 | test | For retained push frames and pulled frames where supported, hold the lease across successful transport teardown, compare its contents with the arrival, and then call `release()` once (and confirm physical backing stays protected through any deferred return). For borrowed-only push, check callback-scoped validity through `onFrame` return during outside teardown without any sink `release()` call. | <<req-utransport-zerocopy-transport-teardown-held-frames-valid,Held received frames survive transport teardown>>
+| [[case-zttd4]]ZTTD4 | test | a transmit slot held across its transport's teardown, written after the teardown, then released once | <<req-utransport-zerocopy-transport-teardown-held-loans-valid,Held transmit slots survive transport teardown>>
+| [[case-zttd5]]ZTTD5 | test | a sink that tears its own transport down from within its call, refused with `UCode.FailedPrecondition`, with the call then ending | <<req-utransport-zerocopy-transport-teardown-from-sink-refused,Transport teardown from sink callback is refused>>
+| [[case-zttd6]]ZTTD6 | test | Where two sink calls can overlap on different routes of one transport, interleave them on separate threads. Each calls `teardownTransport`. Expect two `UCode.FailedPrecondition` results and both callbacks to finish without waiting for each other. For serialized calls also run ZTTD5 on each sink. | <<req-utransport-zerocopy-transport-teardown-from-sink-refused,Transport teardown from sink callback is refused>>
+| [[case-zttd7]]ZTTD7
+| test
+a|
+* Record all prepared routes and their supported operations. Inside an active sink call, request transport teardown with a second QoS-kept frame queued if possible. Run the refusal check even without a queue.
+* Expect `UCode.FailedPrecondition` and no route torn down. Probe each route in its existing mode. After callback exit, check delivery of the queued frame if still kept and uncanceled.
+* After those checks, tear down the transport outside every sink call. Verify that all remaining routes end and no further sink call starts.
+| <<req-utransport-zerocopy-transport-teardown-refusal-no-change,Refused transport teardown leaves all routes intact>>
+| [[case-zttd8]]ZTTD8 | test | a first `teardownTransport` call from outside every sink call returning `UCode.Ok` (as in ZTTD1), then a second call after that teardown has succeeded, also returning `UCode.Ok` | <<req-utransport-zerocopy-transport-teardown-repeat-ok,Transport teardown outside sinks returns Ok>>
+| [[case-zttd9]]ZTTD9 | test | a second `teardownTransport` call after a transport teardown has already succeeded, causing no state change, no sink call, and no early release of held frames or transmit slots | <<req-utransport-zerocopy-transport-teardown-repeat-no-change,Repeated transport teardown causes no state change>>
+|===
+

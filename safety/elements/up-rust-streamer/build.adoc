@@ -1,0 +1,525 @@
+= Build profile and image isolation for the ASIL Streamer
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+The ASIL build profile compiles with `+panic = "abort"+` and `+overflow-checks = true+` so an unexpected panic aborts the process without stack unwinding across half-changed state, and overflowing ordinary integer operators panic rather than wrapping silently (while explicit `wrapping_*`, `saturating_*`, and `checked_*` operations preserve their semantics, e.g., `u8::MAX.wrapping_add(1)` still yields `0`).
+In the Streamer's workspace, unwind refusal lives in the Streamer binary itself so library tests, development builds, lints, and documentation builds continue to compile, while the ASIL build of both the element and the Streamer excludes unspecified functions and bars shipped element test hooks.
+
+[[sec-build-asil-profile]]
+== ASIL build profile and unwind refusal
+
+Cargo compiles tests with unwinding (Cargo Book, Rust 1.98.1, https://doc.rust-lang.org/1.98.1/cargo/reference/profiles.html[Profiles], _panic_ and _overflow-checks_).
+Placing the unwind refusal on the Streamer binary keeps library builds unaffected; however, Cargo's `default-members` selects packages for default commands and does not exclude a workspace member from an explicit `--workspace` invocation (https://doc.rust-lang.org/1.98.1/cargo/reference/workspaces.html[Workspaces], _default-members_).
+A layout that only leaves the binary out of `default-members` therefore keeps it out of the default commands, but not out of an explicit `--workspace` or `-p` test run.
+
+[.rule-id]
+~<<def-ssr-streamer-test-build,[def&#126;ssr-streamer-test-build&#126;2]>>~
+
+[[def-ssr-streamer-test-build]]
+[.specitem,oft-sid="def~ssr-streamer-test-build~2",oft-title="Test build of the Streamer binary's workspace",oft-tags="SafetyStreamer"]
+--
+*Test build.*
+A _test build_ of the Streamer binary's workspace is any Cargo invocation included in the command-by-selector matrix below (subject to the stated exclusions), including a successful invocation that selects zero targets.
+Package selectors (default members, `--workspace`, `-p <package>`) choose packages; target selectors act only within the selected packages, so `--test <name>` selects an integration test of a selected package, and the explicit target selectors `--bin`, `--bins` and `--all-targets` make Cargo build a selected binary target regardless of `test = false` or `bench = false`.
+
+.Test-build invocation population (command-by-selector matrix)
+[cols="2,2,3,2",options="header"]
+|===
+| Category | Cargo subcommands | Package & target selectors | Status
+
+| Test and benchmark runs
+| `cargo test`, `cargo bench`
+| Every package-selection form (default members, `--workspace`, `-p <package>` for every workspace package including `<streamer-bin>`), alone and with `--test <name>` for each integration test of a selected package.
+| Required in population
+
+| Explicit test/bench/example builds
+| `cargo build`, `cargo check`
+| Every package-selection form (default members, `--workspace`, `-p <package>` for every workspace package including `<streamer-bin>`) combined with `--tests`, `--benches`, or `--examples`.
+| Required in population
+
+| Explicit all-targets runs excluding `<streamer-bin>`
+| `cargo build`, `cargo check`, `cargo test`, `cargo bench`
+| `--workspace --exclude <streamer-bin> --all-targets`; and `-p <package> --all-targets` for each workspace package `<package>` other than `<streamer-bin>`.
+| Required in population
+
+| Workspace-specific additions
+| Any Cargo subcommand run by the workspace's own build or CI procedures
+| Every other test, benchmark, or example invocation that the workspace's own build and CI procedures run.
+| Required in population (workspace-specific)
+
+| Binary-selecting all-targets / `--bin` / `--bins` runs
+| `cargo build`, `cargo check`, `cargo test`, `cargo bench`
+| Any combination selecting `<streamer-bin>` together with an explicit binary-selecting target selector (such as `--workspace --all-targets`, `-p <streamer-bin> --all-targets`, `--workspace --bins`, or `-p <streamer-bin> --bin <streamer-bin>`).
+| Excluded (selects binary by design; not run by workspace procedures)
+
+| Non-test binary builds under unwind
+| `cargo build`, `cargo check` (without test/bench/example target selectors)
+| Invocations that compile the `bin` target of `<streamer-bin>` directly under an unwinding profile (such as `cargo build --workspace` or `cargo build -p <streamer-bin>` under `dev`).
+| Excluded (governed by unwind refusal <<case-bp3,BP3>>)
+|===
+--
+
+[NOTE]
+====
+*Worked example: one enforceable workspace arrangement.*
+The workspace root lists the library crates in `default-members` and leaves the Streamer binary package out of it.
+The binary package gives Cargo no target that a test build would compile:
+
+[source,toml]
+----
+# <streamer-bin>/Cargo.toml
+[package]
+name = "streamer-bin"
+autotests = false     # no tests/ integration-test targets
+autobenches = false   # no benches/ targets
+autoexamples = false  # no examples/ targets
+
+[[bin]]
+name = "streamer-bin"
+path = "src/main.rs"
+test = false          # no unit-test harness for the binary
+bench = false
+----
+
+Under default and package-only selection (that is, without explicit target selectors such as `--bin <streamer-bin>`, `--bins`, or `--all-targets`), Cargo compiles a package's binary for a test run as that binary's own unit-test or benchmark harness, or because an integration test or benchmark of the same package is selected (Cargo Book, Rust 1.98.1, https://doc.rust-lang.org/1.98.1/cargo/commands/cargo-test.html[cargo test], _Target Selection_); this package disables both harnesses with `test = false` and `bench = false` and has no integration test or benchmark.
+The expected target graph is then:
+
+[cols="3,2,3",options="header"]
+|===
+| Invocation in the workspace | Streamer binary compiled? | Why
+
+| `cargo test` (default members)
+| No
+| The binary package is not a default member.
+
+| `cargo test --workspace`
+| No
+| The package is selected, but it has no unit-test, integration-test, benchmark or example target to compile.
+
+| `cargo test -p streamer-bin`
+| No
+| As above.
+
+| `cargo test -p <library> --test <name>`
+| No
+| A library package's integration tests build only that package's own binaries.
+
+| `cargo build --workspace --all-targets`, `cargo test --workspace --all-targets`, `cargo test --workspace --bins`, `cargo test -p streamer-bin --bin streamer-bin` (and benchmark equivalents)
+| Not permitted in the procedures
+| Explicit target selectors (`--all-targets`, `--bin streamer-bin`, `--bins`) override `test = false` / `bench = false` and select the binary target of a selected package by design; the workspace's procedures use `--workspace --exclude streamer-bin --all-targets` instead, and BP5 checks that no listed invocation in the test-build population selects the binary.
+
+| `cargo test --bins`, `cargo test --bin streamer-bin` (and benchmark equivalents) from the workspace root
+| No
+| The target selector acts only on the default members, which exclude the binary package: the first compiles no binary and the second fails with no matching target. Neither outcome is evidence for BP5.
+
+| `cargo build -p streamer-bin --profile asil`
+| Yes
+| The ASIL build; not a test build.
+|===
+
+The arrangement is one way to satisfy the rule, not the only one; whichever arrangement is used, <<case-bp5,BP5>> establishes the expected graph from Cargo's own build plan rather than from the layout.
+====
+
+.ASIL build profile and unwind refusal outcomes
+[cols="3,2,3,3",options="header"]
+|===
+| Build target | Panic strategy | Build outcome | Governing rule
+
+| Streamer binary workspace ASIL profile
+| `+panic = "abort"+`, `+overflow-checks = true+`
+| Profile defines both settings in workspace build configuration.
+| <<req-ssr-build-panic-abort,ASIL profile definition>>; <<req-ssr-streamer-asil-profile-defined,workspace ASIL profile>>
+
+| ASIL Streamer binary
+| Non-aborting (`unwind`)
+| Refuses to compile.
+| <<req-ssr-streamer-binary-refuses-unwind,binary unwind refusal>>
+
+| Default workspace dev (`default-members`), test builds, binary-excluding all-targets lint (`--workspace --exclude <streamer-bin> --all-targets`), and doc builds
+| Default / unwinding
+| Compile without triggering the Streamer binary's unwind refusal; no test build in <<def-ssr-streamer-test-build,the test-build population>> compiles the Streamer binary.
+| <<req-ssr-streamer-refusal-contained,refusal containment>>; <<req-ssr-streamer-binary-not-in-test-build,test-build exclusion>>
+
+| Non-ASIL binary or host build tool (without check)
+| Unwinding
+| Unaffected by the ASIL refusal reach.
+| <<req-ssr-build-panic-abort,ASIL profile definition>>
+|===
+
+[.rule-id]
+~<<req-ssr-build-panic-abort,[req&#126;ssr-build-panic-abort&#126;1]>>~
+
+[[req-ssr-build-panic-abort]]
+[.specitem,oft-sid="req~ssr-build-panic-abort~1",oft-title="The ASIL build aborts on panic and checks overflow",oft-needs="uman",oft-tags="SafetyUpRustCore,SafetyStreamer"]
+--
+The ASIL profile is the build profile that sets `+panic = "abort"+` and `+overflow-checks = true+`.
+An item of the up-rust SEooC requirement family that names the ASIL profile means these two settings.
+The integrator's use of the ASIL profile for an ASIL binary is stated in xref:../up-rust/assumptions-of-use/build-configuration.adoc#aou-seooc-asil-profile[ASIL binary uses the panic-aborting ASIL profile] and xref:../up-rust/assumptions-of-use/build-configuration.adoc#aou-seooc-asil-profile-overflow-checks[ASIL binary enables the ASIL profile's overflow checks].
+
+*Reach.*
+The refusal that <<req-ssr-streamer-binary-refuses-unwind,Streamer binary refuses non-aborting panic builds>> and xref:../up-rust/build/build-checks-and-classic-routes.adoc#req-ssr-asil-build-check-refuses-unwind[embedded build check refuses non-aborting panic builds] state reaches only a binary that carries it: the Streamer binary, and an application's binary in which the element's check is placed.
+It judges no other binary or build, such as a binary that is not an ASIL binary, a test build or a tool of the build host.
+
+*What the profile permits.*
+The ASIL profile is a build condition alone: it gives no runtime permission for a reachable panic, abort, or memory-safety failure.
+The independent runtime prohibitions remain in full force by actor:
+
+* *Element runtime termination:* xref:../../requirements/up-rust/basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refuse-no-panic[runtime-reachable element code does not panic], xref:../../requirements/up-rust/basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refuse-no-abort[runtime-reachable element code does not abort], and xref:../../requirements/up-rust/basics/error_model/serialized-release-and-error-format.adoc#req-ssr-runtime-no-overflow-panic[runtime arithmetic never reaches an overflow panic].
+* *Streamer and binary runtime termination:* xref:../../../up-l2/streamer/route-config-and-safety.adoc#req-up-streamer-no-panic[Streamer code never abnormally terminates in runtime mode], xref:../../../up-l2/streamer/route-config-and-safety.adoc#req-up-streamer-no-abort[Streamer code never aborts in runtime mode], xref:../../../up-l2/streamer/route-config-and-safety.adoc#req-up-streamer-binary-no-panic[Streamer binary never abnormally terminates in runtime mode], and xref:../../../up-l2/streamer/route-config-and-safety.adoc#req-up-streamer-binary-no-abort[Streamer binary never aborts in runtime mode].
+* *Element memory safety:* xref:../../requirements/up-rust/rust-mapping/soundness-boundary.adoc#req-ssr-unsafe-sound-no-use-after-release[safe code cannot use released slots or frames], xref:../../requirements/up-rust/rust-mapping/soundness-boundary.adoc#req-ssr-unsafe-sound-no-aliasing-mut[safe code cannot create aliasing mutable references], xref:../../requirements/up-rust/rust-mapping/soundness-boundary.adoc#req-ssr-unsafe-sound-no-data-race[safe code cannot cause a data race], xref:../../requirements/up-rust/rust-mapping/soundness-boundary.adoc#req-ssr-unsafe-sound-no-invalid-value-read[safe code cannot cause invalid value reads], and xref:../../requirements/up-rust/rust-mapping/soundness-boundary.adoc#req-ssr-unsafe-sound-no-other-ub[safe code cannot cause other Rust undefined behaviour].
+* *Streamer and binary memory safety:* xref:unsafe-assurance/unsafe-inventory-assurance.adoc#req-ssr-streamer-memory-safety[the Streamer's own code cannot cause undefined behaviour] and xref:unsafe-assurance/unsafe-inventory-assurance.adoc#req-ssr-streamer-binary-memory-safety[Streamer binary own code prevents undefined behaviour].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer binary and the element, as the subjects of the definition of the ASIL profile and of the reach of the refusals that the clause "Reach" names
+Verification:: review (<<case-bp1,BP1>>)
+
+_Placing the refusal._
+Cargo builds tests with unwinding (source: the Cargo Book, Rust 1.98.1, chapter https://doc.rust-lang.org/1.98.1/cargo/reference/profiles.html[Profiles], section panic).
+In a library crate, the refusal would stop that crate's tests, and every test that uses the crate, from compiling.
+
+_The development profile._
+Unless the development profile aborts on panic too, or the binary is left out of the default members, a development build of the workspace compiles the binary with unwinding, and fails (source: the Cargo Book, Rust 1.98.1, chapter https://doc.rust-lang.org/1.98.1/cargo/reference/profiles.html[Profiles], sections dev and Overrides; chapter https://doc.rust-lang.org/1.98.1/cargo/reference/workspaces.html[Workspaces], section The default-members field).
+
+*Rationale.*
+With `+panic = "abort"+`, a panic follows the abort strategy without stack unwinding through code that can hold half-changed state (without promising zero delay before process termination).
+With `+overflow-checks = true+`, overflowing ordinary integer operators (such as `a + b` on `u8` when `a == u8::MAX` and `b == 1`) panic instead of silently wrapping, whereas explicit wrapping, saturating, and checked methods preserve their defined semantics (for example, `u8::MAX.wrapping_add(1)` evaluates to `0` under xref:../../../up-l2/streamer/route-config-and-safety.adoc#req-up-streamer-arithmetic-by-intent[Streamer runtime arithmetic is checked, saturating, or wrapping]; Cargo Book, Rust 1.98.1, https://doc.rust-lang.org/1.98.1/cargo/reference/profiles.html[Profiles], _panic_ and _overflow-checks_).
+Aborting on panic contains an unexpected defect, but a reachable runtime panic remains independently prohibited (xref:../../requirements/up-rust/basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refuse-no-panic[element no runtime panic], xref:../../requirements/up-rust/basics/error_model/serialized-release-and-error-format.adoc#req-ssr-runtime-no-overflow-panic[element no overflow panic], xref:../../../up-l2/streamer/route-config-and-safety.adoc#req-up-streamer-no-panic[Streamer no runtime panic], xref:../../../up-l2/streamer/route-config-and-safety.adoc#req-up-streamer-binary-no-panic[binary no runtime panic]).
+Aborting also never establishes panic-free cleanup: any route requiring that guarantee is admitted only on releaser-bound evidence or refused at setup under the guarantee rules grouped below.
+
+.Guarantee-establishment and refusal rule groups unaffected by abort-on-panic
+[cols="2,3,3",options="header"]
+|===
+| Guarantee stage | Summary | Lead governing rules (full index below)
+
+| Required evidence per component and scope
+| Full composition-tuple binding, non-evidence rejection, and the rule that an absence of observed failures does not establish a guarantee (the element evidence-binding rules in <<sec-build-guarantee-rule-index,Guarantee-rule trace index>>).
+| xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established[releaser-bound message-type evidence]; xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-no-failure-not-evidence[failure-free observations cannot establish a guarantee]
+
+| Releaser evidence-binding duties
+| Matching releaser duties binding each evidence record to the exact composition tuple and prohibiting non-evidence or absence-of-failure claims (the releaser evidence-binding rules in <<sec-build-guarantee-rule-index,Guarantee-rule trace index>>).
+| xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-message-type-releaser[releaser binds message-type evidence]; xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-no-failure-not-evidence-releaser[absence of failure never offered as evidence]
+
+| Setup admission and refusal
+| Admitting established guarantees, refusing unestablished ones, and naming the route, guarantee, and lacking part (the setup admission and refusal rules in <<sec-build-guarantee-rule-index,Guarantee-rule trace index>>).
+| xref:../../requirements/up-rust/basics/resources/resource-guarantees-admission.adoc#req-ssr-guarantee-admitted[established guarantee admitted]; xref:../../requirements/up-rust/basics/resources/resource-guarantees-admission.adoc#req-ssr-guarantee-unestablished-refused[unestablished guarantee refused]
+|===
+
+[.rule-id]
+~<<req-ssr-streamer-asil-profile-defined,[req&#126;ssr-streamer-asil-profile-defined&#126;1]>>~
+
+[[req-ssr-streamer-asil-profile-defined]]
+[.specitem,oft-sid="req~ssr-streamer-asil-profile-defined~1",oft-title="The Streamer binary's workspace defines the ASIL profile",oft-needs="impl,utest,uman",oft-tags="SafetyUpRustCore,SafetyStreamer"]
+--
+The Streamer binary *MUST* define the ASIL profile (<<req-ssr-build-panic-abort,ASIL build aborts on panic and checks overflow>>), with both settings, in its workspace's build configuration.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer binary, for the ASIL profile in its workspace's build configuration
+Verification:: gate (<<case-bp2,BP2>>)
+
+[.rule-id]
+~<<req-ssr-streamer-binary-refuses-unwind,[req&#126;ssr-streamer-binary-refuses-unwind&#126;1]>>~
+
+[[req-ssr-streamer-binary-refuses-unwind]]
+[.specitem,oft-sid="req~ssr-streamer-binary-refuses-unwind~1",oft-title="The Streamer binary refuses to compile in a build that does not abort on panic",oft-needs="impl,utest,uman",oft-tags="SafetyUpRustCore,SafetyStreamer"]
+--
+*The ASIL Streamer binary.*
+The Streamer binary *MUST* refuse to compile in a build that does not abort on panic.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer binary, for its refusal
+Verification:: gate (<<case-bp3,BP3>>)
+
+[.rule-id]
+~<<req-ssr-streamer-refusal-contained,[req&#126;ssr-streamer-refusal-contained&#126;2]>>~
+
+[[req-ssr-streamer-refusal-contained]]
+[.specitem,oft-sid="req~ssr-streamer-refusal-contained~2",oft-title="The Streamer binary keeps its refusal out of every other build of its workspace",oft-needs="impl,utest,uman",oft-tags="SafetyUpRustCore,SafetyStreamer"]
+--
+*Other builds.*
+The Streamer binary *MUST* keep its refusal (<<req-ssr-streamer-binary-refuses-unwind,Streamer binary refuses non-aborting panic builds>>) out of every other build of its workspace: the workspace's development build, its test builds (<<def-ssr-streamer-test-build,test build of the Streamer binary's workspace>>), its lint run over all targets of every workspace package other than the Streamer binary package, and its documentation build still compile.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer binary, for keeping its refusal out of the other builds of its workspace
+Verification:: gate (<<case-bp4,BP4>>)
+
+[.rule-id]
+~<<req-ssr-streamer-binary-not-in-test-build,[req&#126;ssr-streamer-binary-not-in-test-build&#126;2]>>~
+
+[[req-ssr-streamer-binary-not-in-test-build]]
+[.specitem,oft-sid="req~ssr-streamer-binary-not-in-test-build~2",oft-title="No test build of the Streamer binary's workspace compiles the Streamer binary",oft-needs="impl,utest,uman",oft-tags="SafetyUpRustCore,SafetyStreamer"]
+--
+*Other builds.*
+The Streamer binary *MUST NOT* be compiled by any test build of its workspace (<<def-ssr-streamer-test-build,test build of the Streamer binary's workspace>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer binary, for keeping itself out of the test builds of its workspace
+Verification:: gate (<<case-bp5,BP5>>)
+
+[[sec-build-asil-profile-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bp1]]BP1
+| review
+a|
+* *Artifact:* The ASIL profile definition (`+panic = "abort"+`, `+overflow-checks = true+`) and the build-refusal requirements (workspace profile definition, Streamer binary unwind refusal, embeddable element build check and its unwind refusal, and workspace refusal containment).
+* *Accept when:* The definition and refusal reach match those build-refusal requirements and a binary carrying neither refusal check still compiles with unwinding.
+a|
+* <<req-ssr-build-panic-abort,ASIL build aborts on panic and checks overflow>>
+
+| [[case-bp2]]BP2
+| gate
+a|
+* *Stimulus:* Inspect the Streamer binary workspace's Cargo build configuration for the ASIL profile.
+* *Expected:* Both `+panic = "abort"+` and `+overflow-checks = true+` are explicitly set.
+a|
+* <<req-ssr-streamer-asil-profile-defined,The Streamer binary's workspace defines the ASIL profile>>
+
+| [[case-bp3]]BP3
+| gate
+a|
+* *Stimulus:* Attempt to compile the Streamer binary with panic unwinding enabled.
+* *Expected:* Compilation fails with the unwind refusal diagnostic.
+a|
+* <<req-ssr-streamer-binary-refuses-unwind,Streamer binary refuses non-aborting panic builds>>
+
+| [[case-bp4]]BP4
+| gate
+a|
+* *Stimulus:* Run each required non-ASIL workspace build under the default/unwinding profile: (a) the default development build (`cargo build` and `cargo check` over `default-members`), (b) the workspace test builds from <<def-ssr-streamer-test-build,the test-build population matrix>>, (c) the binary-excluding lint run over all targets of every other workspace package (`cargo clippy --workspace --exclude <streamer-bin> --all-targets`), and (d) the documentation build (`cargo doc`).
+* *Expected:* Each listed invocation completes without triggering the Streamer binary's unwind refusal, including any examples, benches, tests, or auxiliary binaries defined in those other workspace packages. By contrast, an invocation that compiles the Streamer binary's executable target (`bin`) under an unwinding profile—such as `cargo build --workspace` or `cargo build -p <streamer-bin>` under `dev`—is expected to trigger <<case-bp3,BP3>> instead (whereas `cargo test --workspace` selects the binary package without compiling its `bin` target and stays in <<case-bp5,BP5>>).
+a|
+* <<req-ssr-streamer-refusal-contained,Streamer refusal stays out of other workspace builds>>
+
+| [[case-bp5]]BP5
+| gate
+a|
+* *Stimulus:* Enumerate every required subcommand-and-selector combination in the command-by-selector matrix of <<def-ssr-streamer-test-build,test build of the Streamer binary's workspace>> (excluding the matrix's explicitly excluded rows, and including every workspace-specific build/CI test, benchmark, or example invocation)—including `cargo test --workspace`—compile each without running tests (for example, with `--no-run` on `cargo test` and `cargo bench`, and machine-readable output) and list the units that Cargo compiled.
+* *Expected:* No listed invocation compiles the Streamer binary's executable target, identified by its package and target name and kind (`bin`); compiling another target of the same package, such as a library unit test, does not fail this check. In the example layout above, where the binary package gives Cargo no target that a test build would compile, the listing additionally shows zero compiled targets of that package. An invocation that ends in a selector error (such as no matching target) counts as no evidence of zero compiled units and is rerun with a package selection that contains the target. The unwind refusal is not exercised here; it stays the separate check <<case-bp3,BP3>>.
+a|
+* <<req-ssr-streamer-binary-not-in-test-build,No test build compiles the Streamer binary>>
+|===
+
+[[sec-build-specified-functions]]
+== Specified functions, and instrumentation, benchmark code and test hooks
+
+Code in an ASIL image that no requirement specifies has no requirement verification covering it, yet can still execute and mutate state.
+Both the element and the Streamer therefore restrict their own ASIL-build code to specified functions only, and either keep instrumentation, benchmark code, and test hooks out of the ASIL build (as the element's own test hooks are under xref:../up-rust/build/build-checks-and-classic-routes.adoc#req-ssr-no-test-hooks[no shipped test hooks] and xref:../up-rust/build/build-checks-and-classic-routes.adoc#req-ssr-test-only-code-gated[test-only gating]) or both specify each retained item and show it cannot affect any software safety requirement.
+
+.ASIL-build code and instrumentation obligations
+[cols="2,3,3,3",options="header"]
+|===
+| Actor | Own-code scope | Retained instrumentation, benchmark code and test hooks | Governing rules
+
+| Element
+| Only specified functions in the ASIL build.
+| *Element test hooks:* barred from the shipped element and final ASIL image (xref:../up-rust/build/build-checks-and-classic-routes.adoc#req-ssr-no-test-hooks[no shipped test hooks]; xref:../up-rust/assumptions-of-use/build-configuration.adoc#aou-seooc-no-test-hook[test-hook cfg unset]; xref:../up-rust/assumptions-of-use/build-configuration.adoc#aou-seooc-final-image-no-test-hook[zero element test hooks in final image]). *Other instrumentation or benchmark code:* excluded, or explicitly specified and shown unable to affect any software safety requirement.
+| <<req-ssr-build-specified-functions-only,element specified functions>>; <<req-ssr-build-instrumentation-excluded,retained element instrumentation specified>>; <<req-ssr-build-instrumentation-shown-harmless,retained element instrumentation harmless>>
+
+| Streamer
+| Only specified functions in the ASIL build.
+| Excluded, or explicitly specified and shown unable to affect any software safety requirement.
+| <<req-ssr-build-streamer-specified-functions-only,Streamer specified functions>>; <<req-ssr-build-streamer-instrumentation-specified,retained Streamer instrumentation, benchmarks and test hooks specified>>; <<req-ssr-build-streamer-instrumentation-shown-harmless,retained Streamer instrumentation, benchmarks, hooks shown harmless>>
+|===
+
+[.rule-id]
+~<<req-ssr-build-specified-functions-only,[req&#126;ssr-build-specified-functions-only&#126;1]>>~
+
+[[req-ssr-build-specified-functions-only]]
+[.specitem,oft-sid="req~ssr-build-specified-functions-only~1",oft-title="The ASIL build contains only specified functions",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In the ASIL build, the element *MUST* contain only specified functions in its own code.
+
+The rest of an ASIL image is the integrator's to account for (xref:../up-rust/assumptions-of-use/build-configuration.adoc#aou-seooc-build-configuration[Integrator declares every crate and image component]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for its own code
+Verification:: gate, review (<<case-sf1,SF1>>, <<case-sf2,SF2>>)
+ISO 26262:: 6-10.4.6 (part-clause numbers only)
+
+Hidden test hooks are the usual case.
+An ASIL image would contain them unless they are left out, as the element's own are (xref:../up-rust/build/build-checks-and-classic-routes.adoc#req-ssr-no-test-hooks[the shipped element contains no test hook] and xref:../up-rust/build/build-checks-and-classic-routes.adoc#req-ssr-test-only-code-gated[test-only code compiles only under test hooks]), or specified and shown unable to affect any software safety requirement.
+
+[.rule-id]
+~<<req-ssr-build-streamer-specified-functions-only,[req&#126;ssr-build-streamer-specified-functions-only&#126;1]>>~
+
+[[req-ssr-build-streamer-specified-functions-only]]
+[.specitem,oft-sid="req~ssr-build-streamer-specified-functions-only~1",oft-title="The Streamer's own code in the ASIL build contains only specified functions",oft-needs="impl,utest",oft-tags="SafetyStreamer"]
+--
+In the ASIL build, the Streamer *MUST* contain only specified functions in its own code.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer, for its own code
+Verification:: gate, review (<<case-sf3,SF3>>, <<case-sf4,SF4>>)
+ISO 26262:: 6-10.4.6 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-build-instrumentation-excluded,[req&#126;ssr-build-instrumentation-excluded&#126;1]>>~
+
+[[req-ssr-build-instrumentation-excluded]]
+[.specitem,oft-sid="req~ssr-build-instrumentation-excluded~1",oft-title="The element's instrumentation, benchmark code and test hooks in the ASIL build are specified",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* specify each item of its own instrumentation, benchmark code and test hooks that it does not keep out of the ASIL build.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for its own code
+Verification:: gate, review (<<case-sf1,SF1>>, <<case-sf2,SF2>>)
+ISO 26262:: 6-10.4.6 (part-clause numbers only)
+
+NOTE: This requirement does not permit shipping element test hooks: xref:../up-rust/build/build-checks-and-classic-routes.adoc#req-ssr-no-test-hooks[the shipped element contains no test hook] and xref:../up-rust/assumptions-of-use/build-configuration.adoc#aou-seooc-final-image-no-test-hook[zero element test hooks in final image] bar all element test hooks from shipped builds and final ASIL images.
+
+[.rule-id]
+~<<req-ssr-build-instrumentation-shown-harmless,[req&#126;ssr-build-instrumentation-shown-harmless&#126;1]>>~
+
+[[req-ssr-build-instrumentation-shown-harmless]]
+[.specitem,oft-sid="req~ssr-build-instrumentation-shown-harmless~1",oft-title="The element's instrumentation, benchmark code and test hooks in the ASIL build are shown unable to affect any software safety requirement",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* show each item of its own instrumentation, benchmark code and test hooks that it does not keep out of the ASIL build unable to affect any software safety requirement.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for its own code
+Verification:: review (<<case-sf5,SF5>>)
+ISO 26262:: 6-10.4.6 (part-clause numbers only)
+
+NOTE: Element test hooks remain unconditionally barred from shipped builds and final ASIL images (xref:../up-rust/build/build-checks-and-classic-routes.adoc#req-ssr-no-test-hooks[the shipped element contains no test hook]; xref:../up-rust/assumptions-of-use/build-configuration.adoc#aou-seooc-final-image-no-test-hook[zero element test hooks in final image]); the conditional specification and non-interference duties cover instrumentation, benchmarks and test hooks. In a compliant hook-free build the retained test-hook set is empty.
+
+[.rule-id]
+~<<req-ssr-build-streamer-instrumentation-specified,[req&#126;ssr-build-streamer-instrumentation-specified&#126;1]>>~
+
+[[req-ssr-build-streamer-instrumentation-specified]]
+[.specitem,oft-sid="req~ssr-build-streamer-instrumentation-specified~1",oft-title="The Streamer's instrumentation, benchmark code and test hooks in the ASIL build are specified",oft-needs="impl,utest",oft-tags="SafetyStreamer"]
+--
+The Streamer *MUST* specify each item of its own instrumentation, benchmark code and test hooks that it does not keep out of the ASIL build.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer, for its own code
+Verification:: gate, review (<<case-sf3,SF3>>, <<case-sf4,SF4>>)
+ISO 26262:: 6-10.4.6 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-build-streamer-instrumentation-shown-harmless,[req&#126;ssr-build-streamer-instrumentation-shown-harmless&#126;1]>>~
+
+[[req-ssr-build-streamer-instrumentation-shown-harmless]]
+[.specitem,oft-sid="req~ssr-build-streamer-instrumentation-shown-harmless~1",oft-title="The Streamer's instrumentation, benchmark code and test hooks in the ASIL build are shown unable to affect any software safety requirement",oft-needs="impl,utest",oft-tags="SafetyStreamer"]
+--
+The Streamer *MUST* show each item of its own instrumentation, benchmark code and test hooks that it does not keep out of the ASIL build unable to affect any software safety requirement.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer, for its own code
+Verification:: review (<<case-sf6,SF6>>)
+ISO 26262:: 6-10.4.6 (part-clause numbers only)
+
+[[sec-build-specified-functions-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-sf1]]SF1
+| gate
+a|
+* *Stimulus:* Run a symbol check on a final ASIL image against the element's specified-function inventory and any specified retained instrumentation or benchmark items, using a symbol source tied to that image (see <<sec-build-symbol-source,symbol source for SF1 and SF3>>).
+* *Expected:* Zero element test-hook symbols appear in the final ASIL image (per xref:../up-rust/assumptions-of-use/build-configuration.adoc#aou-seooc-final-image-no-test-hook[final image free of element test hooks]), and no unspecified element function, instrumentation, or benchmark symbol appears. Where the symbol source cannot show a function, because it was inlined or generated or its symbol was removed, the gate does not pass on absence alone: that function is settled by the compiled-code review <<case-sf2,SF2>>.
+a|
+* <<req-ssr-build-specified-functions-only,The ASIL build contains only specified functions>>
+* <<req-ssr-build-instrumentation-excluded,Retained element instrumentation, benchmarks and test hooks specified>>
+
+| [[case-sf2]]SF2
+| review
+a|
+* *Artifact:* The element's compiled code and feature configuration for the ASIL build, together with its specified-function inventory.
+* *Accept when:* The element's test-hook configuration is unset (zero element test hooks compiled), and every function compiled into the element's own ASIL-build code traces to a specified function or to a specified instrumentation or benchmark item.
+a|
+* <<req-ssr-build-specified-functions-only,The ASIL build contains only specified functions>>
+* <<req-ssr-build-instrumentation-excluded,Retained element instrumentation, benchmarks and test hooks specified>>
+
+| [[case-sf3]]SF3
+| gate
+a|
+* *Stimulus:* Run a symbol check on a final ASIL image against the Streamer's specified-function inventory and any specified retained instrumentation, benchmark, or test-hook items, using a symbol source tied to that image (see <<sec-build-symbol-source,symbol source for SF1 and SF3>>).
+* *Expected:* No unspecified Streamer function, instrumentation, benchmark, or test-hook symbol appears in the image. Where the symbol source cannot show a function, because it was inlined or generated or its symbol was removed, the gate does not pass on absence alone: that function is settled by the compiled-code review <<case-sf4,SF4>>.
+a|
+* <<req-ssr-build-streamer-specified-functions-only,Streamer ASIL code contains only specified functions>>
+* <<req-ssr-build-streamer-instrumentation-specified,Retained Streamer instrumentation, benchmarks and test hooks specified>>
+
+| [[case-sf4]]SF4
+| review
+a|
+* *Artifact:* The Streamer's compiled code and feature configuration for the ASIL build, together with its specified-function inventory.
+* *Accept when:* Every function compiled into the Streamer's own ASIL-build code traces to a specified function or to a specified instrumentation, benchmark, or test-hook item.
+a|
+* <<req-ssr-build-streamer-specified-functions-only,Streamer ASIL code contains only specified functions>>
+* <<req-ssr-build-streamer-instrumentation-specified,Retained Streamer instrumentation, benchmarks and test hooks specified>>
+
+| [[case-sf5]]SF5
+| review
+a|
+* *Artifact:* The non-interference analysis for every element instrumentation, benchmark or test-hook item retained in the ASIL build (or an empty retained-item inventory, including an empty retained test-hook set, confirmed against the ASIL build when all are excluded), together with confirmation that zero element test hooks are retained in the final ASIL image (xref:../up-rust/assumptions-of-use/build-configuration.adoc#aou-seooc-final-image-no-test-hook[final image free of element test hooks]).
+* *Accept when:* Zero element test hooks are present in the final ASIL image (specifying an element test hook is never sufficient to ship it in a final ASIL image), and each retained instrumentation, benchmark or test-hook item is shown unable to affect any software safety requirement (including timing, memory, and control-flow invariants), or zero such items are retained.
+a|
+* <<req-ssr-build-instrumentation-shown-harmless,Retained element instrumentation, benchmarks, hooks shown harmless>>
+
+| [[case-sf6]]SF6
+| review
+a|
+* *Artifact:* The non-interference analysis for every Streamer instrumentation, benchmark, or test-hook item retained in the ASIL build (or an empty retained-item inventory confirmed against the ASIL build when all are excluded).
+* *Accept when:* Each retained item is shown unable to affect any software safety requirement (including timing, memory, and control-flow invariants), or zero such items are retained.
+a|
+* <<req-ssr-build-streamer-instrumentation-shown-harmless,Retained Streamer instrumentation, benchmarks, hooks shown harmless>>
+|===
+
+[[sec-build-symbol-source]]
+.Symbol source for SF1 and SF3
+[NOTE]
+====
+An image is inspectable for SF1 and SF3 when its symbols come from a source tied to that exact image: the image's own symbol table, or, for a stripped image, the unstripped artifact or separate debug file of the same link, matched to the shipped image by a build identifier or a content hash recorded at link time.
+A symbol source that cannot be tied to the shipped image this way does not count, and the gate fails rather than passing on a clean result.
+A symbol check sees only functions that survive as symbols: a function inlined into its callers, or code emitted by a generator or macro without a symbol of its own, leaves nothing to find.
+Absence from the symbol table is therefore never evidence that such code is absent; the compiled-code reviews SF2 (element) and SF4 (Streamer) trace it to a specified function or a specified retained item instead.
+====
+
+[[sec-build-guarantee-rule-index]]
+== Guarantee-rule trace index
+
+Individual rules referenced by <<sec-build-asil-profile,ASIL build profile and unwind refusal>> (abort-on-panic never establishes panic-free cleanup or substitutes for releaser-bound guarantee evidence):
+
+* *Element evidence binding:* xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established[message type], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-wire[route wires], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-direction[route directions], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-binding[route binding], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-class2-mw[Class 2 middleware], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-provider[allocation providers], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-adapter[runtime adapter], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-dependencies[transitive dependencies], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-setup-values[setup values], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-build[exact build], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-mw-pin[middleware pin], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-config[exact configuration], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-when-established-context[execution contexts], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-non-evidence-rejected[non-evidence rejected], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-no-failure-not-evidence[absence of failure never establishes guarantee].
+* *Releaser evidence binding:* xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-message-type-releaser[message type], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-wire-releaser[route wires], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-direction-releaser[route directions], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-binding-releaser[route bindings], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-class2-mw-releaser[Class 2 middleware], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-provider-releaser[allocation providers], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-adapter-releaser[runtime adapters], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-dependencies-releaser[transitive dependencies], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-setup-values-releaser[setup-created values], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-build-releaser[exact build], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-mw-pin-releaser[middleware pins], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-config-releaser[exact configuration], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-bound-context-releaser[execution contexts], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-non-evidence-rejected-releaser[no non-evidence offered], xref:../../requirements/up-rust/basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-no-failure-not-evidence-releaser[absence of failure never offered as evidence].
+* *Setup admission and refusal:* xref:../../requirements/up-rust/basics/resources/resource-guarantees-admission.adoc#req-ssr-guarantee-admitted[established guarantee admitted], xref:../../requirements/up-rust/basics/resources/resource-guarantees-admission.adoc#req-ssr-guarantee-unestablished-refused[unestablished guarantee refused], xref:../../requirements/up-rust/basics/resources/resource-guarantees-admission.adoc#req-ssr-guarantee-refusal-names-route[refusal names route], xref:../../requirements/up-rust/basics/resources/resource-guarantees-admission.adoc#req-ssr-guarantee-refusal-names-guarantee[refusal names guarantee], xref:../../requirements/up-rust/basics/resources/resource-guarantees-admission.adoc#req-ssr-guarantee-refusal-names-lacking-part[refusal names lacking part].

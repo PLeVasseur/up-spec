@@ -1,0 +1,1076 @@
+= uP-L1 transport runtime: Work per call, drains and bounded waits
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+[[sec-bounded-work]]
+Every runtime call has an upper bound on its work fixed by setup data: at most a setup-bounded number of frames, slots and loop iterations that peer traffic cannot raise. For a blocking non-idle wait the iteration bound covers the whole call, because a setup-data wake-pass limit caps how many times a still-false wake can re-enter the backend wait.
+Every wait of the element's own, other than an idle wait, carries a logical deadline, and a covered non-waiting acquisition never waits at all.
+These are bounds on work and on what a wait depends on, not timing claims; a finite response time is a separate claim that only a supported configuration can establish.
+
+Part of xref:README.adoc[uP-L1 transport runtime].
+
+[[sec-work-per-call]]
+== Work per call, drains and retries
+
+.Per-call work, drain and retry lookup
+[cols="2,4,3",options="header"]
+|===
+| Topic | Scope | Governing items
+
+| Single runtime call
+| Setup data fixes upper bounds on frames, slots and loop iterations per call (actual work can be smaller); for a blocking non-idle wait the iteration bound covers its initial and final processing and every post-wake recheck pass, with notification-driven re-entries capped by the setup-data wake-pass re-entry limit `W` under the separate whole-call total-pass bound (`W + 3`); peer traffic volume cannot raise those bounds.
+| <<req-ssr-bound-work,Frame bound>>, <<req-ssr-bound-work-slots,slot bound>>, <<req-ssr-bound-work-iterations,iteration bound>>, <<req-ssr-bound-work-peer-independent,peer independence>>
+
+| Documented drain
+| Stops at its setup-data call count without asking the caller to wait for peer silence; excess frames stay queued under route policy.
+| <<req-ssr-no-drain-until-silent,No drain until silent>>, <<req-ssr-drain-bounded,bounded drain>>, <<req-ssr-drain-remainder-kept,remainder kept>>
+
+| Lock-free retry and stalled producer
+| Retries depend only on observed same-process thread progress (never peer data or bare spurious CAS failure); when a stalled producer resumes, queue visibility restores so eligible fresh frames deliver and expired frames are refused at take.
+| <<req-ssr-retry-own-progress,Local-progress retries>>, <<req-ssr-stalled-producer-delivered,stalled-producer resume>>
+|===
+
+NOTE: *Bounded work is not a physical timing claim.* Frame, slot and iteration caps bound the amount of work performed inside a call; lock-free progress is system-wide rather than a per-caller latency guarantee. A worst-case execution time or scheduled response time is a separate timing claim that only a supported configuration's timing analysis establishes.
+
+[.rule-id]
+~<<req-ssr-bound-work,[req&#126;ssr-bound-work&#126;1]>>~
+
+[[req-ssr-bound-work]]
+[.specitem,oft-sid="req~ssr-bound-work~1",oft-title="Work per call is bounded by setup data",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In each runtime operation, the element *MUST* examine at most a number of frames fixed by setup data (route depth, slot count and table capacity).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection, review (<<case-wc1,WC1>>, <<case-wc2,WC2>>)
+ISO 26262:: 6-Annex D.2.2, 6-7.4.13 (part-clause numbers only)
+
+*Rationale.*
+Bounding one call is insufficient if the documented service loop repeats forever while a peer supplies more work.
+
+The bound is on the work a call does, counted in frames, slots and iterations.
+It is not a bound on time:
+
+* Lock-free progress is progress of the system, not a completion bound for each caller.
+* Bounded work is not a worst-case execution time.
+* A worst-case execution time while running is not a scheduled response time.
+
+Those are timing claims of a supported configuration (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>).
+
+_Lock-free retries._
+A compare-and-swap can fail though no other thread made progress: an operation that is allowed to fail spuriously does (source: the standard library documentation, Rust 1.98.1, `+compare_exchange_weak+` of `+std::sync::atomic::AtomicU32+`: https://doc.rust-lang.org/1.98.1/std/sync/atomic/struct.Atomic.html#method.compare_exchange_weak-7[`+compare_exchange_weak+` of `+Atomic<u32>+`]).
+So a repeat is tied to the progress that caused it, and a failure alone is no evidence of that progress.
+
+_A producer that stalls._
+The bound leaves open how long a producer stalls, and so when the frames queued behind that producer are delivered.
+Where the item relies on such a frame within a time, bounding the stall is the integrator's (xref:../../../../elements/up-rust/assumptions-of-use/timing-watchdogs-and-monitors.adoc#aou-seooc-stalled-producer-supervised[supervisor bounds stalls of queued frame producers]).
+
+[.rule-id]
+~<<req-ssr-bound-work-slots,[req&#126;ssr-bound-work-slots&#126;1]>>~
+
+[[req-ssr-bound-work-slots]]
+[.specitem,oft-sid="req~ssr-bound-work-slots~1",oft-title="In each runtime operation, the element MUST examine at most a number of slots fixed by setup data",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In each runtime operation, the element *MUST* examine at most a number of slots fixed by setup data (route depth, slot count and table capacity).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-wc3,WC3>>)
+ISO 26262:: 6-Annex D.2.2, 6-7.4.13 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-bound-work-iterations,[req&#126;ssr-bound-work-iterations&#126;4]>>~
+
+[[req-ssr-bound-work-iterations]]
+[.specitem,oft-sid="req~ssr-bound-work-iterations~4",oft-title="In each runtime operation, including a blocking non-idle wait as a whole, the element MUST perform at most a number of loop iterations fixed by setup data",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In each runtime operation, counting a blocking non-idle wait as one operation from its initial processing through every post-wake recheck pass to its final processing, the element *MUST* perform at most a number of loop iterations fixed by setup data (route depth, slot count, table capacity, and the wake-pass re-entry limit `W` of <<req-ssr-wait-wake-passes-bounded,wake-pass re-entry limit W>>).
+
+For a blocking non-idle wait this single whole-call bound is derived as the sum of a setup-data bound on its initial and final processing plus at most `W + 3` recheck passes—comprising the initial check, at most `W` notification-driven re-entering wake passes, at most one further non-re-entering wake pass that finds the awaited state still false strictly before `D` and selects the interruption-absorbing time-only continuation of <<req-ssr-wait-wake-pass-limit-time-only,time-only continuation after wake limit>>, and the resumption check of that time-only continuation—with the setup-data per-pass iteration term `N` serving solely as a derivation input of that whole-call bound. At a still-false check at `t == D`, deliberate waiting ends without committing expiry. Final processing uses at most one setup-bounded, non-spinning transition with no new caller sleep, backend wait or additional wake pass. A qualifying terminal event serialized at `D` can still commit. Preserve any earlier commitment. While pending, expire on a failed required clock read or at the first decision strictly after `D`. Expose the outcome on the next execution opportunity. Excess irrelevant spurious notifications from the backend and repeated equal `t == D` clock reads on a coarse clock therefore cannot raise the count: after `W` notification-driven re-entries and the single switching check, the wait continues only as that bounded time-only wait strictly before `D` (absorbing non-terminal OS interruptions internally, with unsupported backends refused at setup under <<req-ssr-wait-time-only-unsupported-refused,unsupported time-only backend refused>>) and consumes no further notification or interruption wake passes, and a still-false check at `t == D` consumes zero notification re-entries, zero new deliberate waits, and zero extra wake-recheck passes beyond `W + 3`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review, test, fault-injection (<<case-wc4,WC4>>, <<case-wc5,WC5>>, <<case-bw20,BW20>>)
+ISO 26262:: 6-Annex D.2.2, 6-7.4.13 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-bound-work-peer-independent,[req&#126;ssr-bound-work-peer-independent&#126;1]>>~
+
+[[req-ssr-bound-work-peer-independent]]
+[.specitem,oft-sid="req~ssr-bound-work-peer-independent~1",oft-title="The element MUST NOT let peer traffic volume make a single runtime call exceed its setup-data work bound",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+However much a peer sends, the element *MUST NOT* let peer traffic make one runtime call do more work than the setup-data bound required by <<req-ssr-bound-work,work per call is bounded by setup data>>, <<req-ssr-bound-work-slots,runtime slot examination fixed by setup data>> and <<req-ssr-bound-work-iterations,runtime loop iterations fixed by setup data>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection (<<case-wc5,WC5>>)
+ISO 26262:: 6-Annex D.2.2, 6-7.4.13 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-no-drain-until-silent,[req&#126;ssr-no-drain-until-silent&#126;1]>>~
+
+[[req-ssr-no-drain-until-silent]]
+[.specitem,oft-sid="req~ssr-no-drain-until-silent~1",oft-title="The element MUST NOT require of its caller, in any documented use, that an operation be repeated until a peer stops sending",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* require of its caller, in any documented use, that an operation be repeated until a peer stops sending.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection, review (<<case-wc1,WC1>>, <<case-wc2,WC2>>)
+ISO 26262:: 6-Annex D.2.2, 6-7.4.13 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-drain-bounded,[req&#126;ssr-drain-bounded&#126;1]>>~
+
+[[req-ssr-drain-bounded]]
+[.specitem,oft-sid="req~ssr-drain-bounded~1",oft-title="The element MUST bound the drain that it documents to a number of calls set by setup data",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* bound the drain that it documents to a number of calls set by setup data.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection, review (<<case-wc1,WC1>>, <<case-wc2,WC2>>)
+ISO 26262:: 6-Annex D.2.2, 6-7.4.13 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-drain-remainder-kept,[req&#126;ssr-drain-remainder-kept&#126;1]>>~
+
+[[req-ssr-drain-remainder-kept]]
+[.specitem,oft-sid="req~ssr-drain-remainder-kept~1",oft-title="The element MUST leave frames that are still queued after the drain with the transport, under the route's policy",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* leave frames that are still queued after the drain with the transport, under the route's policy.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection, review (<<case-wc1,WC1>>, <<case-wc2,WC2>>)
+ISO 26262:: 6-Annex D.2.2, 6-7.4.13 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-retry-own-progress,[req&#126;ssr-retry-own-progress&#126;1]>>~
+
+[[req-ssr-retry-own-progress]]
+[.specitem,oft-sid="req~ssr-retry-own-progress~1",oft-title="Each lock-free retry loop of the element depends only on same-process thread progress, never on peer data",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Lock-free retries.*
+The element *MUST* make each lock-free retry loop of its own depend only on the progress of other threads of the same process, and never on a peer's data.
+A failed compare-and-swap or store-conditional is not by itself that progress: such an instruction can fail though no other thread completed a step on the state that the loop updates.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-wc6,WC6>>)
+ISO 26262:: 6-Annex D.2.2, 6-7.4.13 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-stalled-producer-delivered,[req&#126;ssr-stalled-producer-delivered&#126;1]>>~
+
+[[req-ssr-stalled-producer-delivered]]
+[.specitem,oft-sid="req~ssr-stalled-producer-delivered~1",oft-title="A frame queued behind a producer that stalls before linking is delivered when that producer resumes",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A producer that stalls.*
+Whatever a configuration's representation, when a producer that stalled before linking its own frame resumes, the element *MUST* restore queue visibility and progress every eligible retained frame queued behind that producer under the route's policy (delivering fresh eligible frames to the consumer while refusing any frame whose TTL expired during the stall at take per xref:../route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-ttl-queued-expiry-refused-as-expired[queued frames expiring before take are refused]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-wc7,WC7>>)
+ISO 26262:: 6-Annex D.2.2, 6-7.4.13 (part-clause numbers only)
+
+[[sec-work-per-call-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-wc1]]WC1
+| fault-injection
+a|
+* Flood each supported receive kind continuously while driving only the documented read and drain calls, recording frame counts per call, drain call counts and post-drain queue state.
+* Expect each call to inspect at most its setup-data frame bound, each documented drain to stop at its setup-data call count without waiting for peer silence, and remaining queued frames to stay with the transport under route policy.
+a|
+* <<req-ssr-bound-work,Work per call is bounded by setup data>>
+* <<req-ssr-no-drain-until-silent,Callers never repeat operations until peers stop>>
+* <<req-ssr-drain-bounded,Documented drain bounded by setup-data call count>>
+* <<req-ssr-drain-remainder-kept,Frames queued after drain stay with transport>>
+
+| [[case-wc2]]WC2
+| review
+a|
+* Artifact: every loop on the runtime path and every documented caller drain loop.
+* Accept when: each runtime operation bounds frames examined by setup data, documented usage never loops until peer silence, documented drains stop at a setup-data call count, and excess frames stay queued under route policy.
+a|
+* <<req-ssr-bound-work,Work per call is bounded by setup data>>
+* <<req-ssr-no-drain-until-silent,Callers never repeat operations until peers stop>>
+* <<req-ssr-drain-bounded,Documented drain bounded by setup-data call count>>
+* <<req-ssr-drain-remainder-kept,Frames queued after drain stay with transport>>
+
+| [[case-wc3]]WC3
+| review
+a|
+* Artifact: every slot-scanning loop on the runtime path.
+* Accept when: the maximum slots examined in one runtime operation is bounded solely by setup data (route depth, slot count and table capacity).
+a|
+* <<req-ssr-bound-work-slots,Runtime slot examination fixed by setup data>>
+
+| [[case-wc4]]WC4
+| review
+a|
+* Artifact: every loop construct and every sleep, timer, and backend-wait entry on the runtime path, including, for each blocking non-idle wait, its initial processing, each post-wake recheck pass, the outer sleep-wake re-entry loop with its notification re-entry counter (`W`), the single switching check, the bounded interruption-absorbing time-only continuation strictly before `D`, and its final processing (including the single setup-bounded, non-spinning transition after a still-false check at `t == D`).
+* Accept when: (1) every runtime operation, counting a blocking non-idle wait as one operation, executes at most a single whole-call number of loop iterations bounded solely by setup data (route depth, slot count, table capacity, and `W`), derived from setup-data bounds on initial/final processing, a derivation term `N`, and at most `W + 3` recheck passes (initial check, at most `W` notification-driven re-entries, at most one further non-re-entering switching check, and the time-only continuation resumption); (2) the outer re-entry loop counts notification-driven re-entries separately from total wake observations and stops re-entering the notification-driven backend wait after `W` re-entries; (3) on a further still-false wake strictly before `D` after `W` re-entries, the wait transitions to one bounded time-only continuation against unchanged `D` that filters irrelevant notifications and absorbs non-terminal OS interruptions internally without consuming further wait-loop passes; and (4) on a still-false check at `t == D`, deliberate waiting ends without committing expiry, zero new caller sleeps, timer waits, or backend waits are entered, and final processing uses at most one setup-bounded, non-spinning transition with no additional wake pass (preserving any earlier commitment and qualifying terminal events serialized at `D`, expiring while pending on a failed required clock read or at the first decision strictly after `D`, and exposing the outcome on the next execution opportunity; unsupported backends are refused at setup under <<req-ssr-wait-time-only-unsupported-refused,unsupported time-only backend refused>>). Record the whole-call bound and its derived terms (`N`, `W`) explicitly; a whole-call bound that relies on an unstated limit on backend spurious notifications, leaves early timer interruptions unabsorbed, enters any new sleep or timer wait at equality `t == D`, or spins on repeated equal `t == D` clock reads fails this case.
+a|
+* <<req-ssr-bound-work-iterations,Runtime loop iterations fixed by setup data>>
+* <<req-ssr-wait-wake-passes-bounded,Wake-pass re-entry limit W>>
+* <<req-ssr-wait-wake-pass-limit-time-only,Time-only continuation after wake limit>>
+
+| [[case-wc5]]WC5
+| fault-injection
+a|
+* Flood each supported receive kind at escalating peer rates while instrumenting frames, slots and iterations per runtime call; for a blocking receive, also record whole-call iterations, notification-driven re-entries (against `W`), switching checks (at most `1`), and time-only resumptions.
+* Compare counts against the setup-data bound; expect zero growth beyond the setup-data bound regardless of peer volume, with the per-call aggregate of a blocking receive within its whole-call bound (derived from `W + 3` passes and `N`), its notification-driven re-entries within `W`, and at most one switching check before the time-only continuation.
+a|
+* <<req-ssr-bound-work-peer-independent,Peer traffic cannot exceed runtime work bound>>
+* <<req-ssr-bound-work-iterations,Runtime loop iterations fixed by setup data>>
+* <<req-ssr-wait-wake-passes-bounded,Wake-pass re-entry limit W>>
+
+| [[case-wc6]]WC6
+| review
+a|
+* Artifact: every lock-free retry loop in element runtime code.
+* Accept when: each retry iteration requires progress by another thread in the same process (never relying on peer data and never treating a spurious CAS/SC failure alone as progress).
+a|
+* <<req-ssr-retry-own-progress,Lock-free retries never depend on peer data>>
+
+| [[case-wc7]]WC7
+| test
+a|
+* Stall a producer after reserving and before linking its frame while queuing two successor frames behind it—(a) a fresh frame whose TTL stays live across the stall and (b) a frame whose TTL expires while stalled—then resume the stalled producer and take from the queue.
+* Expect queue visibility to restore upon resumption so fresh successor (a) is delivered to the consumer while expired successor (b) is refused as expired at take under route policy.
+a|
+* <<req-ssr-stalled-producer-delivered,Frame behind a stalled producer delivered on resume>>
+|===
+
+[[sec-bounded-waits]]
+== Bounded and idle waits
+
+Element runtime code never blocks without a finite logical deadline except in a documented deliberate idle wait while no bounded operation, timeout or deadline check is due; declared allocation-domain waits never alter logical deadlines, and covered non-waiting guarantees exclude waiting acquisitions or defer potentially waiting releases.
+
+[cols="2,4",options="header"]
+|===
+| Wait class | Rule
+| Non-idle element wait
+| Carries a finite logical deadline; unblocks on wake, locally detected peer death (a preserved wake stimulus subject to the same serialized decision, where a prior immutable commitment stands, a failed required clock read or first decision strictly after `D` while pending commits expiry, and a qualifying terminal peer failure recorded while pending at `+t <= D+` commits failure), or deadline, rechecks state and time, and accepts only observations at or before the deadline. At a still-false check at `t == D`, deliberate waiting ends without committing expiry; final processing uses at most one setup-bounded, non-spinning transition with no new caller sleep, backend wait or additional wake pass; a qualifying terminal event serialized at `D` can still commit; any earlier commitment is preserved; while pending, the wait expires on a failed required clock read or at the first decision strictly after `D`; and the committed outcome is exposed on the next execution opportunity. Retries run only while time remains strictly before `D` and within a setup-data wake-pass re-entry limit `W`, after which a further still-false wake strictly before `D` continues as a bounded interruption-absorbing time-only wait filtering irrelevant spurious notifications while preserving qualifying terminal events (with unsupported backends refused at setup) (<<req-ssr-wait-deadline,finite deadline>>, <<req-ssr-wait-returns,deadline settlement>>, <<req-ssr-wait-committed-outcome-exposed,outcome exposed>>, <<req-ssr-wait-returns-on-wake,wake recheck>>, <<req-ssr-wait-wake-passes-bounded,wake-pass limit>>, <<req-ssr-wait-wake-pass-limit-time-only,time-only continuation>>, <<req-ssr-wait-time-only-unsupported-refused,unsupported backend refused>>, <<req-ssr-wait-recheck,state recheck>>).
+| Deliberate idle wait
+| Allowed only with nothing due, uses a lossless wake protocol, rechecks state and time, and never substitutes for a bounded operation (<<req-ssr-idle-wake-lossless,lossless wake>>, <<req-ssr-idle-not-substitute,no bounded substitute>>).
+| Allocation-domain wait and guarantees
+| Never alters logical deadlines; non-waiting acquisition forbids waiting, non-waiting release defers potentially waiting release, and worker loops stay deadline-bounded (<<req-ssr-bound-wait-domain-no-deadline-change,unchanged deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,non-waiting acquisition>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,deferred release>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,bounded worker loops>>).
+| Clock-failure RPC expiry
+| Adds neither a second unreadable-clock refusal count nor a frame refusal to separate message-TTL checks (<<req-ssr-clock-failure-no-second-count,no second count>>, <<req-ssr-clock-failure-no-frame-refusal,no frame refusal>>).
+|===
+
+[.rule-id]
+~<<req-ssr-bound-wait,[req&#126;ssr-bound-wait&#126;1]>>~
+
+[[req-ssr-bound-wait]]
+[.specitem,oft-sid="req~ssr-bound-wait~1",oft-title="Every bounded wait has a logical deadline",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*No unbounded blocking.*
+Element code in a runtime operation *MUST NOT* block without a bound, except in a deliberate idle wait that the transport's documented contract supports while no bounded operation, timeout or deadline check is due.
+
+*Waits inside a declared allocation domain.*
+An admitted wait inside a declared allocation domain, as defined in <<allocation-waits-clocks-and-qos.adoc#def-ssr-declared-allocation-domain-wait,declared allocation-domain wait>>, belongs to the allocation domain rather than the element and cannot observe a logical deadline; an unknown wait bound supplies no finite latency bound.
+
+* Each of the two non-waiting guarantees limits its own operation only.
+On a route that does not require non-waiting acquisition, an acquisition's wait runs on the path that performs it.
+On a route that does not require non-waiting release, a serialized release's wait runs on the path that performs it.
+How long either wait takes is the allocation domain's.
+* Outside exact enumerated Class 2 permitted middleware operations admitted under xref:../payload-paths/README.adoc#sec-scope-ssr-native-heap-none-behavior[native heap-none resource behavior], an allocation-domain wait never occurs in a native operation, in the work one causes or in work that a native route shares, as the following native no-heap wait exclusions specify:
+** In xref:../payload-paths/native-heap-boundaries.adoc[native heap boundaries], the following requirements (each range includes both endpoints and all intervening requirements): xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none[native runtime heap ban] through xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-no-backing-release[no native backing release] and xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-no-adapter[no native runtime adapters].
+** In xref:../payload-paths/serialized-heap-and-adapters.adoc[serialized heap and adapters], the following requirements (each range includes both endpoints and all intervening requirements): xref:../payload-paths/serialized-heap-and-adapters.adoc#req-ssr-heap-native-shared-work[native-shared heap ban] through xref:../payload-paths/serialized-heap-and-adapters.adoc#req-ssr-heap-native-shared-work-no-backing-release[native-shared backing preserved] and xref:../payload-paths/serialized-heap-and-adapters.adoc#req-ssr-heap-native-shared-work-no-adapter[no native-shared adapters] and xref:../payload-paths/serialized-heap-and-adapters.adoc#req-ssr-heap-native-shared-work-wire[native-shared wire heap ban] through xref:../payload-paths/serialized-heap-and-adapters.adoc#req-ssr-heap-native-shared-work-provider-release[native-shared provider release ban].
+** Requirements from <<value-ending-and-single-destruction.adoc#req-ssr-no-ending-in-native-work,no ending in native operation>> through <<value-ending-and-single-destruction.adoc#req-ssr-no-wait-release-in-native-shared,no release wait in shared work>>.
+
+*Pending cleanup.*
+Pending cleanup, as the items listed below define and isolate it, may wait for the dependency that its policy names; it has a finite completion deadline only where those items' conditions establish one.
+
+* <<sec-scope-runtime-pending-cleanup-isolation-rules,Pending cleanup definition and isolation>>
+
+*Waits without a deadline.*
+A wait inside a declared allocation domain and pending cleanup are the only waits, apart from the idle wait, that take no finite logical deadline.
+They cover none of the following: a wait of the element's own such as a completion or an overflow wait (<<req-ssr-wait-deadline,each non-idle wait has a finite deadline>>), a wait in a binding or callback call outside the declared allocation domain (xref:../bindings/lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-bounded[binding's own calls wait only with a bound], xref:../bindings/lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-wait-deferred-return-permitted[deferred-return release deadline-free wait permission] and xref:../bindings/lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-wait-allocation-domain-permitted[allocation-domain deadline-free wait permission]), a worker loop (<<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>), or a lock or other primitive shared with another process (<<allocation-waits-clocks-and-qos.adoc#req-ssr-bound-no-cross-process-lock,no lock shared with another process>>).
+
+*What a deadline decides.*
+A deadline that passes while an operation is still pending makes its documented terminal outcome due.
+The outcome is decided and recorded before the release of what the operation owned starts, as <<destruction-outcomes-and-external-code.adoc#req-ssr-outcome-before-destruction,transition outcome decided before destruction starts>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-outcome-decide-before-lock,transition outcome decided before release locks>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-identity-decide-before-destr,transition message identity decided before destruction>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-identity-decide-before-lock,transition message identity decided before release locks>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-deadline-decide-before-destr,transition deadline decided before destruction starts>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-deadline-decide-before-lock,transition deadline decided before release locks>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-outcome-record-before-destr,transition outcome recorded before destruction starts>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-outcome-record-before-lock,transition outcome recorded before release locks>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-identity-record-before-destr,transition message identity recorded before destruction>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-identity-record-before-lock,transition message identity recorded before release locks>>, <<destruction-outcomes-and-external-code.adoc#req-ssr-deadline-record-before-destr,transition deadline recorded before destruction starts>> and <<destruction-outcomes-and-external-code.adoc#req-ssr-deadline-record-before-lock,transition deadline recorded before release locks>> states, and the release then runs as its route's class and guarantees state.
+
+*Acceptance event and clock.*
+For every logical deadline in the element, a wait's timeout, an RPC call's TTL and a setup bound alike, the deadline decides the outcome.
+The message-TTL check of a received, taken or forwarded frame whose TTL is greater than 0 is a distinct operation that keeps its separate unreadable-clock refusal cause, and a non-RPC frame whose TTL is 0 needs no clock reading (xref:../route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-clock-refused[Positive-TTL frames are refused when clock is unreadable], xref:../route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-clock-counted[unreadable-clock refusals are counted once under that cause] and xref:../route-observation/ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-zero-no-clock[Zero-TTL frames are not refused for unreadable clocks]).
+
+*Physical timing.*
+A finite bound on when the caller physically resumes, or on when a callback or reaction runs, is a separate timing claim.
+It is made only under a supported configuration whose timing analysis establishes it.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw1,BW1>>, <<case-bw2,BW2>>, <<case-bw3,BW3>>, <<case-bw4,BW4>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+*Rationale.*
+A survivor that waited without a bound for a peer that has died would never return.
+One failed process would then stop those that stayed up (xref:../peers/faulty-peer-model.adoc#req-ssr-peer-failure-normal[survivors observe peer failure through normal outcomes] and xref:../peers/faulty-peer-model.adoc#req-ssr-peer-failure-no-unbounded-wait[peer failure causes no unbounded element wait]).
+
+_QoS waits and idle waiters._
+
+* A forwarding egress refuses a QoS wait at setup, because the forwarder's worker would be the one waiting.
+* A route with nothing to report stays quiet.
+If waiters were woken whether or not anything was due, idle waiters would wake each other for ever.
+
+_Logical deadlines._
+A timeout is logical.
+Correct code can resume after it if the OS stopped the process, a virtual machine was paused or a higher-priority task did not yield.
+So the element bounds what it waits for and how it recovers, and a physical return bound is a timing claim of a configuration that can establish one.
+An idle wait with nothing due needs no timeout, provided the wake that makes work due cannot be lost.
+
+_Waits inside a declared allocation domain._
+An ordinary allocator can take a lock, in an acquisition as in a release.
+The element can neither give that lock a deadline nor see inside it.
+Forbidding it would forbid ordinary serialized communication, and hiding it would misstate what a route does.
+So the wait is declared, reported and kept out of native work—outside exact enumerated Class 2 permitted middleware operations admitted under an admitted permit and matching waiver (<<req-ssr-bound-wait,every bounded wait has a logical deadline>> and <<case-bw4,BW4>>)—and the element holds no lock or exclusion of its own across it.
+A route that cannot accept it requires the guarantee that excludes it:
+
+.Guarantee rules that exclude an allocation-domain wait
+[cols="3,4,4",options="header"]
+|===
+| Topic | Element rule | Releaser rule
+
+| When a stronger guarantee is required
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-when-required[Direct requests and explicit dependencies (element)]
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-when-required-releaser[Direct requests and explicit dependencies (releasers)]
+
+| Integrity level is no evidence
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-integrity-level-not-evidence[Element never treats integrity level as evidence]
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-integrity-level-not-evidence-releaser[Releasers never treat integrity level as evidence]
+
+| Strict-mode state is no evidence
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-strict-mode-not-evidence[Element never treats strict-mode state as evidence]
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-strict-mode-not-evidence-releaser[Releasers never treat strict-mode state as evidence]
+
+| ASIL labels are no evidence
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-labels-not-evidence[Element rejects labels, platform, component names as evidence]
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-labels-not-evidence-releaser[Releasers reject labels, platform, component names as evidence]
+
+| Integrity level exempts no route
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-integrity-level-no-exemption[Element never exempts routes via integrity level]
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-integrity-level-no-exemption-releaser[Releasers never exempt routes via integrity level]
+
+| Strict-mode state exempts no route
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-strict-mode-no-exemption[Element never exempts routes via strict-mode state]
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-strict-mode-no-exemption-releaser[Releasers never exempt routes via strict-mode state]
+
+| ASIL labels exempt no route
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-labels-no-exemption[Element rejects labels, platform, component names as exemptions]
+| xref:../../basics/resources/resource-guarantees-required.adoc#req-ssr-guarantee-labels-no-exemption-releaser[Releasers reject labels, platform, component names as exemptions]
+|===
+
+Each of the element's own waits, apart from the idle wait, takes a logical deadline on every route, and an operation's outcome is decided by that deadline whatever an allocation domain did meanwhile.
+
+_Pending cleanup._
+A release that waits behind an allocator's or a middleware's own lock cannot observe a deadline from inside that call.
+Running it on another thread does not make it deadline-aware.
+So no operation waits for it.
+What it owns stays charged until it completes:
+
+.Charges kept by pending cleanup
+[cols="2,5",options="header"]
+|===
+| Topic | Rules
+
+| Decoded value
+a|
+* <<deferred-release-admission.adoc#req-ssr-pending-charged,Decoded value stays charged until destroyed>>
+* <<deferred-release-admission.adoc#req-ssr-pending-value-owned,Decoded value stays owned until destroyed>>
+* <<deferred-release-admission.adoc#req-ssr-pending-not-reported-early,Decoded value not reported released before destruction>>
+
+| Unfinished releases
+a|
+* <<deferred-release-admission.adoc#req-ssr-pending-charged-element,Element keeps unfinished releases charged>>
+* <<deferred-release-admission.adoc#req-ssr-pending-charged-binding,Binding keeps unfinished deferred releases charged>>
+
+| Element charge restoration
+a|
+* <<ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion,Element restores sample charge when release completes>>
+* <<ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-at-most-once-element,Element restores sample charge once per release>>
+* <<ownership-passing-and-no-replay.adoc#req-ssr-charge-not-restored-early-element,Element restores sample charge only after release completes>>
+
+| Binding charge restoration
+a|
+* <<ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion-binding,Binding restores sample charge when return completes>>
+* <<ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-at-most-once-binding,Binding restores sample charge once per return>>
+* <<ownership-passing-and-no-replay.adoc#req-ssr-charge-not-restored-early-binding,Binding restores sample charge only after return completes>>
+|===
+
+[.rule-id]
+~<<req-ssr-bound-wait-nonwaiting-acq,[req&#126;ssr-bound-wait-nonwaiting-acq&#126;1]>>~
+
+[[req-ssr-bound-wait-nonwaiting-acq]]
+[.specitem,oft-sid="req~ssr-bound-wait-nonwaiting-acq~1",oft-title="On a route or covered scope that requires non-waiting acquisition, no covered acquisition waits",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Waits inside a declared allocation domain.*
+On a route or covered scope that requires non-waiting acquisition, the element *MUST NOT* let any covered acquisition wait.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw2,BW2>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-bound-wait-nonwaiting-rel-pending,[req&#126;ssr-bound-wait-nonwaiting-rel-pending&#126;1]>>~
+
+[[req-ssr-bound-wait-nonwaiting-rel-pending]]
+[.specitem,oft-sid="req~ssr-bound-wait-nonwaiting-rel-pending~1",oft-title="On a route or covered scope that requires non-waiting release, a covered release that could wait MUST leave the ending path as pending cleanup",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Waits inside a declared allocation domain.*
+On a route or covered scope that requires non-waiting release, the element *MUST* make any covered release that could wait leave the path that ended its value or owner as pending cleanup:
+
+* xref:../../basics/resources/README.adoc#sec-scope-ssr-nonwaiting-release-guarantee[Stronger resource guarantees]
+
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bw5,BW5>>, <<case-bw6,BW6>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-bound-wait-domain-no-deadline-change,[req&#126;ssr-bound-wait-domain-no-deadline-change&#126;1]>>~
+
+[[req-ssr-bound-wait-domain-no-deadline-change]]
+[.specitem,oft-sid="req~ssr-bound-wait-domain-no-deadline-change~1",oft-title="A wait inside a declared allocation domain MUST NOT change any logical deadline",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Waits inside a declared allocation domain.*
+The element *MUST NOT* let a wait inside a declared allocation domain change any logical deadline.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw1,BW1>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-bound-wait-domain-outcome-by-deadline,[req&#126;ssr-bound-wait-domain-outcome-by-deadline&#126;1]>>~
+
+[[req-ssr-bound-wait-domain-outcome-by-deadline]]
+[.specitem,oft-sid="req~ssr-bound-wait-domain-outcome-by-deadline~1",oft-title="However long an allocation-domain wait took, the element MUST decide the operation's outcome using its unchanged logical-deadline rules",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Waits inside a declared allocation domain.*
+However long a wait inside a declared allocation domain took, the element *MUST* decide the operation's outcome using the unchanged logical-deadline rules that <<req-ssr-bound-wait,Every bounded wait has a logical deadline>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw1,BW1>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-bound-wait-no-worker-loop-unbounded,[req&#126;ssr-bound-wait-no-worker-loop-unbounded&#126;1]>>~
+
+[[req-ssr-bound-wait-no-worker-loop-unbounded]]
+[.specitem,oft-sid="req~ssr-bound-wait-no-worker-loop-unbounded~1",oft-title="The element MUST NOT allow a worker loop to wait without a finite logical deadline under the allocation-domain or pending-cleanup exceptions",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Waits without a deadline.*
+The element *MUST NOT* allow a worker loop to wait without a finite logical deadline under the allocation-domain or pending-cleanup exceptions.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bw7,BW7>>, <<case-bw8,BW8>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-clock-failure-no-second-count,[req&#126;ssr-clock-failure-no-second-count&#126;1]>>~
+
+[[req-ssr-clock-failure-no-second-count]]
+[.specitem,oft-sid="req~ssr-clock-failure-no-second-count~1",oft-title="Ending a pending RPC call on a failed deadline clock read MUST NOT add a second unreadable-clock refusal count",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When the element ends a pending RPC call on a failed deadline clock read, the element *MUST NOT* add a second unreadable-clock refusal count to the separate message-TTL check of a received, taken or forwarded frame.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bw9,BW9>>, <<case-bw10,BW10>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-clock-failure-no-frame-refusal,[req&#126;ssr-clock-failure-no-frame-refusal&#126;1]>>~
+
+[[req-ssr-clock-failure-no-frame-refusal]]
+[.specitem,oft-sid="req~ssr-clock-failure-no-frame-refusal~1",oft-title="Ending a pending RPC call on a failed deadline clock read MUST NOT add a frame refusal",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When the element ends a pending RPC call on a failed deadline clock read, the element *MUST NOT* add a frame refusal to the separate message-TTL check of a received, taken or forwarded frame.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bw11,BW11>>, <<case-bw12,BW12>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-idle-wake-lossless,[req&#126;ssr-idle-wake-lossless&#126;1]>>~
+
+[[req-ssr-idle-wake-lossless]]
+[.specitem,oft-sid="req~ssr-idle-wake-lossless~1",oft-title="An idle wait uses a wake protocol that cannot lose the wake that makes work due",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*The idle wait.* In a deliberate idle wait that the transport's documented contract supports while no bounded operation, timeout or deadline check is due (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), the element *MUST* use a wake protocol that cannot lose the wake that makes work due (xref:../../basics/platform/backend-contract.adoc#req-ssr-platform-wait-no-lost-wake[backend wait loses no wake after observation]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw13,BW13>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-idle-recheck,[req&#126;ssr-idle-recheck&#126;1]>>~
+
+[[req-ssr-idle-recheck]]
+[.specitem,oft-sid="req~ssr-idle-recheck~1",oft-title="A deliberate idle wait rechecks the expected value after spurious wake, interruption or late resumption",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*The idle wait.*
+In a deliberate idle wait that the transport's documented contract supports while no bounded operation, timeout or deadline check is due (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), after a spurious wake, an interruption or a late resumption, the element *MUST* recheck the expected value before the element waits again or returns.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw14,BW14>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-idle-recheck-time,[req&#126;ssr-idle-recheck-time&#126;1]>>~
+
+[[req-ssr-idle-recheck-time]]
+[.specitem,oft-sid="req~ssr-idle-recheck-time~1",oft-title="A deliberate idle wait rechecks the time after spurious wake, interruption or late resumption",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*The idle wait.*
+In a deliberate idle wait that the transport's documented contract supports while no bounded operation, timeout or deadline check is due (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), after a spurious wake, an interruption or a late resumption, the element *MUST* recheck the time before the element waits again or returns.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw15,BW15>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-idle-not-substitute,[req&#126;ssr-idle-not-substitute&#126;1]>>~
+
+[[req-ssr-idle-not-substitute]]
+[.specitem,oft-sid="req~ssr-idle-not-substitute~1",oft-title="A deliberate idle wait MUST NOT stand in for a bounded operation",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*The idle wait.*
+In a deliberate idle wait that the transport's documented contract supports while no bounded operation, timeout or deadline check is due (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), the element *MUST NOT* let that deliberate idle wait stand in for a bounded operation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-bw16,BW16>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-idle-not-hide-work,[req&#126;ssr-idle-not-hide-work&#126;1]>>~
+
+[[req-ssr-idle-not-hide-work]]
+[.specitem,oft-sid="req~ssr-idle-not-hide-work~1",oft-title="A deliberate idle wait MUST NOT hide unbounded internal work",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*The idle wait.*
+In a deliberate idle wait that the transport's documented contract supports while no bounded operation, timeout or deadline check is due (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), the element *MUST NOT* let that deliberate idle wait hide unbounded internal work.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-bw16,BW16>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-wait-deadline,[req&#126;ssr-wait-deadline&#126;1]>>~
+
+[[req-ssr-wait-deadline]]
+[.specitem,oft-sid="req~ssr-wait-deadline~1",oft-title="Each non-idle wait of the element takes a finite logical deadline",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.* For every wait of its own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), for a peer, a wake, capacity, a completion or a time, the element *MUST* give the wait a finite logical deadline.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw17,BW17>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-wait-not-beyond-deadline,[req&#126;ssr-wait-not-beyond-deadline&#126;3]>>~
+
+[[req-ssr-wait-not-beyond-deadline]]
+[.specitem,oft-sid="req~ssr-wait-not-beyond-deadline~3",oft-title="The element never intentionally waits beyond a non-idle wait's finite logical deadline",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.* For every wait of its own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), for a peer, a wake, capacity, a completion or a time, the element *MUST NOT* intentionally wait beyond the finite logical deadline that <<req-ssr-wait-deadline,Each non-idle wait has a finite deadline>> gives the wait. This includes waiting for a clock tick. A pending decision at equality uses <<req-ssr-wait-returns,deadline settlement>> without further deliberate waiting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw17,BW17>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-wait-returns,[req&#126;ssr-wait-returns&#126;5]>>~
+
+[[req-ssr-wait-returns]]
+[.specitem,oft-sid="req~ssr-wait-returns~5",oft-title="Each non-idle wait settles and ends logically against its original deadline",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.* For every wait of the element's own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), for a peer, a wake, capacity, a completion or a time, the element *MUST* settle and end that wait logically against its original deadline `D` (using the monotonic clock for waits and setup bounds, and wall time for positive-TTL RPC calls): honoring the first effective committed terminal event in the governing serialized order (including timely acceptance, effective cancellation, or a committed terminal send or peer failure), expiring a still-pending wait on a failed required clock read, accepting actual readiness or the defined ready result observed at or before `D` (equality included), re-entering the wait against unchanged `D` only when the awaited state remains false strictly before `D` after setup-data-bounded per-wake rechecks (<<req-ssr-bound-work-iterations,runtime loop iterations fixed by setup data>>) and within the wake-pass re-entry limit (<<req-ssr-wait-wake-passes-bounded,wake-pass re-entry limit W>>, after which a further still-false wake before `D` enters <<req-ssr-wait-wake-pass-limit-time-only,time-only continuation after wake limit>>), and ending a still-uncommitted wait at the first decision strictly after `D` (`t > D`) with the deadline outcome without re-entering the wait (first readiness observed strictly after `D` is too late and neither accepts a result nor undoes an earlier commitment; a wake unblocks the backend and triggers rechecks without granting readiness by itself). At a still-false check at `t == D`, deliberate waiting ends without committing expiry. Final processing uses at most one setup-bounded, non-spinning transition with no new caller sleep, backend wait or additional wake pass (budgeted inside final processing under <<req-ssr-bound-work-iterations,runtime loop iterations fixed by setup data>> with zero extra wake passes beyond `W + 3`). A qualifying terminal event serialized at `D` (such as a timely acceptance, effective cancellation, or terminal send or peer failure) can still commit. Preserve any earlier commitment. While pending, expire on a failed required clock read or at the first decision strictly after `D`. Expose the outcome on the next execution opportunity.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, fault-injection (<<case-bw18,BW18>>, <<case-bw19,BW19>>, <<case-bw20,BW20>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+The exposure of the committed outcome is a separate duty split by cause: a passed-deadline expiry outcome under <<allocation-waits-clocks-and-qos.adoc#req-ssr-deadline-outcome-exposed,passed-deadline outcome exposed on next opportunity>>, a failed-clock expiry outcome under <<allocation-waits-clocks-and-qos.adoc#req-ssr-clock-failure-outcome-exposed,clock-failure expiry exposed on next opportunity>>, and any non-expiry committed outcome (ready result, accepted terminal event, effective cancellation, or committed terminal send or peer failure) under <<req-ssr-wait-committed-outcome-exposed,committed non-expiry outcome on next opportunity>>.
+
+NOTE: *Logical termination vs. physical resumption (worked boundary example).* When the caller physically resumes after suspension or preemption is a separate physical timing claim established only by a supported configuration's timing analysis (<<req-ssr-bound-wait,physical timing>>). Suppose a monotonic wait has original deadline `D = 100 ms` and setup-data notification wake-pass re-entry limit `W`: (1) awaited state observed true at `99 ms` or `100 ms` (equality included) is accepted as ready—and if committed at `100 ms` while the caller resumes late at `105 ms`, the committed ready result is preserved; (2) awaited state still false at `99 ms` depends on the remaining notification wake-pass budget: while fewer than `W` notification-driven re-entries have been used (remaining budget `> 0`), the wait re-enters the notification-driven backend wait against the same `D = 100 ms` (<<req-ssr-wait-wake-passes-bounded,wake-pass re-entry limit W>>), whereas when `W = 0` or all `W` notification-driven re-entries are already exhausted (remaining budget `== 0`), that still-false wake at `99 ms` does not re-enter the notification-driven wait and instead enters the single bounded interruption-absorbing time-only continuation against the same `D = 100 ms` (<<req-ssr-wait-wake-pass-limit-time-only,time-only continuation after wake limit>>); (3) at a still-false check at `100 ms` (`t == D`), deliberate waiting ends without committing expiry: final processing uses at most one setup-bounded, non-spinning transition with no new caller sleep, backend wait or additional wake pass; a qualifying terminal event serialized at `100 ms` (an acceptance event, effective cancellation, or terminal send or peer failure) can still commit; any earlier commitment is preserved; while pending, the wait expires on a failed required clock read or at the first decision strictly after `100 ms`, exposing the outcome on the next execution opportunity; (4) awaited state first observed true at `101 ms` (strictly after `D`) is too late and exposes the deadline outcome; (5) a failed required clock read while pending commits expiry. Deliberate idle waits, declared allocation-domain waits, pending cleanup, and separate message-TTL frame checks keep their own governing scopes.
+
+NOTE: *Positive-TTL RPC call waits (one boundary at `D`).* Where the non-idle wait is the caller's wait on a pending positive-TTL RPC call, the wait and the call share one logical deadline `D` (wall time) and one commitment: the wait does not end separately from the call. The element signals call expiry under xref:../../up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-cause[pending call expiry past deadline], at the first decision strictly after `D` (`t > D`) or on a failed required deadline-clock read, and the wait then exposes that expiry. A terminal response whose acceptance is recorded at or before `D` (`+t <= D+`, equality included) commits the outcome prescribed for that response (a successful result for an accepted `Value` response; the carried failure status of a timely accepted `Failed` response or the prescribed rejection of a final Control response, under xref:../../up-l2/api/rpc-response-admission-and-outcomes.adoc[RPC response admission and outcomes]), even at `t == D` after a still-false check at `D` and even after an advisory refusal answer recorded earlier in the same tenure: an advisory answer leaves the call pending and only determines what an expiry ending names (xref:../../up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-advisory[TTL call expiry prioritizes advisory refusal answer kinds]). A terminal send or peer failure that ends the call's tenure while it is still pending at or before `D` (`+t <= D+`) belongs to the same single commitment: it commits the failed outcome carrying that failure, and the wait then exposes that outcome instead of a separate expiry at `D`. This is the same boundary as the neutral native rule (xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-deadline-acceptance-events[native operations end at commitment point]); where this corpus says that a pending call "ends at its TTL", it means this expiry commitment strictly after `D`.
+
+[.rule-id]
+~<<req-ssr-wait-committed-outcome-exposed,[req&#126;ssr-wait-committed-outcome-exposed&#126;1]>>~
+
+[[req-ssr-wait-committed-outcome-exposed]]
+[.specitem,oft-sid="req~ssr-wait-committed-outcome-exposed~1",oft-title="A non-idle wait exposes its committed non-expiry outcome on the next execution opportunity",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.*
+For every wait of the element's own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), the element *MUST* expose a non-expiry logical outcome committed for that wait under <<req-ssr-wait-returns,non-idle wait settles against its original deadline>> (a ready result, an accepted terminal event's outcome, an effective cancellation, or a committed terminal send or peer failure) on the waiting caller's next execution opportunity.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw18,BW18>>, <<case-bw20,BW20>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-wait-returns-on-wake,[req&#126;ssr-wait-returns-on-wake&#126;4]>>~
+
+[[req-ssr-wait-returns-on-wake]]
+[.specitem,oft-sid="req~ssr-wait-returns-on-wake~4",oft-title="Each non-idle wait unblocks its underlying backend wait on a wake",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.*
+For every wait of the element's own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), for a peer, a wake, capacity, a completion or a time, the element *MUST* unblock its underlying notification-driven backend wait on a wake.
+
+The applicable state and time rechecks after any wake are bound by <<req-ssr-wait-recheck,non-idle wait rechecks state after waking>> and <<req-ssr-wait-recheck-time,non-idle wait rechecks the time after waking>>.
+Backend unblocking does not itself decide the outcome; the terminal decision is separate and follows the existing deadline rules, in this order.
+Keep any result already committed at or before the deadline (<<allocation-waits-clocks-and-qos.adoc#req-ssr-deadline-committed-kept,timely committed result survives a late observer>>).
+Otherwise expire on a failed required clock read (<<allocation-waits-clocks-and-qos.adoc#req-ssr-clock-failure-expired,pending operation expires on failed clock read>>).
+Accept readiness observed at or before the deadline, including at equality with it.
+If the awaited state is still false strictly before the deadline, re-enter the wait against the original unchanged deadline (<<req-ssr-wait-returns,non-idle wait settles against its original deadline>>), within the wake-pass re-entry limit of <<req-ssr-wait-wake-passes-bounded,wake-pass re-entry limit W>> and otherwise as the bounded time-only continuation of <<req-ssr-wait-wake-pass-limit-time-only,time-only continuation after wake limit>>.
+At a still-false check at `t == D`, deliberate waiting ends without committing expiry. Final processing uses at most one setup-bounded, non-spinning transition with no new caller sleep, backend wait or additional wake pass. A qualifying terminal event serialized at `D` can still commit. Preserve any earlier commitment. While pending, expire on a failed required clock read or at the first decision strictly after `D`. Expose the outcome on the next execution opportunity.
+Otherwise commit the deadline outcome only at the first decision strictly after the deadline (`t > D`), including when the awaited state is first observed true strictly after the deadline (<<allocation-waits-clocks-and-qos.adoc#req-ssr-deadline-late-refused,completions with a late acceptance event are refused>>).
+An irrelevant spurious notification or non-terminal OS interruption that arrives while the wait is in its time-only continuation is absorbed by that continuation rather than waking a notification-driven wait; locally detected peer death is a preserved wake stimulus subject to the same serialized decision (where any prior immutable commitment stands, a failed required clock read or first decision strictly after `D` while pending commits expiry, and a qualifying terminal peer failure recorded while pending at `+t <= D+` commits failure), and other timely terminal events remain preserved.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bw20,BW20>>, <<case-bw21,BW21>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-wait-wake-passes-bounded,[req&#126;ssr-wait-wake-passes-bounded&#126;1]>>~
+
+[[req-ssr-wait-wake-passes-bounded]]
+[.specitem,oft-sid="req~ssr-wait-wake-passes-bounded~1",oft-title="Each non-idle wait re-enters its backend wait after a still-false wake at most a setup-data number of times per call",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.*
+For every wait of the element's own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), for a peer, a wake, capacity, a completion or a time, the element *MUST* re-enter its underlying notification-driven backend wait, after a wake whose rechecks leave the awaited state false strictly before the original deadline, at most a wake-pass limit `W` of times per runtime call, where `W` is fixed by setup data.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review, fault-injection (<<case-wc4,WC4>>, <<case-wc5,WC5>>, <<case-bw20,BW20>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-wait-wake-pass-limit-time-only,[req&#126;ssr-wait-wake-pass-limit-time-only&#126;1]>>~
+
+[[req-ssr-wait-wake-pass-limit-time-only]]
+[.specitem,oft-sid="req~ssr-wait-wake-pass-limit-time-only~1",oft-title="A non-idle wait that has used its wake-pass limit continues only as a time-only wait against its original deadline",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.*
+Where a wait of the element's own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>) has re-entered its notification-driven backend wait `W` times under <<req-ssr-wait-wake-passes-bounded,wake-pass re-entry limit W>> and a further wake leaves the awaited state false strictly before its original deadline `D`, the element *MUST* continue that wait only as one bounded interruption-absorbing time-only backend continuation against unchanged `D` that filters irrelevant spurious notifications and absorbs non-terminal OS interruptions internally without consuming further wait-loop recheck passes while preserving qualifying terminal events (locally detected peer death, timely cancellation, and terminal send or peer failure).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-wc4,WC4>>, <<case-bw20,BW20>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+The supported time-only continuation relies strictly on a backend timer primitive that absorbs non-terminal OS interruptions internally until `D` or a qualifying terminal event, so non-terminal interruptions never consume extra recheck passes (`W + 3` passes total under <<req-ssr-bound-work-iterations,runtime loop iterations fixed by setup data>>) and never invent an interruption-exhaustion failure outcome outside the outcomes that <<req-ssr-wait-returns,wait return outcomes>> governs.
+A configuration whose platform backend cannot establish that interruption-absorbing time-only continuation is refused at setup under <<req-ssr-wait-time-only-unsupported-refused,unsupported time-only backend refused>>.
+On resumption at or after `D` (or on a preserved wake stimulus such as locally detected peer death under <<req-ssr-wait-returns-on-peer-death,non-idle wait returns when its peer dies>>), the decision follows <<req-ssr-wait-returns,non-idle wait settles against its original deadline>>: a prior immutable commitment stands, readiness or a qualifying terminal event recorded while pending at or before `D` (`+t <= D+`, equality included) commits its outcome, and while pending a failed required clock read or the first decision strictly after `D` commits expiry. At a still-false check at `t == D`, deliberate waiting ends without committing expiry. Final processing uses at most one setup-bounded, non-spinning transition with no new caller sleep, backend wait or additional wake pass. A qualifying terminal event serialized at `D` can still commit. Preserve any earlier commitment. While pending, expire on a failed required clock read or at the first decision strictly after `D`. Expose the outcome on the next execution opportunity.
+This caps the iterations of a whole blocking call by setup data (<<req-ssr-bound-work-iterations,runtime loop iterations fixed by setup data>>) whatever number of spurious notifications or non-terminal OS interruptions occur.
+How soon the waiting caller physically observes non-terminal readiness that arises during the time-only continuation is a timing property of a supported configuration, not a logical guarantee.
+
+[.rule-id]
+~<<req-ssr-wait-time-only-unsupported-refused,[req&#126;ssr-wait-time-only-unsupported-refused&#126;3]>>~
+
+[[req-ssr-wait-time-only-unsupported-refused]]
+[.specitem,oft-sid="req~ssr-wait-time-only-unsupported-refused~3",oft-title="Setup rejects unsupported time-only continuation or deadline finalization",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.*
+If the platform backend cannot provide both an interruption-absorbing bounded <<req-ssr-wait-wake-pass-limit-time-only,time-only continuation>> against unchanged `D` before the deadline and bounded <<req-ssr-wait-returns,deadline finalization>> without another deliberate wait or spin at equality, each preserving qualifying terminal events, the element *MUST* refuse the configuration at setup before runtime entry.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bw24,BW24>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-wait-returns-on-peer-death,[req&#126;ssr-wait-returns-on-peer-death&#126;4]>>~
+
+[[req-ssr-wait-returns-on-peer-death]]
+[.specitem,oft-sid="req~ssr-wait-returns-on-peer-death~4",oft-title="Each non-idle wait of the element returns when the awaited peer has died",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.*
+For every wait of the element's own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), for a peer, a wake, capacity, a completion or a time, the element *MUST* return without blocking indefinitely when the peer that wait waits for dies—upon local detection or notification, including during the time-only continuation or final processing, taking the serialized decision under <<req-ssr-wait-returns,deadline settlement>> without another backend wait. A prior commitment stands. While pending, a failed required clock read or the first decision strictly after `D` commits expiry. Otherwise a qualifying terminal peer failure recorded while pending at `+t <= D+` commits failure carrying that event. The waiting caller receives the committed outcome on its next local execution opportunity. Undetected peer death leaves the original deadline in force. Physical resumption bounds remain separate under <<req-ssr-bound-wait,physical timing>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection (<<case-bw19,BW19>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-wait-recheck,[req&#126;ssr-wait-recheck&#126;1]>>~
+
+[[req-ssr-wait-recheck]]
+[.specitem,oft-sid="req~ssr-wait-recheck~1",oft-title="Each non-idle wait of the element rechecks the authoritative state after spurious wake, interruption or late resumption",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.*
+For every wait of the element's own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), for a peer, a wake, capacity, a completion or a time, after any wake, including a spurious wake, an interruption or a late resumption, the element *MUST* recheck the authoritative state before the element waits again or returns (xref:../../basics/platform/backend-contract.adoc#req-ssr-platform-wait-recheck[element rechecks awaited condition after backend wait]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw22,BW22>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[.rule-id]
+~<<req-ssr-wait-recheck-time,[req&#126;ssr-wait-recheck-time&#126;1]>>~
+
+[[req-ssr-wait-recheck-time]]
+[.specitem,oft-sid="req~ssr-wait-recheck-time~1",oft-title="Each non-idle wait of the element rechecks the time after spurious wake, interruption or late resumption",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Every other wait.*
+For every wait of the element's own other than a deliberate idle wait (<<req-ssr-bound-wait,every bounded wait has a logical deadline>>, <<req-ssr-bound-wait-nonwaiting-acq,covered non-waiting acquisitions never wait>>, <<req-ssr-bound-wait-nonwaiting-rel-pending,wait-prone non-waiting release becomes pending cleanup>>, <<req-ssr-bound-wait-domain-no-deadline-change,allocation-domain wait changes no logical deadline>>, <<req-ssr-bound-wait-domain-outcome-by-deadline,allocation-domain wait leaves deadline rules unchanged>>, <<req-ssr-bound-wait-no-worker-loop-unbounded,worker loops never wait without a deadline>>, <<req-ssr-clock-failure-no-second-count,clock-failure RPC expiry adds no second refusal count>> and <<req-ssr-clock-failure-no-frame-refusal,clock-failure RPC expiry adds no frame refusal>>), for a peer, a wake, capacity, a completion or a time, after any wake, including a spurious wake, an interruption or a late resumption, the element *MUST* recheck the time before the element waits again or returns (xref:../../basics/platform/backend-contract.adoc#req-ssr-platform-wait-recheck-time[element rechecks time after backend wait returns]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-bw23,BW23>>)
+ISO 26262:: 6-Annex D.2.2 (part-clause numbers only)
+
+[[sec-bounded-waits-verification]]
+=== Verification cases
+
+For BW1–BW23, record route guarantees, declared allocation-domain policies, logical deadlines and clock/refusal baselines before each stimulus. Document unsupported waiting-provider or idle-wait configurations with configuration evidence and verify corresponding guards by review.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bw1]]BW1
+| test
+a|
+* On a route requiring neither non-waiting guarantee with a declared allocation-domain wait, record the logical deadline and route report, then delay an acquisition and separately a release inside the allocation domain across that deadline.
+* Expect the declared wait to appear in the route report, the logical deadline to remain unchanged, and the operation's outcome to be decided by the original logical-deadline rules.
+a|
+* <<req-ssr-bound-wait,Every bounded wait has a logical deadline>>
+* <<req-ssr-bound-wait-domain-no-deadline-change,Allocation-domain wait changes no logical deadline>>
+* <<req-ssr-bound-wait-domain-outcome-by-deadline,Allocation-domain wait leaves deadline rules unchanged>>
+
+| [[case-bw2]]BW2
+| test
+a|
+* On a route requiring non-waiting acquisition, submit a provider whose acquisition can wait (expect setup refusal by name), and separately run an established non-waiting provider under contention and exhaustion.
+* Trace covered acquisitions in the established run; expect zero waits.
+a|
+* <<req-ssr-bound-wait,Every bounded wait has a logical deadline>>
+* <<req-ssr-bound-wait-nonwaiting-acq,Covered non-waiting acquisitions never wait>>
+
+| [[case-bw3]]BW3
+| test
+a|
+* Where supported, run a route requiring only non-waiting acquisition with a declared waiting release (expect admission and declared release on the ending path) and a route requiring only non-waiting release with a declared waiting acquisition (expect admission and declared acquisition wait without refusal).
+* Reject false refusal or implicit coupling of the unrequired guarantee.
+a|
+* <<req-ssr-bound-wait,Every bounded wait has a logical deadline>>
+
+| [[case-bw4]]BW4
+| test
+a|
+* Exercise native operations, native-caused work and native-route shared work with allocation-domain tracing enabled—both without Class 2 permits and with an admitted Class 2 middleware permit and waiver covering an exact enumerated operation (<<allocation-waits-clocks-and-qos.adoc#req-ssr-domain-wait-declared,allocation-domain wait admitted only by declared policy>>).
+* Verify zero allocation-domain waits occur anywhere outside the exact enumerated Class 2 operations; where a permit and waiver apply, separately verify that any observed wait is strictly confined to an enumerated operation and satisfies its applicable guarantee.
+a|
+* <<req-ssr-bound-wait,Every bounded wait has a logical deadline>>
+
+| [[case-bw5]]BW5
+| test
+a|
+* On a route requiring non-waiting release over a dependency whose release may wait, end an owned value or owner during a runtime operation.
+* Trace transfer to pending cleanup and verify the potentially waiting release never runs on the ending path.
+a|
+* <<req-ssr-bound-wait-nonwaiting-rel-pending,Wait-prone non-waiting release becomes pending cleanup>>
+
+| [[case-bw6]]BW6
+| review
+a|
+* Artifact: runtime value-ending and release-dispatch paths for routes requiring non-waiting release.
+* Accept when: every covered release that could wait is handed off as pending cleanup rather than running inline on the ending path.
+a|
+* <<req-ssr-bound-wait-nonwaiting-rel-pending,Wait-prone non-waiting release becomes pending cleanup>>
+
+| [[case-bw7]]BW7
+| test
+a|
+* Run a non-idle worker-loop fixture with pending bounded work or deadline checks due alongside routes that admit allocation-domain waits or pending cleanup, and separately drive an attempted borrow of an allocation-domain or pending-cleanup unbounded-wait exception from the worker loop (keeping documented deliberate idle waits when nothing is due as a distinct control).
+* Expect every non-idle worker-loop wait to carry a finite logical deadline, reject any attempt to borrow allocation-domain or pending-cleanup unbounded-wait exceptions, and distinguish deliberate idle waiting only when zero bounded operations, timeouts or deadline checks are due.
+a|
+* <<req-ssr-bound-wait-no-worker-loop-unbounded,Worker loops never wait without a deadline>>
+
+| [[case-bw8]]BW8
+| review
+a|
+* Artifact: every element worker loop and its wait/cleanup call graph.
+* Accept when: no worker loop can wait without a finite logical deadline under the allocation-domain or pending-cleanup exceptions.
+a|
+* <<req-ssr-bound-wait-no-worker-loop-unbounded,Worker loops never wait without a deadline>>
+
+| [[case-bw9]]BW9
+| test
+a|
+* Record message-TTL unreadable-clock refusal counts as a baseline, trigger a failed deadline clock read that ends a pending RPC call while separate frames are checked, and compare counts.
+* Expect zero additional unreadable-clock refusal counts added to the message-TTL counter by the RPC call expiry.
+a|
+* <<req-ssr-clock-failure-no-second-count,Clock-failure RPC expiry adds no second refusal count>>
+
+| [[case-bw10]]BW10
+| review
+a|
+* Artifact: RPC deadline-clock failure handling and message-TTL refusal counter update paths.
+* Accept when: ending a pending RPC call on a failed deadline clock read never increments the separate message-TTL unreadable-clock refusal counter.
+a|
+* <<req-ssr-clock-failure-no-second-count,Clock-failure RPC expiry adds no second refusal count>>
+
+| [[case-bw11]]BW11
+| test
+a|
+* Record frame-refusal events on received, taken and forwarded frames as a baseline, then fail the deadline clock read on a pending RPC call.
+* Expect zero frame refusals added to separate message-TTL checks by the RPC call expiry.
+a|
+* <<req-ssr-clock-failure-no-frame-refusal,Clock-failure RPC expiry adds no frame refusal>>
+
+| [[case-bw12]]BW12
+| review
+a|
+* Artifact: RPC deadline-clock failure handling and frame-refusal paths.
+* Accept when: ending a pending RPC call on a failed deadline clock read produces no frame refusal on any received, taken or forwarded frame.
+a|
+* <<req-ssr-clock-failure-no-frame-refusal,Clock-failure RPC expiry adds no frame refusal>>
+
+| [[case-bw13]]BW13
+| test
+a|
+* In a deliberate idle wait with no unrelated wakes, race the arrival that makes work due before, during and after entering the idle wait.
+* Verify the wait either observes readiness immediately or wakes promptly on that arrival with zero lost wakes.
+a|
+* <<req-ssr-idle-wake-lossless,Idle wait protocol cannot lose a wake>>
+
+| [[case-bw14]]BW14
+| test
+a|
+* Deliver spurious and interrupted wakeups to a deliberate idle wait while the expected condition remains false, then make the condition true.
+* Trace state checks; expect the idle wait to recheck the authoritative expected value after every wake before returning ready.
+a|
+* <<req-ssr-idle-recheck,Idle wait rechecks expected value after waking>>
+
+| [[case-bw15]]BW15
+| test
+a|
+* Deliver spurious and interrupted wakeups to a deliberate idle wait while advancing clock time toward a newly due check.
+* Trace clock reads; expect the idle wait to recheck the time after every wake.
+a|
+* <<req-ssr-idle-recheck-time,Idle wait rechecks the time after waking>>
+
+| [[case-bw16]]BW16
+| review
+a|
+* Artifact: all deliberate idle-wait call sites, public contracts and internal loops.
+* Accept when: no deliberate idle wait substitutes for a bounded operation when work, a timeout or a deadline check is due, and no idle wait hides unbounded internal work.
+a|
+* <<req-ssr-idle-not-substitute,Idle wait never replaces a bounded operation>>
+* <<req-ssr-idle-not-hide-work,Idle wait hides no unbounded internal work>>
+
+| [[case-bw17]]BW17
+| test
+a|
+* Start each supported non-idle element wait with a recorded logical deadline, pause caller execution across that deadline and resume.
+* Verify a finite deadline was installed and the wait expires against it on resumption without waiting further or resetting the bound.
+a|
+* <<req-ssr-wait-deadline,Each non-idle wait has a finite deadline>>
+* <<req-ssr-wait-not-beyond-deadline,Element never waits beyond a non-idle deadline>>
+
+| [[case-bw18]]BW18
+| test
+a|
+* Start each supported non-idle wait with original deadline `D` across four boundary schedules: (a) no wake arrives and the clock advances past `D` (including while the caller is suspended), (b) awaited state observed ready at `t == D` (equality), (c) awaited state still false at `t == D` (equality), followed in sub-trials `(c')` separately by a defined acceptance event (including an accepted `Failed` response where applicable), an effective cancellation, a committed terminal send failure, and a committed terminal peer failure recorded at the same `t == D` later in the serialized order, and (d) a timely non-expiry outcome (separately: ready result, accepted terminal response, effective cancellation, terminal send failure, and terminal peer failure) committed at or before `D` observed after late resumption at `D + 2` (with a later response or timer arriving after commitment), contrasted with first readiness observed only at `D + 1` (cross-linked with <<case-bw20,BW20>>).
+* Expect (a), (c) and late-first-readiness in (d) to end logically with the deadline outcome, committed at the first decision strictly after `D` (never by the still-false check at `t == D` itself), on the next execution opportunity without re-entering the wait (asserting a physical wall-time resumption bound only under a separately established timing claim), and expect (b), every `(c')` sub-trial (acceptance, cancellation, terminal send failure, and terminal peer failure) and every timely prior commitment in (d) to preserve and expose the identical original committed non-expiry outcome once despite any later response or timer, with zero second expiry and keeping the four committed non-expiry outcomes distinct (ready result, accepted terminal event including an accepted `Failed` response, effective cancellation, and terminal send or peer failure).
+* Separately observe commitment and exposure: in (b), every `(c')` sub-trial (acceptance, effective cancellation, terminal send failure, and terminal peer failure) and every timely prior commitment in (d), record the serialized commitment point and, with resumption of the waiting caller delayed by one and by two execution opportunities past `D`, verify the identical committed non-expiry outcome is exposed on the first execution opportunity after commitment and never withheld past it; in (a), (c) and late-first-readiness in (d), verify the same for the passed-deadline outcome.
+a|
+* <<req-ssr-wait-returns,Non-idle wait settles against its original deadline>>
+* <<req-ssr-wait-committed-outcome-exposed,Committed non-expiry outcome on next opportunity>>
+* <<allocation-waits-clocks-and-qos.adoc#req-ssr-deadline-outcome-exposed,Passed-deadline outcome exposed on next opportunity>>
+
+| [[case-bw19]]BW19
+| fault-injection
+a|
+* Kill or disconnect the awaited peer at `D - 1` while a sender or caller is in a non-idle wait—holding the physical death fixed and varying recording and resumption independently across three phases: before `W` exhaustion, during the time-only continuation, and during final processing (with zero new sleep or backend wait at equality)—exercising five controls: (1) first recording while pending at `D` with caller resumption at `D + 2`, (2) first observation and decision at `D + 1` while still pending without any timer callback, (3) failed required clock read while pending, (4) a prior committed outcome recorded before detection, and (5) locally undetected peer death, while recording all backend-wait/sleep entries, serialized commitments, and caller execution-opportunity traces.
+* Expect one immutable outcome per trial, zero subsequent backend waits or sleeps after detection (and zero new sleeps in final processing), and exposure of the committed outcome on the waiting caller's next local execution opportunity (with physical elapsed-time bounds separate under <<req-ssr-bound-wait,physical timing>>): control (1) commits and exposes peer failure; control (2) commits and exposes expiry (despite physical death at `D - 1`); control (3) commits and exposes expiry; control (4) leaves the prior committed result unchanged; and control (5) leaves the original deadline in force with silent expiry at the first decision strictly after `D`.
+a|
+* <<req-ssr-wait-returns,Non-idle wait settles against its original deadline>>
+* <<req-ssr-wait-returns-on-peer-death,Non-idle wait returns when its peer dies>>
+
+| [[case-bw20]]BW20
+| test
+a|
+* Enter each supported non-idle wait with deadline `L`, setup-data iteration derivation term `N`, and wake-pass re-entry limit `W` (exercising `W = 1`, and `W = 0` directly where supported) across five wake schedules (cross-linking the ready-at-equality, still-false-at-equality and delayed-exposure checks with <<case-bw18,BW18>>): (a) wake with the awaited state observed at or before `L`, including exactly at `L`, (b) spurious wakes while the awaited state is false with time remaining before `L`: (b1, conditional on `W > 0`) fewer than `W` spurious wakes, then readiness arriving at `L - 1` tested in three separate controls with no other terminal event—`(b1-i)` observed at `t == L` (or earlier), `(b1-ii)` first observed only at `L + 1` with no prior commitment, and `(b1-iii)` a timely commitment recorded at or before `L` observed after late resumption at `L + 2`; (b2) `max(N + 1, W + 2)` spurious wakes injected at a fixed clock tick `t < L` (ensuring at least one further spurious notification arrives strictly after the `(W + 1)`-th switching wake enters the time-only continuation), followed by advancing the clock to `L` with the state still false and then to `L + 1` (and, where `W = 0` is supported, verifying that the first spurious wake performs the switching check with zero notification re-entries and at most `3` passes before any post-`L` decision); (b3) as (b2) (for both `W = 1` and `W = 0` where supported), injecting multiple non-terminal OS interruptions during the time-only continuation with the peer alive, followed in separate controls by `(i-a)` readiness arriving at `L - 1` and observed at `t == L` with no other terminal event, `(i-b)` readiness arriving at `L - 1` and first observed only at `L + 1` with no prior commitment or other terminal event, `(i-c)` a timely commitment recorded at or before `L` and observed after late resumption at `L + 2`, `(ii)` effective cancellation at or before `t == L`, `(iii)` a timely terminal send or peer failure at or before `t == L`, `(iv)` locally detected peer death from physical death at `L - 1`, tested separately with (1) first recording while pending at `L` and resumption at `L + 2`, (2) first observation and decision at `L + 1` while pending without a timer callback, (3) a failed required clock read while pending, and (4) a prior committed outcome (and repeating this boundary in final processing with no new sleep), and `(v)` silent expiry past `L`; (c) late wake where the awaited state becomes true and is first observed at `L + 1` (plus a control whose result already committed at or before `L` and is observed at `L + 2`), (d) clock-failure trials: a failed required read on the monotonic or the wall clock, and separately a backward comparable monotonic read from the same clock instance (plus a control on a pending RPC call: a successful wall-clock read after a valid backward wall-clock adjustment, with time remaining and no independent expiry), and (e) wake at exactly `L` with the awaited state still false under repeated equal clock reads returning `L` (exercising both `W = 1` and `W = 0` where supported, with every blocking entry including timers and sleeps instrumented) before the clock advances to `L + 1`, continued in two sub-trials: `(e1)` a timely terminal event (separately: an acceptance, an effective cancellation, a terminal send failure, and a terminal peer failure) recorded at `L` later in the element's single serialized commitment order while the clock still reads `L`, and `(e2)` no further terminal event while the clock remains at `L` across repeated read attempts and then advances to `L + 1`.
+* Expect (a) to return ready; in (b), the whole-call aggregate iteration count to stay within its setup-data bound (derived from `W + 3` passes and `N`, plus the bounded initial/final processing term) in every sub-trial; in (b1) the wait re-enters against unchanged `L` on every spurious wake, then returns ready for `(b1-i)`, expires with the deadline outcome for `(b1-ii)` (matching <<allocation-waits-clocks-and-qos.adoc#case-xp1,XP1>>(b)), and preserves and exposes the prior timely committed result for `(b1-iii)`; in (b2) the wait performs at most `W` notification-driven re-entries on the first `W` still-false wakes, transitions on the `(W + 1)`-th still-false wake strictly before `L` into one bounded interruption-absorbing time-only continuation against unchanged `L` (at least one subsequent spurious notification consumes zero notification re-entries and causes zero notification recheck passes), commits nothing at the still-false resumption check at `L` and commits the deadline outcome at the first decision strictly after `L`, with total recheck passes at most `W + 3` and whole-call iterations within the setup-data bound; in (b3) every injected non-terminal OS interruption is absorbed internally with zero extra wait-loop passes (total passes at most `W + 3`, at most `3` for `W = 0`), zero premature ready return, and zero invented interruption-exhaustion failure, after which each separate control produces its exact single governing outcome exposed on the next execution opportunity—`(i-a)` ready result, `(i-b)` passed-deadline expiry (consistent with <<allocation-waits-clocks-and-qos.adoc#case-xp1,XP1>>(b)), `(i-c)` preserved prior timely committed result, `(ii)` cancellation, `(iii)` terminal send/peer failure, `(iv)` peer-death settlement with zero subsequent backend wait entries and next-opportunity exposure (failure when first recorded while pending at `L` even if resumed at `L + 2`; expiry when first observed and decided at `L + 1` while pending without a timer callback; expiry on failed required clock read; unchanged prior committed result; and identical outcomes when repeated in final processing with zero new sleep), and `(v)` passed-deadline expiry; (c) to expire the late-true observation while preserving the already-committed control; (d) to expire in both failure trials while the wall-clock adjustment control continues normal deadline processing; and (e) for both `W = 1` and `W = 0`, at the still-false check at `L` deliberate waiting ends without committing expiry, instrumentation logs zero new blocking entries (zero new caller sleeps, timer waits, or backend waits), zero polling or spin-loop iteration growth, zero premature expiry or return, and zero extra wake passes beyond `W + 3` (without treating a bare wake as readiness), then in `(e1)` commits and exposes on the next execution opportunity the identical outcome of the timely `t == L` terminal event (accepted result, cancellation, terminal send failure, or terminal peer failure) and in `(e2)` commits the deadline outcome once at the first decision strictly after `L`.
+a|
+* <<req-ssr-wait-returns,Non-idle wait settles against its original deadline>>
+* <<req-ssr-wait-committed-outcome-exposed,Committed non-expiry outcome on next opportunity>>
+* <<req-ssr-wait-returns-on-wake,Non-idle wait unblocks and rechecks on wake>>
+* <<req-ssr-wait-wake-passes-bounded,Wake-pass re-entry limit W>>
+* <<req-ssr-wait-wake-pass-limit-time-only,Time-only continuation after wake limit>>
+* <<req-ssr-bound-work-iterations,Runtime loop iterations fixed by setup data>>
+
+| [[case-bw21]]BW21
+| review
+a|
+* Artifact: non-idle wait wake-signalling, state-observation, clock-read, wake-pass re-entry accounting, time-only continuation, every sleep and timer entry, and terminal-decision paths.
+* Accept when: backend wait unblocking, authoritative state observation, required clock reading and the terminal/retry decision are verified separately—keeping prior timely commitments, expiring on clock failure or passed deadline even if the state is first observed true strictly after `L`, returning ready only on observation at or before `L`, ending deliberate waiting without committing expiry on a still-false check at exact equality `t == L` with zero new caller sleeps, timer waits, backend waits, spinning on repeated equal `L` clock reads, or additional wake passes (using at most one setup-bounded, non-spinning final-processing transition while preserving any earlier commitment and qualifying terminal events serialized at `L`, expiring while pending on a failed required clock read or at the first decision strictly after `L`, and exposing the outcome on the next execution opportunity), re-entering the notification-driven wait against unchanged `L` only when the state is false strictly before `L` within the wake-pass re-entry limit `W`, and transitioning on a further still-false wake strictly before `L` to the bounded interruption-absorbing time-only continuation against unchanged `L`.
+a|
+* <<req-ssr-wait-returns-on-wake,Non-idle wait unblocks and rechecks on wake>>
+
+| [[case-bw22]]BW22
+| test
+a|
+* Inject spurious and interrupted wakeups into each supported non-idle wait before its deadline while the awaited state remains unchanged (on the notification-driven wait before switching, plus an absorbed non-terminal interruption control during the time-only continuation).
+* Trace authoritative state reads; expect a fresh state recheck after every actual backend wait return and no premature ready return (while filtered irrelevant notifications and internally absorbed non-terminal interruptions during a time-only continuation cause zero wake returns).
+a|
+* <<req-ssr-wait-recheck,Non-idle wait rechecks state after waking>>
+
+| [[case-bw23]]BW23
+| test
+a|
+* Run two separate clock-domain trials (holding the non-governing clock fixed in each, as in <<allocation-waits-clocks-and-qos.adoc#case-ck9,CK9>>): (a) monotonic-timeout trial — inject spurious, interrupted (on the notification-driven wait, plus an absorbed non-terminal interruption control during the time-only continuation) and late wakeups into each monotonic-timed non-idle wait while advancing the monotonic clock past deadline `L` (with wall time held fixed), both with the awaited state false and with the awaited state becoming true only at `L + 1`; (b) wall-clock TTL trial — inject spurious, interrupted and late wakeups into a pending positive-TTL RPC wait while advancing the wall clock past `L` (with monotonic time held fixed), both with no response and with a response completing only at `L + 1`.
+* Trace clock reads in each trial; expect a fresh time recheck on the governing clock after every actual backend wait return and expiry once `L` has passed (including when the state is first observed true or completion is attempted at `L + 1`).
+a|
+* <<req-ssr-wait-recheck-time,Non-idle wait rechecks the time after waking>>
+
+| [[case-bw24]]BW24
+| test, review
+a|
+* Test: supply two negative configurations independently—(a) a platform backend lacking an interruption-absorbing bounded time-only continuation against unchanged `D` strictly before the deadline, and (b) a platform backend whose only equality-finalization path sleeps, enters another deliberate wait, spins on repeated equal clock reads, or loses qualifying terminal commitments—alongside a supported control backend that satisfies both premises (even without a tick-wait primitive). Expect setup to refuse both unsupported configurations before entering runtime mode and admit the supported control.
+* Review artifact: platform backend wait contract and setup admission gate. Accept when setup refuses before runtime entry any backend lacking an established interruption-absorbing pre-`D` time-only continuation or a bounded, non-waiting, non-spinning equality-finalization path that preserves qualifying terminal events, while admitting a backend satisfying both premises without requiring a tick-wait primitive.
+a|
+* <<req-ssr-wait-time-only-unsupported-refused,Unsupported time-only backend refused at setup>>
+|===
+
+[[_local_requirement_sets]]
+== Local requirement scopes
+
+[[sec-scope-runtime-pending-cleanup-isolation-rules]]
+=== Pending cleanup definition and isolation scope
+
+This scope covers pending-cleanup wait-scope and release-service bounds together with element and binding hold, occupancy, and transitive dependency isolation.
+It is distinct from the narrower <<README.adoc#sec-scope-ssr-cleanup-isolation-full,full pending-cleanup and deferred-return isolation scope>>, which excludes the wait-scope and release-service rules.
+
+NOTE: *Hold isolation vs. occupancy isolation.* Within the pairwise isolation rules below, *hold* isolation forbids retaining a lock, exclusion guard, or reserved resource handle across a stalled release, whereas *occupancy* isolation forbids staying pinned to or consuming the worker, task, or execution path needed by protected work—even while holding zero locks (see <<pending-cleanup-isolation.adoc#sec-cleanup-isolated,pending cleanup isolation>>).
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Wait-scope and release-service bounds
+| Requirements from <<release-service-and-waits.adoc#req-ssr-cleanup-wait-scoped,element unbounded cleanup wait>> through <<release-service-and-waits.adoc#req-ssr-cleanup-no-unbounded-computation-binding,binding release service bounded>>.
+
+| Element hold isolation
+| Requirements from <<pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated,element hold spares bounded work>> through <<pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-unrelated-return-element,element hold spares unrelated returns>>.
+
+| Element occupancy isolation
+| Requirements from <<pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-bounded-op-element,element occupancy spares bounded work>> through <<pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-unrelated-return-element,element occupancy spares unrelated returns>>.
+
+| Binding hold isolation
+| Requirements from <<pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-bounded-op-binding,binding hold spares bounded work>> through <<pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-hold-unrelated-return-binding,binding hold spares unrelated returns>>.
+
+| Binding occupancy isolation
+| Requirements from <<pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-bounded-op-binding,binding occupancy spares bounded work>> through <<pending-cleanup-isolation.adoc#req-ssr-cleanup-isolated-occupy-unrelated-return-binding,binding occupancy spares unrelated returns>>.
+
+| Transitive dependency isolation
+| Requirements from <<transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive,element transitive lock isolation>> through <<transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-callbacks-binding,binding transitive callback isolation>>.
+|===

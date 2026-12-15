@@ -1,0 +1,952 @@
+= The End-to-End Protection Wire: Incarnation tracking, restarts and resync runs
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+On topics and RPC request routes, each E2E frame carries its sender's 80-bit incarnation—a 48-bit unsigned `Start` value followed by 32-bit unsigned `Entropy`—so receivers can distinguish sender restarts from delayed or replayed frames without relying on per-hop peer identity.
+(RPC Responses are an exception: a Response carries no server incarnation of its own and echoes the request's incarnation under xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-response-incarnation-echo[response incarnation echo], following client response acceptance instead of the rules below.)
+Two incarnations are ordered lexicographically as unsigned pairs `(Start, Entropy)`—equivalently as 80-bit big-endian unsigned integers: `(s1, e1)` is *newer* than `(s2, e2)` when `s1 > s2`, or when `s1 == s2` and `e1 > e2`.
+
+Deployment data on both sides declares whether each sender's start values increase across restarts.
+Reference-establishing transitions separate into three distinct events: **join** (the first frame after receiver start to establish a declared sender's reference), **immediate restart** (a declared-increasing sender's frame with incarnation strictly newer than `newest_adopted`), and **adoption** (completion of a candidate resync run reaching `+resync_frames+`, including re-adoption of an earlier non-retired incarnation).
+After Stage 1–3 checks pass and the receiver acquires the identified declared sender's slot try-lock on a topic or RPC request route, an empty sender slot (reference unset) executes an initial **join**: the first such admitted frame after receiver start is delivered at the E2E boundary and initializes the reference (`F = H = c0`, all 64 window bits set, `run = empty`, and for a declared-increasing sender `newest_adopted = I0` and `retired = empty`; zero restart and zero resync counted; xref:frame-checks-and-refusals.adoc#req-wire-e2e-first-frame-delivered[first-frame delivery], xref:frame-checks-and-refusals.adoc#req-wire-e2e-first-frame-starts-reference[first-frame reference], xref:replay-window.adoc#sec-e2e-window-state-judgment[window initialization]).
+After that initial join, every subsequent admitted frame dispatches by incarnation into one of four branches:
+
+1. **Reference incarnation:** judged directly by the xref:replay-window.adoc#sec-e2e-window-state-judgment[sliding replay window] (never triggering restart or resync adoption).
+2. **Newer than newest adopted (declared-increasing sender only):** immediate restart—delivered at once with zero refused frames, retiring the prior reference, advancing reference and `newest_adopted`, clearing any open run, and counting one restart.
+3. **Retired incarnation or strict older-incarnation refusal:** refused without starting or extending a run (`stale` kind `1` on non-strict routes; `retired` kind `6` or `older` kind `7` on eligible strict RPC request routes).
+4. **Any other non-reference, non-retired incarnation not blocked by strict older-incarnation refusal:** refused as stale while tracking a single strictly increasing resync run until it reaches `+resync_frames+` (default `2`, range `1` through `255`). Starting from an empty or other-candidate run slot on an order-preserving route without intervening reset or replacement, exactly `+resync_frames+` qualifying arrivals (seed plus strict record highs) are refused as stale and the next qualifying arrival is adopted and delivered; duplicate and decreasing counters are extra stale refusals that do not qualify.
+
+Part of xref:README.adoc[The End-to-End Protection Wire].
+
+[[sec-e2e-incarnation-resync]]
+== Incarnation tracking, restarts and resync runs
+
+[[sec-e2e-increasing-declarations]]
+=== Increasing-start declarations and receiver tracking state
+
+The E2E wire trusts start ordering only where deployment data explicitly declares a sender's starts increasing; any sender without that declaration is treated as not declared increasing.
+Per declared sender, the receiver keeps a reference incarnation and one resync run, and for senders declared increasing it also keeps the newest adopted incarnation (the greatest incarnation established as reference since receiver start, initialized at join and advanced only on immediate restart) and at most one retired incarnation.
+
+.Per-sender deployment declarations, policy and tracking state
+[cols="2,4,3",options="header"]
+|===
+| Aspect | State or behavior | Governing rule
+
+| Increasing-start declaration
+| Sender and receiver deployments each declare whether a sender's starts increase; omitted declarations count as not increasing
+| <<req-wire-e2e-resync,increasing-start treatment>>; <<req-wire-e2e-resync-sender-deployment-declares-starts,sender declaration>>; <<req-wire-e2e-resync-receiver-deployment-declares-starts,receiver declaration>>
+
+| Run-rule policy
+| Where strict older-incarnation refusal applies, the run rule yields to it; on all other routes, the run rule applies alone
+| <<req-wire-e2e-run-rule-subject-to-older-refusal,strict older-incarnation precedence>>; <<req-wire-e2e-run-rule-without-older-refusal,run rule without strict refusal>>
+
+| Receiver tracking slots
+| For each declared sender, the receiver keeps a reference incarnation and one run slot (empty when idle, or holding one active candidate run); for declared-increasing senders, the receiver also keeps `newest_adopted` (the greatest incarnation established as reference since receiver start) and a retired-incarnation slot holding at most one retired incarnation (after the initial join `(I0, c0)`, the state tuple is `reference = I0`, `newest_adopted = I0`, `retired = empty`, `run = empty`)
+| <<req-wire-e2e-receiver-reference-run,reference incarnation>>; <<req-wire-e2e-receiver-one-run,single run slot>>; <<req-wire-e2e-receiver-newest-retired,newest adopted slot>>; <<req-wire-e2e-receiver-one-retired,retired slot>>; <<req-wire-e2e-receiver-at-most-one-retired,at-most-one retired slot>>
+|===
+
+.Strict older-incarnation refusal vs non-strict routes (informative guide; local judgment, RPC reply kind, and run effect)
+[cols="2,2,2,3",options="header"]
+|===
+| Arriving non-reference incarnation | Route policy | Local judgment & RPC reply kind | Run-slot & adoption effect
+
+| Retired incarnation (declared-increasing sender)
+| Non-strict route (topics and non-strict RPC requests)
+| Local: `stale`; RPC wire refusal kind `1` (`stale`)
+| Starts no run; never adopted (<<req-wire-e2e-retired-stale,retired refused stale>>; <<req-wire-e2e-retired-no-run,retired starts no run>>)
+
+| Retired incarnation (declared-increasing sender)
+| Strict older-incarnation refusal active (selected by route initialization policy on eligible RPC request routes)
+| Local: `retired`; RPC wire refusal kind `6` (`retired`)
+| Starts/extends no run; never adopted; newest adopted unchanged (<<req-wire-e2e-run-rule-subject-to-older-refusal,strict older-incarnation precedence>>)
+
+| Older non-retired incarnation (`< newest adopted`, declared-increasing sender)
+| Non-strict route
+| Non-completing arrivals: local `stale`, RPC wire refusal kind `1` (`stale`). Completing arrival (run reaches `+resync_frames+`): adopted and delivered with no wire refusal
+| Participates in resync run; adopted and delivered when run reaches `+resync_frames+` without changing newest adopted or retired (<<req-wire-e2e-run-rule-without-older-refusal,run rule without strict refusal>>; <<req-wire-e2e-run-adopted-delivered,adopting frame delivered>>)
+
+| Older non-retired incarnation (`< newest adopted`, declared-increasing sender)
+| Strict older-incarnation refusal active
+| Local: `older`; RPC wire refusal kind `7` (`older`)
+| Starts/extends no run; never adopted; newest adopted unchanged (<<req-wire-e2e-run-rule-subject-to-older-refusal,strict older-incarnation precedence>>)
+|===
+
+[.rule-id]
+~<<req-wire-e2e-resync,[req&#126;wire-e2e-resync&#126;1]>>~
+
+[[req-wire-e2e-resync]]
+[.specitem,oft-sid="req~wire-e2e-resync~1",oft-title="Deployment data declares whether each declared sender's starts increase, that declaration is what makes a sender count as declared increasing, and the run rule applies subject to the strict older-incarnation refusal where that refusal applies",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+The E2E wire *MUST* treat every declared sender whose deployment data does not declare its starts increasing as not declared increasing, including a declared sender for which that declaration is omitted.
+
+On a topic, notification, or RPC request route, each frame carries its sender's incarnation (xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-start-value[header Start carries the 48-bit incarnation start] and xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-entropy-value[header Entropy carries the 32-bit incarnation entropy]); an RPC response carries no server incarnation and echoes its request's incarnation under xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-response-incarnation-echo[response incarnation echo].
+
+* Per-role deployment data declares whether each declared sender's starts increase, under <<req-wire-e2e-resync-sender-deployment-declares-starts,sender side declares whether its starts increase>> and <<req-wire-e2e-resync-receiver-deployment-declares-starts,receiver side declares whether sender starts increase>>; those deploying-side duties do not make this wire rule conditional on a declaration being present.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-id1,ID1>>)
+
+[NOTE]
+====
+*Rationale.*
+Per-hop peer identity cannot establish end-to-end restart order.
+So the wire has its own incarnation rule, which trusts start order only where deployment declares it.
+
+A persistent increasing source alone does not prevent old frames arriving after several restarts.
+Where it applies, the strict older-incarnation refusal keeps those frames from moving the reference backwards.
+Refusal finality requires proof of non-delivery, and an older incarnation is no such proof.
+A false declaration that locks a client out produces counted refusal answers, so the lockout is never silent.
+Where setup does not enforce a declaration that a client's starts increase, those starts are not known to increase, so the strict older-incarnation refusal is not selected and a live client is not locked out.
+
+The residual scenarios below follow from <<req-wire-e2e-resync,increasing-start treatment>>, <<replay-window.adoc#req-wire-e2e-replay-window,the sliding replay window>>, <<frame-checks-and-refusals.adoc#req-wire-e2e-detects,frame integrity ordering>>, and the receiver tracking and resync-run rules in this chapter.
+
+* *A counter corrupted upward, undetected.*
+The frame is delivered as a greater counter, and the window slides to it.
+The sender's later frames then lie below the highest counter: on a request route those inside the window are delivered late and the others are refused as out of the window, and on a topic all of them are refused.
+The sender's own frame whose counter equals the corrupted value is refused as a repeat, and its frames after that are delivered again.
+A restart of the sender ends this too, as the run rule states.
+* *An incarnation corrupted upward, undetected, for a sender declared increasing.*
+The frame is delivered as a newer incarnation, which retires the live one, and the corrupted incarnation stays the newest adopted.
+The live sender's frames are then refused until it restarts.
+It is delivered again at once with an incarnation newer than the corrupted one.
+With an older one, it is delivered again once a run of that incarnation is adopted, where the strict older-incarnation refusal does not apply; where that refusal applies, the requests of that incarnation stay refused until the receiver restarts.
+* *Where the strict older-incarnation refusal does not apply.*
+An incarnation older than the retired one can complete a run and become the reference.
+Its late requests within their TTL can then execute, and a re-adoption can permit replay within the window, as part of the wire's stated residual risks.
+====
+
+[.rule-id]
+~<<req-wire-e2e-resync-sender-deployment-declares-starts,[req&#126;wire-e2e-resync-sender-deployment-declares-starts&#126;1]>>~
+
+[[req-wire-e2e-resync-sender-deployment-declares-starts]]
+[.specitem,oft-sid="req~wire-e2e-resync-sender-deployment-declares-starts~1",oft-title="The deploying sender side declares in its deployment data whether its starts increase",oft-needs="uman,utest",oft-tags="WireE2e"]
+--
+For each declared sender, the deploying sender side *MUST* declare in its deployment data whether that sender's starts increase.
+--
+
+[horizontal]
+Allocated to:: each deploying sender side
+Verification:: review, test (<<case-id2,ID2>>)
+
+[.rule-id]
+~<<req-wire-e2e-resync-receiver-deployment-declares-starts,[req&#126;wire-e2e-resync-receiver-deployment-declares-starts&#126;1]>>~
+
+[[req-wire-e2e-resync-receiver-deployment-declares-starts]]
+[.specitem,oft-sid="req~wire-e2e-resync-receiver-deployment-declares-starts~1",oft-title="The deploying receiver side declares in its deployment data whether each declared sender's starts increase",oft-needs="uman,utest",oft-tags="WireE2e"]
+--
+For each declared sender, the deploying receiver side *MUST* declare in its deployment data whether that sender's starts increase.
+--
+
+[horizontal]
+Allocated to:: each deploying receiver side
+Verification:: review, test (<<case-id3,ID3>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-rule-subject-to-older-refusal,[req&#126;wire-e2e-run-rule-subject-to-older-refusal&#126;1]>>~
+
+[[req-wire-e2e-run-rule-subject-to-older-refusal]]
+[.specitem,oft-sid="req~wire-e2e-run-rule-subject-to-older-refusal~1",oft-title="Where the strict older-incarnation refusal applies, the run rule applies subject to it",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where a route's initialization policy selects strict older-incarnation refusal (an optional policy for eligible protected RPC request routes with declared-increasing senders, under which any request older than the newest adopted incarnation is refused with refusal kind `6` `retired` if it matches the retired slot or kind `7` `older` otherwise, without starting or extending a run), the E2E wire, as the receiver, *MUST* apply the run rule subject to that strict older-incarnation refusal.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-id1,ID1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-rule-without-older-refusal,[req&#126;wire-e2e-run-rule-without-older-refusal&#126;1]>>~
+
+[[req-wire-e2e-run-rule-without-older-refusal]]
+[.specitem,oft-sid="req~wire-e2e-run-rule-without-older-refusal~1",oft-title="Where the strict older-incarnation refusal does not apply, the run rule applies without it",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+On every route where strict older-incarnation refusal is not selected by route initialization policy (including all topics and non-strict RPC request routes), the E2E wire, as the receiver, *MUST* apply the run rule without strict older-incarnation refusal.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-id1,ID1>>)
+
+[.rule-id]
+~<<req-wire-e2e-receiver-reference-run,[req&#126;wire-e2e-receiver-reference-run&#126;1]>>~
+
+[[req-wire-e2e-receiver-reference-run]]
+[.specitem,oft-sid="req~wire-e2e-receiver-reference-run~1",oft-title="For each declared sender, the E2E wire, as the receiver, keeps the reference's incarnation",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For each declared sender, the E2E wire *MUST* keep, as the receiver, the reference's incarnation.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-idr1,IDR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-receiver-one-run,[req&#126;wire-e2e-receiver-one-run&#126;1]>>~
+
+[[req-wire-e2e-receiver-one-run]]
+[.specitem,oft-sid="req~wire-e2e-receiver-one-run~1",oft-title="For each declared sender, the E2E wire, as the receiver, keeps one run",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For each declared sender, the E2E wire *MUST* keep, as the receiver, one run.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-idr1,IDR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-receiver-newest-retired,[req&#126;wire-e2e-receiver-newest-retired&#126;2]>>~
+
+[[req-wire-e2e-receiver-newest-retired]]
+[.specitem,oft-sid="req~wire-e2e-receiver-newest-retired~2",oft-title="For a sender declared increasing, the E2E wire, as the receiver, keeps the newest incarnation established as reference since receiver start",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing, the E2E wire, as the receiver, *MUST* also keep the newest adopted incarnation register (`newest_adopted`), defined as the greatest incarnation established as reference for that sender since receiver start—initialized at join with `retired` empty, advanced only on immediate restart, and left unchanged by resync-run adoption.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-idr1,IDR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-receiver-one-retired,[req&#126;wire-e2e-receiver-one-retired&#126;1]>>~
+
+[[req-wire-e2e-receiver-one-retired]]
+[.specitem,oft-sid="req~wire-e2e-receiver-one-retired~1",oft-title="For a sender declared increasing, the E2E wire, as the receiver, keeps a retired incarnation",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing, the E2E wire, as the receiver, *MUST* keep a retired-incarnation slot (empty on startup after the first eligible frame sets `reference = newest_adopted = I0` and `retired = empty`, and holding the retired reference incarnation once a newer incarnation retires it; capped at most one under <<req-wire-e2e-receiver-at-most-one-retired,at-most-one retired slot>>).
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-idr1,IDR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-receiver-at-most-one-retired,[req&#126;wire-e2e-receiver-at-most-one-retired&#126;1]>>~
+
+[[req-wire-e2e-receiver-at-most-one-retired]]
+[.specitem,oft-sid="req~wire-e2e-receiver-at-most-one-retired~1",oft-title="For a sender declared increasing, the E2E wire, as the receiver, keeps at most one retired incarnation",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing, the E2E wire, as the receiver, *MUST* keep at most one retired incarnation.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-idr1,IDR1>>)
+
+[[sec-e2e-increasing-declarations-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-id1]]ID1
+| test
+a|
+* Inject a counter raised under a matching CRC, and an incarnation raised under a matching CRC from a sender declared increasing: verify the resulting refusals match the residual-scenario rules.
+* Configure a declared sender without an increasing-start declaration and send a frame with a higher start value: verify it is refused as stale (treated as not declared increasing) and requires a resync run to adopt.
+* Exercise an older non-retired incarnation on both a strict older-incarnation refusal route (expect refusal with zero adoption even after `+resync_frames+ + 1` frames) and a non-strict route (expect adoption once the run reaches `+resync_frames+`).
+a|
+* <<req-wire-e2e-resync,Deployment data declares whether sender starts increase>>
+* <<req-wire-e2e-run-rule-subject-to-older-refusal,Run rule yields to strict older-incarnation refusal>>
+* <<req-wire-e2e-run-rule-without-older-refusal,Run rule applies alone without strict refusal>>
+
+| [[case-id2]]ID2
+| review, test
+a|
+* *review:* Artifact: sender-side deployment data. Accept when each declared sender explicitly states whether its starts increase.
+* *test:* Confirm sender-side setup consumes the declaration.
+a|
+* <<req-wire-e2e-resync-sender-deployment-declares-starts,Sender side declares whether its starts increase>>
+
+| [[case-id3]]ID3
+| review, test
+a|
+* *review:* Artifact: receiver-side deployment data. Accept when each declared sender explicitly states whether its starts increase.
+* *test:* Confirm receiver-side setup consumes the declaration.
+a|
+* <<req-wire-e2e-resync-receiver-deployment-declares-starts,Receiver side declares whether sender starts increase>>
+
+| [[case-idr1]]IDR1
+| test
+a|
+* For both a general declared sender and a sender declared increasing, drive incarnation changes and inspect the receiver's per-sender tracking state after each frame.
+* Expect the receiver to hold one reference incarnation and one run slot (distinguishing an empty idle slot from an active candidate run) for each declared sender, and for the increasing sender also to hold the newest adopted incarnation and at most one retired incarnation.
+a|
+* <<req-wire-e2e-receiver-reference-run,Receiver keeps the reference's incarnation per sender>>
+* <<req-wire-e2e-receiver-one-run,Receiver keeps one run per declared sender>>
+* <<req-wire-e2e-receiver-newest-retired,Receiver keeps the newest adopted incarnation>>
+* <<req-wire-e2e-receiver-one-retired,Receiver keeps a retired incarnation>>
+* <<req-wire-e2e-receiver-at-most-one-retired,Receiver keeps at most one retired incarnation>>
+|===
+
+[[sec-e2e-newer-retired-incarnations]]
+=== Newer and retired incarnations
+
+When a sender is declared increasing, a frame whose incarnation is newer than the newest adopted incarnation bypasses resync runs completely: the receiver delivers it at once, retires the prior reference, moves the reference to that frame, clears any open run, and counts exactly one restart (<<req-wire-e2e-newer-restart-counted,restart counted>> and <<req-wire-e2e-newer-restart-counted-once,at-most-one restart>>).
+Any subsequent frame from the retired incarnation neither starts nor completes a run, and is refused as `stale` (RPC wire refusal kind `1`) on non-strict routes or as `retired` (RPC wire refusal kind `6`) on RPC request routes where strict older-incarnation refusal applies.
+
+.Non-reference incarnation transitions for a sender declared increasing
+[cols="2,4,3",options="header"]
+|===
+| Incoming incarnation | Receiver action and state transition | Governing rule
+
+| Newer than newest adopted
+| Immediate restart: delivered at once; previous reference becomes the retired incarnation (replacing any earlier retired slot); reference and `newest_adopted` move to the frame; any open run is cleared; exactly one restart is counted (no resync)
+| <<req-wire-e2e-increasing-newer-delivered,newer delivery>>; <<req-wire-e2e-newer-delivered-at-once,immediate delivery>>; <<req-wire-e2e-newer-reference-retired,reference retired>>; <<req-wire-e2e-newer-reference-moved,reference moved>>; <<req-wire-e2e-newer-run-cleared,run cleared>>; <<req-wire-e2e-newer-restart-counted,restart counted>>; <<req-wire-e2e-newer-restart-counted-once,at-most-one restart>>
+
+| Equal to retired incarnation
+| Refused as `stale` (RPC wire refusal kind `1`) on non-strict routes, or as `retired` (RPC wire refusal kind `6`) on RPC request routes with strict older-incarnation refusal; starts no run and is never adopted
+| <<req-wire-e2e-retired-stale,retired refused stale (non-strict)>>; <<req-wire-e2e-run-rule-subject-to-older-refusal,strict older-incarnation precedence>>; <<req-wire-e2e-retired-no-run,retired starts no run>>; <<req-wire-e2e-retired-not-adopted,retired not adopted>>
+|===
+
+[.rule-id]
+~<<req-wire-e2e-increasing-newer-delivered,[req&#126;wire-e2e-increasing-newer-delivered&#126;1]>>~
+
+[[req-wire-e2e-increasing-newer-delivered]]
+[.specitem,oft-sid="req~wire-e2e-increasing-newer-delivered~1",oft-title="For a sender declared increasing, a frame of an incarnation newer than the newest adopted is delivered",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), the E2E wire *MUST* deliver a frame of an incarnation newer than the newest adopted.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection, heap-window (<<case-ni1,NI1>>, <<case-ni2,NI2>>)
+
+[.rule-id]
+~<<req-wire-e2e-newer-delivered-at-once,[req&#126;wire-e2e-newer-delivered-at-once&#126;1]>>~
+
+[[req-wire-e2e-newer-delivered-at-once]]
+[.specitem,oft-sid="req~wire-e2e-newer-delivered-at-once~1",oft-title="For a sender declared increasing, a frame of an incarnation newer than the newest adopted is delivered at once",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), each delivery that the E2E wire makes of a frame of an incarnation newer than the newest adopted *MUST* be at once.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection (<<case-nif1,NIF1>>)
+
+[.rule-id]
+~<<req-wire-e2e-newer-reference-retired,[req&#126;wire-e2e-newer-reference-retired&#126;1]>>~
+
+[[req-wire-e2e-newer-reference-retired]]
+[.specitem,oft-sid="req~wire-e2e-newer-reference-retired~1",oft-title="For a sender declared increasing, delivering a frame of a newer incarnation retires the reference's incarnation",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), on delivering a frame of an incarnation newer than the newest adopted, the E2E wire *MUST* retire the reference's incarnation.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection, heap-window (<<case-nif2,NIF2>>)
+
+[.rule-id]
+~<<req-wire-e2e-newer-reference-moved,[req&#126;wire-e2e-newer-reference-moved&#126;1]>>~
+
+[[req-wire-e2e-newer-reference-moved]]
+[.specitem,oft-sid="req~wire-e2e-newer-reference-moved~1",oft-title="For a sender declared increasing, delivering a frame of a newer incarnation moves the reference to the frame",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), on delivering a frame of an incarnation newer than the newest adopted, the E2E wire *MUST* move the reference to the frame.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection, heap-window (<<case-nif2,NIF2>>)
+
+[.rule-id]
+~<<req-wire-e2e-newer-run-cleared,[req&#126;wire-e2e-newer-run-cleared&#126;1]>>~
+
+[[req-wire-e2e-newer-run-cleared]]
+[.specitem,oft-sid="req~wire-e2e-newer-run-cleared~1",oft-title="For a sender declared increasing, delivering a frame of a newer incarnation clears the run",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), on delivering a frame of an incarnation newer than the newest adopted, the E2E wire *MUST* clear the run.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection, heap-window (<<case-nif2,NIF2>>)
+
+[.rule-id]
+~<<req-wire-e2e-newer-restart-counted,[req&#126;wire-e2e-newer-restart-counted&#126;1]>>~
+
+[[req-wire-e2e-newer-restart-counted]]
+[.specitem,oft-sid="req~wire-e2e-newer-restart-counted~1",oft-title="For a sender declared increasing, delivering a frame of a newer incarnation counts a restart",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), on delivering a frame of an incarnation newer than the newest adopted, the E2E wire *MUST* count a restart.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection (<<case-ni1,NI1>>)
+
+[.rule-id]
+~<<req-wire-e2e-newer-restart-counted-once,[req&#126;wire-e2e-newer-restart-counted-once&#126;1]>>~
+
+[[req-wire-e2e-newer-restart-counted-once]]
+[.specitem,oft-sid="req~wire-e2e-newer-restart-counted-once~1",oft-title="For a sender declared increasing, delivering a frame of a newer incarnation counts at most one restart",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), on delivering a frame of an incarnation newer than the newest adopted, the E2E wire *MUST* count at most one restart.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection (<<case-ni1,NI1>>)
+
+[.rule-id]
+~<<req-wire-e2e-retired-stale,[req&#126;wire-e2e-retired-stale&#126;1]>>~
+
+[[req-wire-e2e-retired-stale]]
+[.specitem,oft-sid="req~wire-e2e-retired-stale~1",oft-title="Retired frames are stale on non-strict routes",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing, where strict older-incarnation refusal does not apply (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), the E2E wire *MUST* refuse a frame of the retired incarnation as stale (where strict older-incarnation refusal applies on an eligible RPC request route, the refusal is classified as `retired`, wire refusal kind `6`, under <<req-wire-e2e-run-rule-subject-to-older-refusal,strict older-incarnation precedence>>).
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-ni4,NI4>>)
+
+[.rule-id]
+~<<req-wire-e2e-retired-no-run,[req&#126;wire-e2e-retired-no-run&#126;1]>>~
+
+[[req-wire-e2e-retired-no-run]]
+[.specitem,oft-sid="req~wire-e2e-retired-no-run~1",oft-title="For a sender declared increasing, a frame of the retired incarnation starts no run",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), the E2E wire *MUST NOT* let a frame of the retired incarnation start a run.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-nit1,NIT1>>)
+
+[.rule-id]
+~<<req-wire-e2e-retired-not-adopted,[req&#126;wire-e2e-retired-not-adopted&#126;1]>>~
+
+[[req-wire-e2e-retired-not-adopted]]
+[.specitem,oft-sid="req~wire-e2e-retired-not-adopted~1",oft-title="For a sender declared increasing, a frame of the retired incarnation is not adopted",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+For a sender declared increasing (with the run rule applying subject to strict older-incarnation refusal where that refusal applies, and without it everywhere else), the E2E wire *MUST NOT* adopt a frame of the retired incarnation.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-nit1,NIT1>>)
+
+[[sec-e2e-newer-retired-incarnations-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-ni1]]NI1
+| fault-injection
+a|
+* Kill and restart a declared-increasing sender using real processes with a counter supplied at construction:
+** expect zero frames refused and exactly one restart counted.
+a|
+* <<req-wire-e2e-increasing-newer-delivered,Newer-incarnation frames from increasing senders are delivered>>
+* <<req-wire-e2e-newer-restart-counted,Newer incarnation counts a restart>>
+* <<req-wire-e2e-newer-restart-counted-once,Newer incarnation counts at most one restart>>
+
+| [[case-ni2]]NI2
+| heap-window
+a|
+* Trigger a restart transition on a sender declared increasing inside a heap window; verify the newer-incarnation frame is delivered and zero heap allocations are recorded.
+a|
+* <<req-wire-e2e-increasing-newer-delivered,Newer-incarnation frames from increasing senders are delivered>>
+
+| [[case-ni4]]NI4
+| test
+a|
+* Fix `resync_frames = 2` and three incarnations with starts `A < B < C` across all assignments of live and two dead roles and all orderings of the three starts. Give each incarnation a finite frame budget of up to three counters (`0`, `1`, `2`), with each counter optionally repeated once in source order (permitting frames from other incarnations between copies).
+* Exercise all source-order-preserving arrival interleavings from the reachable starting receiver slot states—(1) empty slot, (2) clean reference `A` at counter `0` (`newest_adopted = A`, `retired = empty`), (3) retired slot active (`reference = B` at `0`, `newest_adopted = B`, `retired = A`), and, on non-strict routes only, (4) open run (`newest_adopted = C`, `retired = B`, `reference = C` at `0`, candidate `A` at `(A, 0, 0)`)—together with a strict-route control starting from `(newest_adopted = C, retired = B, reference = C at 0, run = empty)`:
+** on non-strict routes (states (1)–(4)), expect retired-incarnation frames refused as `stale` (RPC wire refusal kind `1`);
+** on RPC request routes where strict older-incarnation refusal applies (states (1)–(3) plus the strict control), expect retired-incarnation frames refused as `retired` (RPC wire refusal kind `6`), and in the strict control sending `A:0` expect refusal kind `7` (`older`) with `run` still empty followed by `B` refused as kind `6` (`retired`).
+a|
+* <<req-wire-e2e-retired-stale,Retired frames are stale on non-strict routes>>
+
+| [[case-nif1]]NIF1
+| fault-injection
+a|
+* For a sender declared increasing, inject a newer-incarnation frame amid losses: expect immediate delivery with no resync run.
+a|
+* <<req-wire-e2e-newer-delivered-at-once,Newer-incarnation frames are delivered at once>>
+
+| [[case-nif2]]NIF2
+| fault-injection, heap-window
+a|
+* Inside a heap window, inject a newer-incarnation frame during an open run:
+** expect the old reference incarnation to become retired, the reference to move to the frame, the run to be cleared, and zero allocations recorded.
+a|
+* <<req-wire-e2e-newer-reference-retired,Newer incarnation retires the reference's incarnation>>
+* <<req-wire-e2e-newer-reference-moved,Newer incarnation moves the reference to the frame>>
+* <<req-wire-e2e-newer-run-cleared,Newer incarnation clears the run>>
+
+| [[case-nit1]]NIT1
+| test
+a|
+* For a sender declared increasing, join initial incarnation `A` (establishing `reference = newest_adopted = A`, `retired = empty`), then deliver a strictly newer incarnation `B > A` from the same declared-increasing sender as an immediate restart; assert `reference = newest_adopted = B`, `retired = A`, one restart counted, and zero resyncs counted, then send at least `+resync_frames+ + 1` consecutive valid delayed frames of retired incarnation `A` with strictly increasing counters (reaching the boundary at which an ordinary candidate would adopt).
+* Inspect both run state and reference after every frame; expect: (1) zero resynchronization run started by any retired-incarnation frame (run slot stays empty/unchanged), and (2) the retired incarnation is never adopted.
+* As a discriminating control on a non-strict route, start from `A0 < A < B` by joining `A0`, immediately restarting to `A`, and immediately restarting to `B` (so `reference = newest_adopted = B` and `retired = A`, leaving `A0` older and non-retired); then send `+resync_frames+ + 1` strictly increasing frames of non-retired `A0` and confirm that it *does* start a run and adopt on frame `+resync_frames+ + 1` (while `retired = A` stays untouched).
+a|
+* <<req-wire-e2e-retired-no-run,Retired-incarnation frames start no run>>
+* <<req-wire-e2e-retired-not-adopted,Retired-incarnation frames are not adopted>>
+|===
+
+[[sec-e2e-resync-runs]]
+=== Resync runs, adoption and resync_frames configuration
+
+When an admitted frame carries an incarnation `I` that is neither the reference, nor strictly newer than `newest_adopted` (for an increasing sender), nor retired—and is not blocked by strict older-incarnation refusal (including a non-reference incarnation equal to a preserved `newest_adopted` after a non-strict rollback)—the receiver refuses it as stale while tracking a single strictly increasing resync run.
+A **qualifying arrival** for eligible candidate `I` is a frame of `I` that passes Stages 1–3, acquires the sender slot's try-lock for judgment, and either seeds a new run `(I, 0, c)` (from an empty run slot or replacing another candidate) or extends the active run `(I, k, last)` with a counter strictly above the stored maximum (`c > last`, incrementing `k` by `1` regardless of counter gap).
+Duplicates (`c == last`) and decreasing counters (`c < last`) are extra stale refusals that leave `(I, k, last)` unchanged and do not qualify; Stage 1–3 refusals and failed slot try-locks (contention) never qualify.
+A **fresh run** starts when the first qualifying arrival of `I` finds the run slot empty or holding another candidate, with no intervening delivered reference frame (including a late delivered request), replacement by another eligible candidate, immediate restart, or receiver reset before completion; a refused old-reference frame leaves an active run intact.
+When the run reaches `+resync_frames+` (valid range `1` through `255` inclusive, default `2`), the completing frame is adopted and delivered, moving the reference and counting one resync without changing an increasing sender's `newest_adopted` or `retired` slots.
+
+[[tab-e2e-run-transitions]]
+.Resync-run slot transitions for an eligible non-reference, non-newer, non-retired, non-strict-blocked frame `(I, c)`
+[cols="2,2,4,2",options="header"]
+|===
+| Prior run slot | Condition on `(I, c)` | Next run slot `(incarnation, count, last_counter)` & outcome | Governing rule
+
+| Empty (idle)
+| Any eligible `(I, c)`
+| Starts run `(I, 0, c)`; refused as stale (qualifying seed)
+| <<req-wire-e2e-other-incarnation-stale,stale refusal>>; <<req-wire-e2e-run-started,run start>>; <<req-wire-e2e-run-started-at-zero,run starts at zero>>
+
+| Active `(I_r, k, last)`
+| `I != I_r` (different eligible candidate)
+| Replaces run with `(I, 0, c)`; refused as stale (qualifying seed)
+| <<req-wire-e2e-other-incarnation-stale,stale refusal>>; <<req-wire-e2e-run-started-extended,single run>>; <<req-wire-e2e-run-started,run start>>; <<req-wire-e2e-run-started-at-zero,run starts at zero>>
+
+| Active `(I_r, k, last)`
+| `I == I_r` and `c > last` and `k + 1 < resync_frames`
+| Extends run to `(I_r, k + 1, c)`; refused as stale (qualifying extension)
+| <<req-wire-e2e-other-incarnation-stale,stale refusal>>; <<req-wire-e2e-run-extended,run extension>>
+
+| Active `(I_r, k, last)`
+| `I == I_r` and `c > last` and `k + 1 == resync_frames`
+| Adopted and delivered `(I_r, c)`; reference moves to `(I_r, c)`; run slot cleared to empty; one resync counted
+| <<req-wire-e2e-run-adopted,run adoption>>; <<req-wire-e2e-run-adopted-delivered,adopting frame delivered>>; <<req-wire-e2e-run-adopted-reference-moved,reference moved>>; <<req-wire-e2e-run-ended,run ended>>
+
+| Active `(I_r, k, last)`
+| `I == I_r` and `+c <= last+` (duplicate `c == last` or decreasing `c < last`)
+| Refused as stale (non-qualifying); run slot `(I_r, k, last)` stays unchanged (neither extended nor reset)
+| <<req-wire-e2e-other-incarnation-stale,stale refusal>>; <<req-wire-e2e-run-extended,run extension>>
+|===
+
+[[sec-e2e-resync-worked-examples]]
+.Duplicate and out-of-order arrivals at `resync_frames = 2`
+====
+Assume an established old reference incarnation, an initially idle run slot, `resync_frames = 2`, and an eligible non-increasing sender's new incarnation `I2`, with both sequences below listed in **slot judgment order** (the order in which admitted frames acquire the sender's slot try-lock):
+
+* **Ordered judgment sequence with a duplicate (`0, 0, 1, 2`, e.g., an order-preserving arrival stream with one duplicate copy):**
+** `0` -> `(I2, 0, 0)` stale (qualifying refusal 1 of 2; seed).
+** `0` (`+0 <= 0+`) -> `(I2, 0, 0)` unchanged stale (duplicate; *non-qualifying*, so raw refusals = 2 while qualifying refusals = 1).
+** `1` (`1 > 0`) -> `(I2, 1, 1)` stale (qualifying refusal 2 of 2; count reaches `1`).
+** `2` (`2 > 1`) -> count reaches `2 == resync_frames`; adopted and delivered, reference moves to `(I2, 2)`, run cleared, `1` resync counted, and `0` replay loss added from pre-adoption refusals. Total: `3` raw stale refusals containing exactly `2` qualifying refusals.
+* **Out-of-order judgment sequence (`0, 2, 1, 3`, produced by transport reordering or reversed slot try-lock acquisition between counters `1` and `2`):** `0` -> `(I2, 0, 0)` stale; `2` -> `(I2, 1, 2)` stale; `1` (`+1 <= 2+`) -> `(I2, 1, 2)` unchanged stale; `3` (`3 > 2`) -> count reaches `2`, adopted and delivered, run slot cleared.
+* **Surviving partial run (`(I2, 1, last)`):** With `k = 1` already active (for example after a refused old-reference repeat leaves the run intact), `resync_frames - k = 1` further strict record high above `last` adopts and delivers immediately, with `resync_frames - k - 1 = 0` further stale refusals. By contrast, a *delivered* old-reference frame clears the run to empty (<<req-wire-e2e-run-ended,run reset>>), requiring a fresh seed plus `2` record highs.
+====
+
+For a sender declared increasing on a route without strict older-incarnation refusal, adopting an older non-retired incarnation through a run leaves both `newest_adopted` and `retired` unchanged (<<req-wire-e2e-run-adopted-newest-kept,newest adopted preserved>>; <<req-wire-e2e-run-adopted-retired-kept,retired preserved>>).
+
+.Restart bounds and `resync_frames` configuration
+[cols="2,4,3",options="header"]
+|===
+| Rule area | Guarantee | Governing rule
+
+| Increasing-sender restart cost
+| Zero refused frames on an admitted immediate restart (`I > newest_adopted` after Stages 1–3 and slot try-lock) while the increasing-start declaration holds
+| <<req-wire-e2e-increasing-restart-free,zero-refusal restart>>
+
+| Non-increasing restart cost
+| Under the fresh-run premise on an order-preserving route (at least `R + 1` uninterrupted qualifying arrivals, `R = resync_frames`), exactly `R` qualifying arrivals refused as stale and arrival `R + 1` adopted and delivered (duplicates and decreases add extra raw stale refusals without qualifying; a surviving partial run `(I, k, last)` takes `R - k` further strict record highs, of which `R - k - 1` are stale)
+| <<req-wire-e2e-other-restart-cost,non-increasing restart cost>>
+
+| No lockout (conditional)
+| A live eligible declared sender is not permanently refused solely because of finite earlier arrival order, provided valid frames keep reaching serialized slot judgment with required record-high progress relative to the actual slot and sufficient 48-bit counter headroom (`M - last >= R - k`), excluding displaced incarnations and undetected header corruption
+| <<req-wire-e2e-no-lockout,no permanent lockout>>
+
+| `+resync_frames+` bounds
+| Unsigned 8-bit value from `1` through `255` inclusive; values outside that range are refused at construction; defaults to `2` when omitted
+| <<req-wire-e2e-resync-frames-checked,range check>>; <<req-wire-e2e-resync-frames-default,default value 2>>
+|===
+
+[.rule-id]
+~<<req-wire-e2e-other-incarnation-stale,[req&#126;wire-e2e-other-incarnation-stale&#126;1]>>~
+
+[[req-wire-e2e-other-incarnation-stale]]
+[.specitem,oft-sid="req~wire-e2e-other-incarnation-stale~1",oft-title="A frame of an incarnation other than the reference's, neither newer than the newest adopted nor retired, is refused as stale unless it completes a run",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: a frame of an incarnation other than the reference's, to which neither <<req-wire-e2e-increasing-newer-delivered,newer-incarnation frames from increasing senders are delivered>>, <<req-wire-e2e-newer-delivered-at-once,newer-incarnation frames are delivered at once>>, <<req-wire-e2e-newer-reference-retired,newer incarnation retires the reference's incarnation>>, <<req-wire-e2e-newer-reference-moved,newer incarnation moves the reference to the frame>>, <<req-wire-e2e-newer-run-cleared,newer incarnation clears the run>>, <<req-wire-e2e-newer-restart-counted,newer incarnation counts a restart>> and <<req-wire-e2e-newer-restart-counted-once,newer incarnation counts at most one restart>> nor <<req-wire-e2e-retired-stale,retired frames are stale on non-strict routes>> applies, *MUST* be refused as stale, unless it completes a run (<<req-wire-e2e-run-adopted,run-completing frame is adopted>>).
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rr1,RR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-started-extended,[req&#126;wire-e2e-run-started-extended&#126;1]>>~
+
+[[req-wire-e2e-run-started-extended]]
+[.specitem,oft-sid="req~wire-e2e-run-started-extended~1",oft-title="The receiver keeps one run at a time",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: the E2E wire, as the receiver, *MUST* keep one run at a time, of frames that <<req-wire-e2e-other-incarnation-stale,Unrecognized-incarnation frames are stale unless completing a run>> judges.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rsr1,RSR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-started,[req&#126;wire-e2e-run-started&#126;1]>>~
+
+[[req-wire-e2e-run-started]]
+[.specitem,oft-sid="req~wire-e2e-run-started~1",oft-title="A frame of another incarnation than that of the run that the receiver keeps starts a new run",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: the E2E wire, as the receiver, *MUST* start a new run (recording `(I, count = 0, last_counter = c)`) whenever a frame `(I, c)` judged by <<req-wire-e2e-other-incarnation-stale,Unrecognized-incarnation frames are stale unless completing a run>> arrives while the run slot is empty or holds a different incarnation (`I != run.incarnation`).
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rsr1,RSR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-extended,[req&#126;wire-e2e-run-extended&#126;1]>>~
+
+[[req-wire-e2e-run-extended]]
+[.specitem,oft-sid="req~wire-e2e-run-extended~1",oft-title="A frame of the run's incarnation with a greater counter than the run's last frame extends the run by one",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: the E2E wire, as the receiver, *MUST* extend the active run `(I_r, k, last)` (<<req-wire-e2e-run-started-extended,the receiver keeps one run at a time>>) by one to `(I_r, k + 1, c)` when a frame of `I_r` arrives with `c > last`, while leaving `(I_r, k, last)` unchanged if a frame of `I_r` arrives with `+c <= last+` (duplicate or decreasing counter).
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rsr1,RSR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-started-at-zero,[req&#126;wire-e2e-run-started-at-zero&#126;1]>>~
+
+[[req-wire-e2e-run-started-at-zero]]
+[.specitem,oft-sid="req~wire-e2e-run-started-at-zero~1",oft-title="A run that a frame of another incarnation than that of the kept run starts, starts at 0",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: where the E2E wire, as the receiver, starts a new run with a frame of another incarnation than that of the run that it keeps, among the frames that <<req-wire-e2e-other-incarnation-stale,Unrecognized-incarnation frames are stale unless completing a run>> judges, it *MUST* start that run at `0`.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rsr1,RSR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-ended,[req&#126;wire-e2e-run-ended&#126;1]>>~
+
+[[req-wire-e2e-run-ended]]
+[.specitem,oft-sid="req~wire-e2e-run-ended~1",oft-title="A delivered frame of the reference's incarnation, the receiver's first frame, a restart and an adoption each end the run",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: the E2E wire *MUST* end the run that the receiver keeps (<<req-wire-e2e-run-started-extended,the receiver keeps one run at a time>>, <<req-wire-e2e-run-started,other-incarnation frames start a new run>>, <<req-wire-e2e-run-extended,greater-counter frames extend the run by one>> and <<req-wire-e2e-run-started-at-zero,a new run starts at zero>>) at each of these: a delivered frame of the reference's incarnation (including a late delivered request), the receiver's first frame (join), an immediate restart, and a run adoption.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rsr1,RSR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-adopted,[req&#126;wire-e2e-run-adopted&#126;2]>>~
+
+[[req-wire-e2e-run-adopted]]
+[.specitem,oft-sid="req~wire-e2e-run-adopted~2",oft-title="When the run reaches `resync_frames`, the frame with which it does so is adopted",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: when the run that the receiver keeps (<<req-wire-e2e-run-started-extended,the receiver keeps one run at a time>>, <<req-wire-e2e-run-started,other-incarnation frames start a new run>>, <<req-wire-e2e-run-extended,greater-counter frames extend the run by one>> and <<req-wire-e2e-run-started-at-zero,a new run starts at zero>>) reaches `+resync_frames+` (<<req-wire-e2e-resync-frames-checked,out-of-range resync_frames is refused at construction>> and <<req-wire-e2e-resync-frames-default,Default resync_frames is 2>>), the E2E wire *MUST* adopt the frame with which the run reaches it (adoption means run completion only—including re-adoption of an earlier non-retired incarnation through a run—distinct from initial join and from immediate restart).
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection, test, heap-window (<<case-rr3,RR3>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-adopted-delivered,[req&#126;wire-e2e-run-adopted-delivered&#126;1]>>~
+
+[[req-wire-e2e-run-adopted-delivered]]
+[.specitem,oft-sid="req~wire-e2e-run-adopted-delivered~1",oft-title="When the run reaches `resync_frames`, the frame with which it does so is delivered",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: when the run that the receiver keeps (<<req-wire-e2e-run-started-extended,the receiver keeps one run at a time>>, <<req-wire-e2e-run-started,other-incarnation frames start a new run>>, <<req-wire-e2e-run-extended,greater-counter frames extend the run by one>> and <<req-wire-e2e-run-started-at-zero,a new run starts at zero>>) reaches `+resync_frames+` (<<req-wire-e2e-resync-frames-checked,out-of-range resync_frames is refused at construction>> and <<req-wire-e2e-resync-frames-default,Default resync_frames is 2>>), the E2E wire *MUST* deliver the frame with which the run reaches it.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rsr1,RSR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-adopted-reference-moved,[req&#126;wire-e2e-run-adopted-reference-moved&#126;1]>>~
+
+[[req-wire-e2e-run-adopted-reference-moved]]
+[.specitem,oft-sid="req~wire-e2e-run-adopted-reference-moved~1",oft-title="When the run reaches `resync_frames`, the reference moves to the frame with which it does so",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: when the run that the receiver keeps (<<req-wire-e2e-run-started-extended,the receiver keeps one run at a time>>, <<req-wire-e2e-run-started,other-incarnation frames start a new run>>, <<req-wire-e2e-run-extended,greater-counter frames extend the run by one>> and <<req-wire-e2e-run-started-at-zero,a new run starts at zero>>) reaches `+resync_frames+` (<<req-wire-e2e-resync-frames-checked,out-of-range resync_frames is refused at construction>> and <<req-wire-e2e-resync-frames-default,Default resync_frames is 2>>), the E2E wire *MUST* move the reference to the frame with which the run reaches it.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rsr1,RSR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-adopted-resync-counted,[req&#126;wire-e2e-run-adopted-resync-counted&#126;1]>>~
+
+[[req-wire-e2e-run-adopted-resync-counted]]
+[.specitem,oft-sid="req~wire-e2e-run-adopted-resync-counted~1",oft-title="When the run reaches `resync_frames`, a resync is counted",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: when the run that the receiver keeps (<<req-wire-e2e-run-started-extended,the receiver keeps one run at a time>>, <<req-wire-e2e-run-started,other-incarnation frames start a new run>>, <<req-wire-e2e-run-extended,greater-counter frames extend the run by one>> and <<req-wire-e2e-run-started-at-zero,a new run starts at zero>>) reaches `+resync_frames+` (<<req-wire-e2e-resync-frames-checked,out-of-range resync_frames is refused at construction>> and <<req-wire-e2e-resync-frames-default,Default resync_frames is 2>>), the E2E wire *MUST* count a resync.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection (<<case-rr4,RR4>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-adopted-one-resync,[req&#126;wire-e2e-run-adopted-one-resync&#126;1]>>~
+
+[[req-wire-e2e-run-adopted-one-resync]]
+[.specitem,oft-sid="req~wire-e2e-run-adopted-one-resync~1",oft-title="When the run reaches `resync_frames`, no more than one resync is counted",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: when the run that the receiver keeps (<<req-wire-e2e-run-started-extended,the receiver keeps one run at a time>>, <<req-wire-e2e-run-started,other-incarnation frames start a new run>>, <<req-wire-e2e-run-extended,greater-counter frames extend the run by one>> and <<req-wire-e2e-run-started-at-zero,a new run starts at zero>>) reaches `+resync_frames+` (<<req-wire-e2e-resync-frames-checked,out-of-range resync_frames is refused at construction>> and <<req-wire-e2e-resync-frames-default,Default resync_frames is 2>>), the E2E wire *MUST* count at most one resync.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection (<<case-rr4,RR4>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-adopted-newest-kept,[req&#126;wire-e2e-run-adopted-newest-kept&#126;1]>>~
+
+[[req-wire-e2e-run-adopted-newest-kept]]
+[.specitem,oft-sid="req~wire-e2e-run-adopted-newest-kept~1",oft-title="When the run reaches `resync_frames`, for a sender declared increasing, the newest adopted incarnation stays as it was",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: when the run that the receiver keeps (<<req-wire-e2e-run-started-extended,the receiver keeps one run at a time>>, <<req-wire-e2e-run-started,other-incarnation frames start a new run>>, <<req-wire-e2e-run-extended,greater-counter frames extend the run by one>> and <<req-wire-e2e-run-started-at-zero,a new run starts at zero>>) reaches `+resync_frames+` (<<req-wire-e2e-resync-frames-checked,out-of-range resync_frames is refused at construction>> and <<req-wire-e2e-resync-frames-default,Default resync_frames is 2>>), for a sender declared increasing, the E2E wire *MUST* leave the newest adopted incarnation as it was.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rsr1,RSR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-run-adopted-retired-kept,[req&#126;wire-e2e-run-adopted-retired-kept&#126;1]>>~
+
+[[req-wire-e2e-run-adopted-retired-kept]]
+[.specitem,oft-sid="req~wire-e2e-run-adopted-retired-kept~1",oft-title="When the run reaches `resync_frames`, for a sender declared increasing, the retired incarnation stays as it was",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: when the run that the receiver keeps (<<req-wire-e2e-run-started-extended,the receiver keeps one run at a time>>, <<req-wire-e2e-run-started,other-incarnation frames start a new run>>, <<req-wire-e2e-run-extended,greater-counter frames extend the run by one>> and <<req-wire-e2e-run-started-at-zero,a new run starts at zero>>) reaches `+resync_frames+` (<<req-wire-e2e-resync-frames-checked,out-of-range resync_frames is refused at construction>> and <<req-wire-e2e-resync-frames-default,Default resync_frames is 2>>), for a sender declared increasing, the E2E wire *MUST* leave the retired incarnation as it was.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rsr1,RSR1>>)
+
+[.rule-id]
+~<<req-wire-e2e-pre-adoption-not-lost,[req&#126;wire-e2e-pre-adoption-not-lost&#126;1]>>~
+
+[[req-wire-e2e-pre-adoption-not-lost]]
+[.specitem,oft-sid="req~wire-e2e-pre-adoption-not-lost~1",oft-title="The frames of a run that are refused before its frame is adopted are not counted as lost",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+Where strict older-incarnation refusal applies, the run rule applies subject to it and everywhere else without it: the frames that <<req-wire-e2e-other-incarnation-stale,Unrecognized-incarnation frames are stale unless completing a run>> refuses before <<req-wire-e2e-run-adopted,run-completing frame is adopted>> adopts a frame of their run *MUST NOT* be counted as lost.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test, review (<<case-rr7,RR7>>)
+
+[.rule-id]
+~<<req-wire-e2e-increasing-restart-free,[req&#126;wire-e2e-increasing-restart-free&#126;2]>>~
+
+[[req-wire-e2e-increasing-restart-free]]
+[.specitem,oft-sid="req~wire-e2e-increasing-restart-free~2",oft-title="While its declaration is true, an admitted immediate restart of a sender declared increasing costs no refused frame",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+While a sender's declaration is true, an immediate restart of a sender declared increasing—whose frame carries an incarnation strictly newer than `newest_adopted`, passes Stages 1–3, and acquires the sender slot's try-lock—*MUST NOT* cost a refused frame (contended and earlier Stage 1–3 refusals are outside this measure, and initial join is separate).
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection, test (<<case-rst5,RST5>>, <<case-rr6,RR6>>)
+
+[.rule-id]
+~<<req-wire-e2e-other-restart-cost,[req&#126;wire-e2e-other-restart-cost&#126;2]>>~
+
+[[req-wire-e2e-other-restart-cost]]
+[.specitem,oft-sid="req~wire-e2e-other-restart-cost~2",oft-title="While its declaration is true, a non-increasing sender's fresh-run restart on an order-preserving route refuses exactly `resync_frames` qualifying arrivals before adoption",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+While a sender's declaration is true, for a sender not declared increasing with an established old reference on an order-preserving route, under the fresh-run premise—when the first qualifying arrival of an eligible new incarnation `I` reaches serialized slot judgment, the run slot is empty or holds a different candidate, no delivered reference frame (including a late delivered request), other-candidate replacement, restart, or receiver reset intervenes, and at least `R + 1` qualifying arrivals (`R = resync_frames`) occur—the E2E wire *MUST* refuse exactly the first `R` qualifying arrivals as stale and adopt and deliver qualifying arrival `R + 1`.
+Here a qualifying arrival passes Stages 1–3, acquires the sender slot's try-lock, is run-eligible, and either seeds `(I, 0, c)` or raises the active run's maximum with `c > last` (advancing count by `1` regardless of counter gap).
+Duplicates (`c == last`) and decreasing counters (`c < last`) are extra stale refusals leaving `(I, k, last)` unchanged and do not qualify (so total observed refusals can exceed `R`); contention and earlier Stage 1–3 refusals never qualify; a refused old-reference frame leaves an active run intact; from a surviving partial run `(I, k, last)` (`+0 <= k < R+`), adoption takes `R - k` further qualifying strict record highs above `last`, of which exactly `R - k - 1` are refused as stale and the last one adopts and delivers; fewer qualifiers carry no completion guarantee.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: fault-injection, test (<<case-rr4,RR4>>, <<case-rr6,RR6>>)
+
+[.rule-id]
+~<<req-wire-e2e-no-lockout,[req&#126;wire-e2e-no-lockout&#126;2]>>~
+
+[[req-wire-e2e-no-lockout]]
+[.specitem,oft-sid="req~wire-e2e-no-lockout~2",oft-title="While its declaration is true, an eligible live declared sender is not permanently refused because of finite earlier arrival order when judgment progress and counter headroom hold",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+While a sender's declaration is true, after frames of other incarnations cease arriving and with no intervening receiver reset, the E2E wire *MUST NOT* permanently refuse an eligible live declared sender solely on account of any finite earlier arrival order, provided both premises hold: (1) *sustained progress reaching serialized judgment*—valid frames of the live incarnation continue passing Stages 1–3 and acquiring the sender slot's try-lock without intervening replacement or reset and supply the progress required by the actual slot state (`1` admitted frame for initial join or for an increasing incarnation strictly newer than `newest_adopted`; an admitted `c > H` for the current reference without excluding permitted late request delivery; a seed plus `R = resync_frames` subsequent admitted strict record highs from an empty or other-candidate run slot; or `R - k` further admitted strict record highs strictly above the running stored maximum `last` from a surviving run `(I, k, last)`—neither emission alone, elapsed time, repeated counters, nor an increasing subsequence staying at or below `last` supplies progress); and (2) *representable counter headroom*—for an active or newly seeded run `(I, k, last)` (`+0 <= k < R+`) in Profile 1 (`M = 2^48 - 1`), `M - last >= R - k` holds (re-evaluated after each non-terminal jump; a fresh seed at `c` requires `M - c >= R`).
+Without sufficient counter headroom, this duty does not apply to that incarnation: the receiver performs no counter wrap, forced adoption, or reset, and the sender regains service only with a fresh eligible incarnation under the ordinary rules (out-of-range originating counters are refused before transmission without truncation under xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-no-truncation[no truncation] and xref:../e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-refusal-by-name[refusal by name]).
+Displaced incarnations are exceptions: the retired incarnation of a sender declared increasing is always refused, and where strict older-incarnation refusal applies every incarnation older than `newest_adopted` is always refused.
+An undetected corruption of a frame's header is no arrival order, and this duty does not cover what follows one (which remains within the wire's stated residual risks).
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test, review (<<case-rr7,RR7>>)
+
+[.rule-id]
+~<<req-wire-e2e-resync-frames-checked,[req&#126;wire-e2e-resync-frames-checked&#126;1]>>~
+
+[[req-wire-e2e-resync-frames-checked]]
+[.specitem,oft-sid="req~wire-e2e-resync-frames-checked~1",oft-title="A `resync_frames` value outside 1 to 255 is refused at construction",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+*`+resync_frames+`.*
+`+resync_frames+` is an unsigned 8-bit value from 1 to 255, set in deployment data.
+At construction, the E2E wire *MUST* refuse a value outside that range.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rr8,RR8>>)
+
+[.rule-id]
+~<<req-wire-e2e-resync-frames-default,[req&#126;wire-e2e-resync-frames-default&#126;1]>>~
+
+[[req-wire-e2e-resync-frames-default]]
+[.specitem,oft-sid="req~wire-e2e-resync-frames-default~1",oft-title="Where deployment data sets no `resync_frames`, the E2E wire uses 2",oft-needs="impl,utest",oft-tags="WireE2e"]
+--
+*`+resync_frames+`.*
+`+resync_frames+` is an unsigned 8-bit value from 1 to 255, set in deployment data.
+At construction, the E2E wire *MUST* use 2 where deployment data sets none.
+--
+
+[horizontal]
+Allocated to:: the E2E wire
+Verification:: test (<<case-rr9,RR9>>)
+
+[[sec-e2e-resync-runs-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-rr1]]RR1
+| test
+a|
+* Exercise a sender clock reset at boot (new `Start` earlier than old) with old late frames interleaved among new frames, and with receiver restart while old late frames are in flight.
+* Exercise three incarnations of one sender sharing an equal 48-bit `Start` value with distinct 32-bit `Entropy` values (`E1 < E2 < E3`) under lexicographic unsigned `(Start, Entropy)` ordering:
+** for a sender declared increasing, confirm `(S, E2)` is judged newer than `(S, E1)` (delivered at once, retiring `(S, E1)`), `(S, E3)` is judged newer than `(S, E2)`, and delayed `(S, E1)` is older;
+** for a sender not declared increasing, confirm all non-reference incarnations require a resync run regardless of `(Start, Entropy)` order.
+* Verify the run-rule outcome for each sender kind.
+a|
+* <<req-wire-e2e-other-incarnation-stale,Unrecognized-incarnation frames are stale unless completing a run>>
+
+| [[case-rr3]]RR3
+| fault-injection, test, heap-window
+a|
+* Kill and restart a sender with real processes inside a heap window; verify zero heap allocations during run tracking and adoption.
+* With increasing starts `A < B < C`, join `A`, then perform immediate restarts to `B` and then `C` (retiring `B`), and send delayed valid `A` requests with counters `0`, `1` and `2` within TTL at `+resync_frames = 2+`:
+** on a route without strict older-incarnation refusal, expect frames `0` and `1` refused as stale and frame `2` adopted and delivered (re-adoption via run completion, keeping `newest_adopted = C` and `retired = B`);
+** on a route with strict older-incarnation refusal, expect all three older `A` requests refused as `older` (kind `7`) with zero adoption.
+a|
+* <<req-wire-e2e-run-adopted,Run-completing frame is adopted>>
+
+| [[case-rr4]]RR4
+| fault-injection
+a|
+* On an order-preserving route with an established old-reference incarnation, kill and restart a sender not declared increasing using real processes under the fresh-run premise (run slot initially empty or holding another candidate, no intervening delivered old-reference frame, candidate replacement, or reset) and deliver at least `+resync_frames+ + 1` qualifying arrivals of the new incarnation (exercising `resync_frames = 1`, `2`, and `255`):
+** expect exactly `+resync_frames+` qualifying arrivals refused as stale, adoption and delivery on qualifying arrival `+resync_frames+ + 1`, and exactly one resync counted.
+* At `resync_frames = 2`: (a) inject `0, 0, 1, 2` and verify `3` raw stale refusals (`0` seed, `0` duplicate non-qualifying, `1` extension) containing `2` qualifying refusals, followed by adoption on `2`; (b) from a surviving partial run at `k = 1`, send one higher counter and verify immediate adoption (`0` further refusals); (c) with old reference `H = 4`, seed `I:0` then repeat old `4` (refused repeat) and verify the run survives so `I:1` is stale and `I:2` adopts; substitute a delivered old `5` instead and verify the run clears so `I:1, I:2, I:3` incurs `2` qualifying refusals before adoption.
+a|
+* <<req-wire-e2e-run-adopted-resync-counted,Run completion counts a resync>>
+* <<req-wire-e2e-run-adopted-one-resync,Run completion counts at most one resync>>
+* <<req-wire-e2e-other-restart-cost,Non-increasing sender restarts cost exactly resync_frames refusals>>
+
+| [[case-rst5]]RST5
+| fault-injection
+a|
+* Kill and restart a declared-increasing sender with real processes and a counter supplied at construction: expect zero frames refused and one restart counted.
+a|
+* <<req-wire-e2e-increasing-restart-free,Increasing sender restarts cost no refused frame>>
+
+| [[case-rr6]]RR6
+| test
+a|
+* On an order-preserving route while the sender's declaration holds:
+** verify zero refused frames on an admitted immediate restart of a declared-increasing sender,
+** verify under the fresh-run premise for any other sender that `resync_frames + 1` uninterrupted qualifying arrivals incur exactly `resync_frames` qualifying stale refusals with adoption on qualifying arrival `resync_frames + 1`, and separately verify at `resync_frames = 2` that `0, 0, 1, 2` yields `3` raw stale refusals (`2` qualifying) and adoption on `2`, that a surviving `k = 1` run adopts on `1` further high (`0` further refusals), that a different candidate replaces the run at `0`, and that a late delivered reference request clears an open run.
+* For this discriminating negative control on the sequenced wire contract suite, set `resync_frames = 2` on an ordered route with a sender not declared increasing and an idle run slot: both a conforming receiver and a never-resynchronizing receiver refuse frames `0` and `1`; verify the first distinguishing event at arrival `3` (counter `2`), where the conforming receiver adopts and delivers while a broken receiver that never resynchronizes refuses counter `2` as well.
+a|
+* <<req-wire-e2e-increasing-restart-free,Increasing sender restarts cost no refused frame>>
+* <<req-wire-e2e-other-restart-cost,Non-increasing sender restarts cost exactly resync_frames refusals>>
+
+| [[case-rr7]]RR7
+| test, review
+a|
+* *test — Bounded exhaustive finite transition check (published explored domains and closure criterion):*
+** *Explored finite domain:* fix `resync_frames` over `{1, 2}` (plus a boundary spot check at `255` for headroom arithmetic), `3` incarnations (`2` dead + `1` live across all `6` strict orderings of `(Start, Entropy)`), both declared-increasing and non-increasing senders, and every applicable route policy. Include strict older-incarnation refusal only on eligible protected RPC request routes with declared-increasing senders. Use `R = resync_frames`.
+** *Starting states:* For both methods start from, or prove coverage of, every transition-distinct reachable receiver slot class for the policy and incarnation order, including unset, joined and partial runs. Publish the reachable prehistories or reachability proof separately from the input budgets for the suffix. Preserve reference identity, floor, high counter, all window bits, run candidate/count/maximum, newest adoption, retirement, route and policy, and all comparisons, distances and headroom needed by any continuation. Merge classes only with equivalent enabled transitions, observations and successors.
+** *Suffix budgets:* Each dead incarnation contributes up to `R` distinct counters in `0..R-1` and the live incarnation up to `R + 2` in `0..R+1`. Allow at most one duplicate per incarnation and counter. Cover in-order arrivals and every permitted reordered slot-judgment interleaving through depth `2 * R + (R + 2) + 2`. Enumerate all legal prefixes or run breadth-first closure of the product of slot class, remaining distinct and duplicate allowances per input, reorder state and remaining depth. Keep histories with different future budgets distinct. Publish the explored classes and transition coverage with zero unvisited reachable transitions within those bounds.
+** *Request-window control:* At `R = 2` prepare a reachable reference that has delivered 0 and 2 with 1 missing and an eligible different candidate active. A delayed reference request 1 delivers late and clears the run. In a separate reachable history with bit 1 already set before the run, the same request repeats and leaves the run intact. Check both against the run and window rules.
+** Assert every explored trace's exact run-slot and reference transitions against the governing run items (<<req-wire-e2e-other-incarnation-stale,stale refusal>>, <<req-wire-e2e-run-started,run start>>, <<req-wire-e2e-run-extended,run extension>>, <<req-wire-e2e-run-ended,run reset>>, <<req-wire-e2e-run-adopted,run adoption>>, summarized in <<tab-e2e-run-transitions,the resync-run transition guide>>), and confirm pre-adoption refused frames are never counted lost (<<req-wire-e2e-pre-adoption-not-lost,pre-adoption not lost>>).
+** *Independent continuation and boundary probes:* Use fresh fixtures outside the suffix budgets above, preserving all eligibility conditions. For *run-eligible non-reference live incarnations with an established reference*, separate empty/other-candidate run slots from active live run slots: after dead-incarnation bursts cease and no delivered reference frame intervenes, assert (a) from an empty or other-candidate run slot, appending `resync_frames + 1` successive admitted strict record highs (seed plus `resync_frames` increases) adopts and delivers, whereas at `resync_frames = 2` the arrivals `8, 0, 1, 2` leave `(I, 0, 8)` with all four stale (and `9, 10` then adopts); (b) from an active live run slot `(I, k, last)`, appending `resync_frames - k` admitted strict record highs strictly above `last` adopts and delivers, whereas at `resync_frames = 2` from `(I, 1, 100)` delayed counters `1, 2, 3` leave `(I, 1, 100)` unchanged and `101` adopts; (c) headroom boundaries at `resync_frames = 2` and `M = 2^48 - 1`: `M - 2, M - 1, M` adopts at `M`, seed `M - 2` followed by `M` strands at `k = 1`, and a seed at `M` cannot extend (no wrap, forced adoption, or reset). Separately verify the non-run branches of <<req-wire-e2e-no-lockout,no permanent lockout>>: initial join (`1` admitted frame on an unset slot), current-reference progress (admitted `c > H` without excluding permitted late request delivery), immediate restart (`1` admitted frame when `I > newest_adopted` on a declared-increasing sender), and displaced-sender refusals (a retired incarnation on a declared-increasing sender is always refused, and under strict older-incarnation refusal every incarnation older than `newest_adopted` is always refused).
+* *review — Conditional eventual progress argument (recorded separately from the finite test coverage above):*
+** *Artifact:* The receiver's incarnation/resync transition function and written conditional progress argument.
+** *Accept when:* The argument explicitly states and discharges the arrival and headroom premises of <<req-wire-e2e-no-lockout,no permanent lockout>>—after frames of other incarnations stop arriving and with no intervening receiver reset, valid frames of the eligible live incarnation continue arriving and reaching serialized slot judgment with successive strict record highs above the stored slot maximum while `M - last >= resync_frames - k` holds; under those premises, no finite sequence of earlier arrivals leaves the live sender permanently refused (excluding displaced incarnations and undetected header corruption; not a universal liveness proof without those premises)—and reports the review result separately from the bounded finite transition check above.
+a|
+* <<req-wire-e2e-pre-adoption-not-lost,Run frames refused before adoption are not lost>>
+* <<req-wire-e2e-no-lockout,Live declared senders are never permanently refused>>
+
+| [[case-rr8]]RR8
+| test
+a|
+* Construct the wire with `+resync_frames+` = `0` (and `256` where the configuration representation can express it): expect construction refusal. Verify boundary controls `1` and `255` succeed.
+a|
+* <<req-wire-e2e-resync-frames-checked,Out-of-range resync_frames is refused at construction>>
+
+| [[case-rr9]]RR9
+| test
+a|
+* Construct the wire with `+resync_frames+` omitted; verify effective `+resync_frames+` equals `2` (refusing 2 non-increasing restart frames and adopting the 3rd strictly increasing frame, and reporting `2` if queryable).
+a|
+* <<req-wire-e2e-resync-frames-default,Default resync_frames is 2>>
+
+| [[case-rsr1]]RSR1
+| test
+a|
+* Drive scripted stale other-incarnation frame sequences with `+resync_frames+` = 2 and `+resync_frames+` = 3 on both a general declared sender and a declared-increasing sender, inspecting run slot `(incarnation, count, last_counter)`, delivery and incarnation registers after every frame.
+* Expect every criterion below:
+** (1) at most one run is kept at a time (a third incarnation replaces the prior run at `(I3, 0, c)`);
+** (2) an unrecognized-incarnation frame arriving when the run slot is idle or holds another incarnation starts a new run;
+** (3) a greater-counter frame of the current run's incarnation extends the run by one and updates `last_counter`;
+** (4) at `+resync_frames+ = 2`, the sequence `0, 2, 1, 3` (and separately duplicates `0, 0, 1, 2` and `0, 2, 2, 3`) preserves `(I, k, last)` unchanged on duplicate or decreasing counters and adopts on the qualifying counter that reaches `2`;
+** (5) every new run starts at count `0`;
+** (6) the active run is cleared to empty on each of a delivered reference-incarnation frame (including a late delivered request), receiver's first frame (join), immediate restart, and adoption, while a refused reference-incarnation frame leaves the active run intact;
+** when the run reaches `+resync_frames+` = 3: (7) the completing frame is delivered, (8) the reference moves to that frame, and for a declared-increasing sender both (9) `newest_adopted` and (10) `retired` remain unchanged.
+a|
+* <<req-wire-e2e-run-started-extended,The receiver keeps one run at a time>>
+* <<req-wire-e2e-run-started,Other-incarnation frames start a new run>>
+* <<req-wire-e2e-run-extended,Greater-counter frames extend the run by one>>
+* <<req-wire-e2e-run-started-at-zero,A new run starts at zero>>
+* <<req-wire-e2e-run-ended,Delivery, first frame, restart or adoption ends runs>>
+* <<req-wire-e2e-run-adopted-delivered,Run-completing frame is delivered>>
+* <<req-wire-e2e-run-adopted-reference-moved,Run completion moves the reference to the frame>>
+* <<req-wire-e2e-run-adopted-newest-kept,Run completion keeps the newest adopted incarnation>>
+* <<req-wire-e2e-run-adopted-retired-kept,Run completion keeps the retired incarnation>>
+|===
