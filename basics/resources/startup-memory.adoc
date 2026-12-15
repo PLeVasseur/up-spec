@@ -1,0 +1,800 @@
+= Startup placement, regions and sealing
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+On a declared bounded-memory / deterministic-startup path, the Language Library places all storage used by its runtime path during initialization.
+Every startup region is taken exclusively for the full life of the process, partition or firmware instance. It is checked before placement, made resident first on demand-paged or lazily backed targets, and never released or silently reclaimed in runtime mode.
+The Language Library seals a startup memory on either of two triggers:
+
+* the last live setup using the startup memory enters runtime mode; or
+* a multi-transport runtime transition is about to return, whether it succeeded or failed, and a setup that the call <<req-sdk-memory-sealing-terms,took>> uses the startup memory.
+
+Memory used only by inputs that the call never took keeps its sealing state.
+Sealing is permanent for the rest of the instance.
+
+This chapter is part of xref:README.adoc[resources and memory providers].
+Sealing completion, in-progress placements and retained unlinked memory appear in xref:startup-sealing.adoc[startup-memory sealing]; progress bounds, multi-transport failure survival and capacity computations appear in xref:startup-capacities.adoc[sealing bounds and storage capacities].
+
+[[sec-startup-memory]]
+== Worked example: startup-memory lifecycle
+
+Suppose a deployment initializes two setups `A` and `B` sharing startup memory `M` on a bounded-memory / deterministic-startup path, and also holds a separate setup `U` backed by its own startup memory `M2`.
+The informative table below contrasts how a static-only startup configuration and a heap-backed startup configuration behave at each stage of the lifecycle of `M` (including ordered inputs to a multi-transport runtime transition).
+
+.Summary: startup-memory lifecycle across configuration modes
+[cols="2,3,3,3",options="header"]
+|===
+| Stage | Static-only startup configuration | Heap-backed startup configuration | Owner rules
+
+| Acquiring a region for `M`
+| Accepts only static or caller-provided non-heap memory; presenting heap-allocated bytes as caller-provided does not qualify.
+| Accepts static or caller-provided non-heap memory; accepts heap-origin startup memory only from the optional heap memory source or a declared allocation provider (never via an ordinary caller buffer).
+| <<def-sdk-startup-memory-modes,startup-memory modes>>; <<req-sdk-memory-minimal-origin,static-only storage>>; <<req-sdk-memory-heap-origin,heap-origin startup memory>>
+
+| Preparing the region
+| Taken through an exclusive whole-lifetime interface, checked, and made resident on demand-paged targets before any placement.
+| Same exclusive whole-lifetime interface, pre-placement check, and residency step; placed from like any other region.
+| <<req-sdk-memory-region-interface,exclusive region interface>>; <<req-sdk-memory-region-interface-lifetime,whole-lifetime region interface>>; <<req-sdk-memory-region-checked,pre-placement region check>>; <<req-sdk-memory-region-resident,pre-placement residency>>; <<req-sdk-memory-region-placed-like-other,ordinary placement>>
+
+| Placing runtime objects
+| Checks size, alignment and arithmetic when made; establishes bounds, alignment, size and non-ownership before reachability; exposes nothing on refusal.
+| Same placement and pre-reachability checks across all regions linked into `M`.
+| <<req-sdk-memory-static,startup placement>>; <<req-sdk-memory-placement-checked,size check>>; <<req-sdk-memory-placement-alignment-checked,alignment check>>; <<req-sdk-memory-placement-arithmetic-checked,arithmetic check>>; <<req-sdk-memory-within-region,region bounds>>; <<req-sdk-memory-aligned-sized,alignment before reachability>>; <<req-sdk-memory-sized-before-reachable,size before reachability>>; <<req-sdk-memory-unowned,unowned before reachability>>; <<req-sdk-memory-refused-not-exposed,refused placement isolation>>
+
+| Entering runtime mode
+| `M` seals when its last live setup enters runtime mode. For a multi-transport runtime transition given ordered input `[A, B]` (omitting `U`), or given `[A, B, U]` where `B` fails before `U` is taken, `M` seals before return while `M2` stays unsealed because `U` was never taken. By contrast, if the same call receives `[A, B, U]` and takes `U` (whether it then succeeds or fails), both `M` and `M2` seal before the call returns.
+| Same taken-setup sealing triggers on ordered inputs `[A, B]` vs `[A, B, U]`; the owned regions of each sealed memory stay held for the instance and are never released or reclaimed at runtime.
+| <<req-sdk-memory-sealed,last-setup sealing>>; <<req-sdk-memory-sealed-on-enter-runtime-all-success,multi-transport success sealing>>; <<req-sdk-memory-sealed-on-enter-runtime-all-failure,multi-transport failure sealing>>; <<req-sdk-memory-sealing-terms,sealing definitions>>; <<req-sdk-memory-region-kept,no runtime release>>; <<req-sdk-memory-region-no-reclaim,no silent reclamation>>
+
+| Post-sealing attempt on `M`
+| `M` stays permanently sealed with no unseal operation; further placements fail by name with no change, and attempts to build new setups on `M` are refused before recording.
+| Same permanent sealing, named refusal and no-change rule; refused post-sealing placements ask neither a memory source nor an allocation provider.
+| <<req-sdk-memory-sealed-permanent,permanent sealing>>; <<req-sdk-memory-sealed-no-unseal-operation,no unseal operation>>; <<req-sdk-memory-sealed-placement-refused,refused sealed placement>>; <<req-sdk-memory-sealed-placement-refusal-changes-nothing,sealed refusal no change>>; <<req-sdk-memory-sealed-no-source-request,no memory-source request>>; <<req-sdk-memory-sealed-no-provider-request,no provider request>>; <<req-sdk-memory-sealed-setup-refused,new setup refused>>
+|===
+
+[[sec-startup-placement]]
+== Startup placement and its checks
+
+On a bounded-memory / deterministic-startup path, the Language Library places all runtime storage—slots, queues, peer and call tables, waker storage, route state and storage supplied to parts such as the Streamer—during initialization.
+Every placement is checked for size, alignment and arithmetic overflow when made, and is verified to lie within its region, match the object's alignment and size, and belong to no other live object before becoming reachable; a refused placement exposes no object.
+
+[.rule-id]
+~<<def-sdk-startup-memory-modes,[def&#126;sdk-startup-memory-modes&#126;1]>>~
+
+[[def-sdk-startup-memory-modes]]
+[.specitem,oft-sid="def~sdk-startup-memory-modes~1",oft-title="Definitions of startup-memory configuration modes, bounded-memory path and multi-transport runtime transition",oft-tags="FrameLanguageLibrary,BoundedMemoryCore"]
+--
+These definitions apply across the startup-memory, sealing and capacity chapters.
+
+* [[term-startup-memory-configuration-modes]]*Startup-memory configuration modes* (mutually exclusive and collectively exhaustive): every configuration of a Language Library that places runtime storage during initialization is either a _static-only startup configuration_ (a configuration that selects no heap-backed memory source and declares no heap-backed allocation provider for startup memory) or a _heap-backed startup configuration_, defined as any configuration that is not a static-only startup configuration (so every configuration that permits startup memory obtained from a heap is a heap-backed startup configuration). Because the heap-backed mode is defined as the complement of the static-only mode, the two modes partition every configuration and no third startup-memory configuration mode exists.
+* [[term-bounded-memory-deterministic-startup-path]]*Bounded-memory / deterministic-startup path*: a runtime path that a Language Library declares, for a configuration, to have bounded memory use and deterministic startup (for example, for a microcontroller target or another bounded-resource deployment). A Language Library opts a configuration into a bounded-memory / deterministic-startup path only by that declaration; the items tagged `BoundedMemoryCore` bind only a path so declared.
+* [[term-multi-transport-runtime-transition]]*Multi-transport runtime transition*: the single operation of a Language Library that takes as its input the setups of several transports and enters runtime mode across its transports, one after another, returning once every transport has entered runtime mode or one has failed to.
+--
+
+[.rule-id]
+~<<req-sdk-memory-static,[req&#126;sdk-memory-static&#126;2]>>~
+
+[[req-sdk-memory-static]]
+[.specitem,oft-sid="req~sdk-memory-static~2",oft-title="Runtime storage is placed during initialization",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary,BoundedMemoryCore"]
+--
+*Where storage comes from.*
+On a <<term-bounded-memory-deterministic-startup-path,bounded-memory / deterministic-startup path>>, the Language Library *MUST* place all storage that its runtime path uses during initialization.
+
+*Storage covered.*
+The Language Library's storage covers slots, startup slots, queues, peer and call tables, waker storage and route state, and the storage that the Language Library provides to another part, such as the Streamer.
+The Language Library answers for no storage of an application's own.
+
+*Supplied-region precondition.*
+For static or caller-provided backing, this duty applies to regions supplied by the integrator under the precondition that each supplied region is exclusive to that startup memory and remains valid for the full life of the process, partition or firmware instance; that precondition qualifies supplied regions without waiving the Language Library's independent intake, metadata, size, range, alignment, residency and rejection checks (<<sec-startup-regions,startup regions>>).
+Where a memory provider supplies a startup region, its contract states how exclusivity and full process, partition or firmware-instance lifetime are maintained (<<memory-provider-usage.adoc#req-sdk-owned-frame-provider-region-valid,startup region valid>>, <<memory-provider-usage.adoc#req-sdk-owned-frame-provider-region-exclusive,startup region exclusive>>, <<memory-provider-usage.adoc#req-sdk-owned-frame-provider-no-overlap,no overlapping storage>>, <<memory-provider-usage.adoc#req-sdk-owned-frame-provider-isolation,block isolation on request>>, <<memory-provider-usage.adoc#req-sdk-owned-frame-provider-isolation-block-release,block isolation on release>>, <<memory-provider-usage.adoc#req-sdk-owned-frame-provider-isolation-region-serve,region isolation on request>> and <<memory-provider-usage.adoc#req-sdk-owned-frame-provider-isolation-region-release,region isolation on release>>).
+--
+
+[horizontal]
+Allocated to:: the Language Library, on a bounded-memory / deterministic-startup path
+Verification:: gate, test (<<case-sp1,SP1>>)
+
+[NOTE]
+====
+*Rationale.*
+Static-memory deployments operate without a runtime heap allocator.
+Placement works on regions handed to the Language Library from static memory, from caller-provided bytes or from a declared startup memory source before the transition.
+General allocation within startup-reserved RAM remains heap activity, and presenting heap-origin bytes through a caller interface does not change their origin; tying heap-origin permission to heap-backed startup configurations preserves the static-only startup path while allowing declared startup backing where selected.
+
+Exclusivity is a property of live ownership, so a region can occupy addresses that an earlier, ended owner used.
+====
+
+[.rule-id]
+~<<req-sdk-memory-placement-checked,[req&#126;sdk-memory-placement-checked&#126;1]>>~
+
+[[req-sdk-memory-placement-checked]]
+[.specitem,oft-sid="req~sdk-memory-placement-checked~1",oft-title="Each startup placement is checked for size when it is made",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary,BoundedMemoryCore"]
+--
+*Where storage comes from.*
+On a bounded-memory / deterministic-startup path, the Language Library *MUST* check the size of each placement when it makes it.
+--
+
+[horizontal]
+Allocated to:: the Language Library, on a bounded-memory / deterministic-startup path
+Verification:: test (<<case-sp2,SP2>>)
+
+[.rule-id]
+~<<req-sdk-memory-placement-alignment-checked,[req&#126;sdk-memory-placement-alignment-checked&#126;1]>>~
+
+[[req-sdk-memory-placement-alignment-checked]]
+[.specitem,oft-sid="req~sdk-memory-placement-alignment-checked~1",oft-title="Each startup placement is checked for alignment when it is made",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary,BoundedMemoryCore"]
+--
+*Where storage comes from.*
+On a bounded-memory / deterministic-startup path, the Language Library *MUST* check the alignment of each placement when it makes it.
+--
+
+[horizontal]
+Allocated to:: the Language Library, on a bounded-memory / deterministic-startup path
+Verification:: test (<<case-sp2,SP2>>)
+
+[[note-zero-length-placement]]
+[NOTE]
+====
+*Zero-length placements.*
+The size and alignment checks neither require nor forbid a zero-length placement, so a Language Library makes one of two choices:
+
+* it refuses every zero-length placement, exposing no object (<<req-sdk-memory-refused-not-exposed,no object is exposed from a refused placement>>); or
+* it accepts a zero-length placement only for a zero-size target, applying every ordinary check to it—size (`0`), alignment, lying within its region and ownership by no other live object—before it becomes reachable.
+
+Verification cases <<case-sp2,SP2>> and <<case-rg2,RG2>> accept either choice.
+====
+
+[.rule-id]
+~<<req-sdk-memory-placement-arithmetic-checked,[req&#126;sdk-memory-placement-arithmetic-checked&#126;2]>>~
+
+[[req-sdk-memory-placement-arithmetic-checked]]
+[.specitem,oft-sid="req~sdk-memory-placement-arithmetic-checked~2",oft-title="Each startup placement is checked for arithmetic overflow when it is made",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary,BoundedMemoryCore"]
+--
+*Where storage comes from.*
+On a bounded-memory / deterministic-startup path, the Language Library *MUST* check, when it makes each placement, the placement's size, offset and end-address calculations for arithmetic overflow, treating any overflow as a failed check that refuses the placement before any object from it becomes reachable (<<req-sdk-memory-refused-not-exposed,no object is exposed from a refused placement>>).
+--
+
+[horizontal]
+Allocated to:: the Language Library, on a bounded-memory / deterministic-startup path
+Verification:: test (<<case-sp2,SP2>>)
+
+[.rule-id]
+~<<req-sdk-memory-minimal-origin,[req&#126;sdk-memory-minimal-origin&#126;1]>>~
+
+[[req-sdk-memory-minimal-origin]]
+[.specitem,oft-sid="req~sdk-memory-minimal-origin~1",oft-title="Static-only startup storage is static or caller-provided non-heap memory",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+*Where storage comes from.*
+In a static-only startup configuration, all storage that the Language Library's runtime path uses (<<req-sdk-memory-static,startup placement>>) *MUST* come only from static or caller-provided non-heap memory: presenting heap-allocated memory as caller-provided memory does not satisfy this restriction.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: gate, review, test (<<case-sp3,SP3>>)
+
+[.rule-id]
+~<<req-sdk-memory-within-region,[req&#126;sdk-memory-within-region&#126;1]>>~
+
+[[req-sdk-memory-within-region]]
+[.specitem,oft-sid="req~sdk-memory-within-region~1",oft-title="Placed storage lies within its region before it is reachable",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+*Checks before an object is reachable.*
+Before placed storage becomes reachable as an object, the Language Library *MUST* have established that it lies within its region.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sp2,SP2>>)
+
+[.rule-id]
+~<<req-sdk-memory-aligned-sized,[req&#126;sdk-memory-aligned-sized&#126;1]>>~
+
+[[req-sdk-memory-aligned-sized]]
+[.specitem,oft-sid="req~sdk-memory-aligned-sized~1",oft-title="Placed storage is aligned for its object before it is reachable",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+*Checks before an object is reachable.*
+Before placed storage becomes reachable as an object, the Language Library *MUST* have established that it is aligned for the object.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sp2,SP2>>)
+
+[.rule-id]
+~<<req-sdk-memory-sized-before-reachable,[req&#126;sdk-memory-sized-before-reachable&#126;1]>>~
+
+[[req-sdk-memory-sized-before-reachable]]
+[.specitem,oft-sid="req~sdk-memory-sized-before-reachable~1",oft-title="Placed storage is sized for its object before it is reachable",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+*Checks before an object is reachable.*
+Before placed storage becomes reachable as an object, the Language Library *MUST* have established that it is sized for the object.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sp2,SP2>>)
+
+[.rule-id]
+~<<req-sdk-memory-unowned,[req&#126;sdk-memory-unowned&#126;1]>>~
+
+[[req-sdk-memory-unowned]]
+[.specitem,oft-sid="req~sdk-memory-unowned~1",oft-title="Placed storage is owned by no other live object before it is reachable",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+*Checks before an object is reachable.*
+Before placed storage becomes reachable as an object, the Language Library *MUST* have established that it is owned by no other live object.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sp2,SP2>>)
+
+[.rule-id]
+~<<req-sdk-memory-refused-not-exposed,[req&#126;sdk-memory-refused-not-exposed&#126;1]>>~
+
+[[req-sdk-memory-refused-not-exposed]]
+[.specitem,oft-sid="req~sdk-memory-refused-not-exposed~1",oft-title="No object is exposed from a refused placement",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+*Checks before an object is reachable.*
+The Language Library *MUST* expose no object from a refused placement.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sp2,SP2>>)
+
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-sp1]]SP1
+| gate, test
+a|
+* *test*
+** On each declared bounded-memory / deterministic-startup path, trace every placement of slots, startup slots, queues, peer and call tables, waker storage, route state and storage provided to other parts. Expect every placement before the transition and none during runtime traffic.
+* *gate*
+** Where the declared path has a static-only startup configuration, build it without a runtime heap allocator and confirm the build succeeds.
+a|
+* <<req-sdk-memory-static,Startup placement>>
+
+| [[case-sp2]]SP2
+| test
+a|
+* *Stimuli:* During initialization, attempt valid placements, a zero-length placement and separate invalid placements: out of bounds, misaligned, with an alignment the region cannot satisfy, with overflowing size arithmetic, and overlapping live storage.
+* *Expected observation:* Valid placements lie within their region, are aligned and sized for the target object and are unowned before becoming reachable. Every invalid placement is refused and exposes no object. For a zero-length placement, record which of the two choices in the <<note-zero-length-placement,zero-length placement note>> the implementation makes: if accepted, require a zero-size target and verify all applicable placement checks (region bounds, alignment, size (0) and non-ownership before reachability); if refused, verify a clean refusal that exposes no object.
+* *Overflow stimuli:* Include, as separate refused placements, a size calculation that overflows (for example, element size times count), an offset-plus-size end address that overflows the address range, and an alignment round-up that overflows; expect each to be refused before any object from it becomes reachable.
+a|
+* <<req-sdk-memory-placement-checked,Each startup placement checked for size>>
+* <<req-sdk-memory-placement-alignment-checked,Each startup placement checked for alignment>>
+* <<req-sdk-memory-placement-arithmetic-checked,Each startup placement checked for arithmetic overflow>>
+* <<req-sdk-memory-within-region,Placed storage lies within its region>>
+* <<req-sdk-memory-aligned-sized,Placed storage is aligned before becoming reachable>>
+* <<req-sdk-memory-sized-before-reachable,Placed storage is sized before becoming reachable>>
+* <<req-sdk-memory-unowned,Placed storage is unowned before becoming reachable>>
+* <<req-sdk-memory-refused-not-exposed,No object is exposed from a refused placement>>
+
+| [[case-sp3]]SP3
+| gate, review, test
+a|
+* *test*
+** Where the Language Library offers a static-only startup configuration, run it over static and caller-provided non-heap memory. Trace region intake and confirm that no heap-backed memory source or heap-backed allocation provider supplies startup storage.
+* *gate*
+** Where the target permits, build that configuration without a runtime heap allocator and confirm the build succeeds.
+* *review*
+** Artifact: startup region intake interfaces and configuration wiring for static-only startup configurations. Accept when only static or caller-provided non-heap startup backing is accepted and heap-allocated bytes presented as caller-provided memory are excluded by the configuration contract.
+a|
+* <<req-sdk-memory-minimal-origin,Static-only storage>>
+|===
+
+[[sec-startup-regions]]
+== Startup regions
+
+The Language Library takes every startup region exclusively and for the full life of the process, partition or firmware instance, checks it and makes it resident (on demand-paged or lazily backed targets) before placing from it, and keeps it without release or silent reclamation in runtime mode.
+In heap-backed startup configurations, heap-origin startup memory comes only from the Language Library's optional heap memory source over the platform allocator or from a declared allocation provider, and is placed from like any other startup region.
+
+[.rule-id]
+~<<req-sdk-memory-region-interface,[req&#126;sdk-memory-region-interface&#126;1]>>~
+
+[[req-sdk-memory-region-interface]]
+[.specitem,oft-sid="req~sdk-memory-region-interface~1",oft-title="A region is taken only through an interface that hands it over exclusively",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* take a region only through an interface whose contract hands it the region exclusively.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: review (<<case-rg1,RG1>>)
+
+[.rule-id]
+~<<req-sdk-memory-region-interface-lifetime,[req&#126;sdk-memory-region-interface-lifetime&#126;1]>>~
+
+[[req-sdk-memory-region-interface-lifetime]]
+[.specitem,oft-sid="req~sdk-memory-region-interface-lifetime~1",oft-title="A region is taken only through an interface that hands it over for the whole lifetime",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* take a region only through an interface whose contract hands it the region for the full life of the process, partition or firmware instance.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: review (<<case-rg1,RG1>>)
+
+[.rule-id]
+~<<req-sdk-memory-region-checked,[req&#126;sdk-memory-region-checked&#126;1]>>~
+
+[[req-sdk-memory-region-checked]]
+[.specitem,oft-sid="req~sdk-memory-region-checked~1",oft-title="Each region is checked before anything is placed from it",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* check each region's intake preconditions—valid non-null base address, contract-admitted size with non-overflowing address range, minimum region alignment and required exclusive whole-lifetime metadata (distinct from per-object placement checks in <<sec-startup-placement,startup placement and its checks>>)—before placing any object from it, refusing any defective region with no placement made from it.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-rg2,RG2>>)
+
+[.rule-id]
+~<<req-sdk-memory-region-resident,[req&#126;sdk-memory-region-resident&#126;1]>>~
+
+[[req-sdk-memory-region-resident]]
+[.specitem,oft-sid="req~sdk-memory-region-resident~1",oft-title="Where the target can make memory non-resident, each region is made resident before anything is placed from it",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Where the target can make memory non-resident (for example, by demand paging or lazy backing), the Language Library *MUST* have each region made resident before it places from it (for example, through the target platform's memory-prefault or page-locking service).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: review (<<case-rg1,RG1>>)
+
+[.rule-id]
+~<<req-sdk-memory-region-kept,[req&#126;sdk-memory-region-kept&#126;1]>>~
+
+[[req-sdk-memory-region-kept]]
+[.specitem,oft-sid="req~sdk-memory-region-kept~1",oft-title="Owned startup regions are never released in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a region is taken under <<req-sdk-memory-region-interface,region interface grants exclusive region ownership>> and <<req-sdk-memory-region-interface-lifetime,region interface grants whole-lifetime region ownership>>, the Language Library owns the region and *MUST NOT* release any of the region in runtime mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: review (<<case-rg3,RG3>>)
+
+[.rule-id]
+~<<req-sdk-memory-region-no-reclaim,[req&#126;sdk-memory-region-no-reclaim&#126;1]>>~
+
+[[req-sdk-memory-region-no-reclaim]]
+[.specitem,oft-sid="req~sdk-memory-region-no-reclaim~1",oft-title="Owned startup regions are never silently reclaimed in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a region is taken under <<req-sdk-memory-region-interface,region interface grants exclusive region ownership>> and <<req-sdk-memory-region-interface-lifetime,region interface grants whole-lifetime region ownership>>, the Language Library owns the region and *MUST NOT* silently reclaim any of the region in runtime mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: review (<<case-rg3,RG3>>)
+
+[.rule-id]
+~<<req-sdk-memory-region-placed-like-other,[req&#126;sdk-memory-region-placed-like-other&#126;1]>>~
+
+[[req-sdk-memory-region-placed-like-other]]
+[.specitem,oft-sid="req~sdk-memory-region-placed-like-other~1",oft-title="Owned startup regions are placed from as from any other region",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a region is taken under <<req-sdk-memory-region-interface,region interface grants exclusive region ownership>> and <<req-sdk-memory-region-interface-lifetime,region interface grants whole-lifetime region ownership>>, the Language Library owns the region and *MUST* place from the region as from any other region.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: review (<<case-rg3,RG3>>)
+
+[.rule-id]
+~<<req-sdk-memory-heap-origin,[req&#126;sdk-memory-heap-origin&#126;1]>>~
+
+[[req-sdk-memory-heap-origin]]
+[.specitem,oft-sid="req~sdk-memory-heap-origin~1",oft-title="Heap-origin startup memory uses only an optional heap memory source or a declared provider",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+*Startup memory from a heap.*
+In a heap-backed startup configuration (and whenever startup memory obtained from a heap is accepted in any configuration), the Language Library *MUST* accept startup memory obtained from a heap only from the optional heap memory source that the Language Library provides over the platform's allocator, or from an allocation provider that the configuration declares (<<memory-providers.adoc#req-sdk-owned-frame-provider-selection,Pluggable-Wire provider selection>> states what each is).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-rg4,RG4>>)
+
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-rg1]]RG1
+| review
+a|
+* *Artifact:* The contract and implementation of every interface through which the Language Library accepts a startup region, together with its residency preparation step.
+* *Accept when:* Every region-intake contract hands the region over exclusively for the full life of the process, partition or firmware instance, and on targets capable of non-resident memory each region is made resident before any placement from it.
+a|
+* <<req-sdk-memory-region-interface,Region interface grants exclusive region ownership>>
+* <<req-sdk-memory-region-interface-lifetime,Region interface grants whole-lifetime region ownership>>
+* <<req-sdk-memory-region-resident,Region made resident where target allows non-residency>>
+
+| [[case-rg2]]RG2
+| test
+a|
+* *Stimuli:* Supply valid regions from static storage and, where the configuration offers them, an optional heap memory source and a declared allocation provider, alongside at least one defective region violating intake preconditions (such as an overflowing address range, null or misaligned base, or invalid region size). On valid regions, also exercise valid placements alongside out-of-bounds, unsatisfiable-alignment and zero-length placements.
+* *Expected observation:* Each region's intake preconditions are checked before placement; the defective region is rejected at intake with zero placements made from it; on valid regions, valid placements succeed identically across origins, invalid placements are refused and expose no object, and either choice in the <<note-zero-length-placement,zero-length placement note>> is allowed for a zero-length placement (requiring a zero-size target and all applicable placement checks—region bounds, alignment, size (0) and non-ownership—if accepted, or exposing no object if refused).
+a|
+* <<req-sdk-memory-region-checked,Each region is checked before any placement>>
+
+| [[case-rg3]]RG3
+| review
+a|
+* *Artifact:* Runtime-mode storage lifecycle and placement paths for owned startup regions.
+* *Accept when:* Owned startup regions are placed from like any other region during initialization and no runtime-mode path releases or silently reclaims any part of an owned startup region.
+a|
+* <<req-sdk-memory-region-kept,Owned startup regions never released at runtime>>
+* <<req-sdk-memory-region-no-reclaim,Owned startup regions never silently reclaimed>>
+* <<req-sdk-memory-region-placed-like-other,Owned startup regions allow ordinary placement>>
+
+| [[case-rg4]]RG4
+| test
+a|
+* *Stimuli:* Where the Language Library offers heap-backed startup configurations, configure one using the optional heap memory source and one using a declared allocation provider, each as available.
+* *Expected observation:* Heap-origin startup memory is accepted only from those declared sources and is placed and checked like a static region.
+a|
+* <<req-sdk-memory-heap-origin,Heap-origin startup memory uses declared source>>
+|===
+
+[[sec-memory-sealing]]
+== Startup-memory sealing
+
+Startup-memory sealing has two distinct boundaries—*sealing begins* and *sealing completes*—rather than halting every write at a single instant (defined normatively in <<req-sdk-memory-sealing-terms,sealing timing definitions>> and detailed in xref:startup-sealing.adoc[startup-memory sealing]).
+Across those two boundaries, zero or more *per-request handling intervals* can run independently for requests already admitted before sealing started.
+
+.Summary: the two sealing boundaries
+[cols="2,5",options="header"]
+|===
+| Sealing boundary | Effect on placements, setups and linked figures
+
+| Sealing begins
+| Memory is recorded as sealed and admission of new requests to memory sources or allocation providers closes. If a Language Library step of a placement or setup observes sealing begun at or before its deciding step, that operation is ordered after sealing start (<<req-sdk-memory-sealing-terms,sealing definitions>>): such a setup is refused before recording, such a placement is refused by name on normal return, and abnormal caller exits follow the interruption rules.
+
+| Sealing completes
+| Linked figures (linked regions, capacity, reserved storage and linked-region bookkeeping) are permanently fixed; no further placement takes effect, no new region is linked, and no new setup is recorded. A placement that already reserved storage before completion stays counted, and late return or late storage initialization afterwards is permitted (xref:startup-sealing.adoc#req-sdk-memory-sealed-prior-placement-may-return[permitted late return], xref:startup-sealing.adoc#req-sdk-memory-sealed-prior-placement-may-init[permitted late initialization]).
+|===
+
+[NOTE]
+====
+*Zero or more per-request handling intervals (not a third sealing phase).*
+Each request still outstanding (in progress) when sealing begins has its own handling interval that can finish before sealing completes, finish after sealing completes, or remain outstanding indefinitely (for example, if a supplier call never returns, per xref:startup-sealing.adoc#case-sip3[SIP3]); when zero requests are outstanding at sealing start, no such spanning interval exists (even if earlier requests finished before sealing began).
+An outstanding request returning memory unlinked at completion is never placed from, stays retained, and can increase the separately reported retained-backing figure without changing the fixed linked figures (xref:startup-sealing.adoc#req-sdk-memory-sealing-retained-figure-stated[retained-backing finality]).
+
+*Post-decision observation control.*
+An already-effective placement whose own Language Library step observes sealing begun only *after* its deciding step is not ordered after sealing start by that observation and remains counted in the fixed linked figures (xref:startup-sealing.adoc#case-sip1[SIP1]).
+====
+
+This section defines the sealing triggers, post-sealing refusals and core sealing terminology; completion ordering, in-progress placements and retained unlinked backing are specified in xref:startup-sealing.adoc[startup-memory sealing], and progress bounds and multi-transport failure survival in xref:startup-capacities.adoc[sealing bounds and storage capacities].
+
+[[sec-sealing-when]]
+=== When startup memory is sealed
+
+A startup memory that one or more setups share—whether static, caller-provided or provisioned before transition from a memory source or declared allocation provider—seals on either of two triggers:
+
+* its last live setup enters runtime mode; or
+* a multi-transport runtime transition is about to return and a setup that the call <<req-sdk-memory-sealing-terms,took>> uses it; this applies whether the call succeeded or failed, since a failed call can leave earlier transports in runtime mode.
+
+Memory used only by later inputs that the call never took keeps its sealing state.
+Once sealed, the memory stays sealed for the life of the process, partition or firmware instance with no unseal operation; later placements are refused with a named error, change nothing and ask neither a memory source nor an allocation provider, and attempts to build new setups on the sealed memory are refused before being recorded as live.
+
+[.rule-id]
+~<<req-sdk-memory-sealed,[req&#126;sdk-memory-sealed&#126;1]>>~
+
+[[req-sdk-memory-sealed]]
+[.specitem,oft-sid="req~sdk-memory-sealed~1",oft-title="Startup memory is sealed when its last live setup enters runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* seal a startup memory—whether backed by static or caller-provided storage or by declared startup backing obtained from a memory source or allocation provider—when the last live setup that uses the startup memory enters runtime mode.
+
+*Precedence with in-progress sealing.*
+<<req-sdk-memory-sealed-no-source-request,Refused sealed placement asks no memory source>> and <<req-sdk-memory-sealed-no-provider-request,refused sealed placement asks no allocation provider>> bind no request that the Language Library admitted before the start of that sealing.
+For a placement that is in progress when sealing starts, the duties of the in-progress and unlinked-memory items listed below take precedence over the ordinary post-sealing "change nothing" duty of <<req-sdk-memory-sealed-placement-refusal-changes-nothing,refused sealed placement changes nothing>>, while the duty of <<req-sdk-memory-sealed-placement-refused,sealed startup memory refuses further placements by name>> to refuse with a named error remains: the refusal can leave one or more regions that the Language Library linked into the memory before sealing completed, and memory that the Language Library retains.
+
+In-progress and unlinked-memory items:
+
+* every requirement listed in <<sec-scope-memory-sealed-in-progress-unlinked,sealed memory in-progress and unlinked items>>
+
+<<req-sdk-memory-sealed-placement-refused,Sealed startup memory refuses further placements by name>>, <<req-sdk-memory-sealed-placement-refusal-changes-nothing,refused sealed placement changes nothing>> and <<req-sdk-memory-sealed-setup-refused,sealed startup memory refuses new setups>> bind an operation that is not ordered after the start of that sealing only once the sealing has completed.
+Where run-time refusal backstops apply to sealed startup memory, the sealing duties in <<req-sdk-memory-sealed-placement-refused,sealed startup memory refuses further placements by name>>, <<req-sdk-memory-sealed-placement-refusal-changes-nothing,refused sealed placement changes nothing>> and <<req-sdk-memory-sealing-terms,definitions and per-operation scope for startup-memory sealing>> govern.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sw1,SW1>>)
+
+[.rule-id]
+~<<req-sdk-memory-sealed-on-enter-runtime-all-success,[req&#126;sdk-memory-sealed-on-enter-runtime-all-success&#126;1]>>~
+
+[[req-sdk-memory-sealed-on-enter-runtime-all-success]]
+[.specitem,oft-sid="req~sdk-memory-sealed-on-enter-runtime-all-success~1",oft-title="Startup memory is sealed when the multi-transport runtime transition returns after succeeding",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+For each startup memory used by a setup taken by the multi-transport runtime transition (<<req-sdk-memory-sealing-terms,sealing definitions>>)—whether backed by static or caller-provided storage or by startup backing obtained from a memory source or declared allocation provider—the Language Library *MUST* seal that startup memory (completing before the call returns per xref:startup-sealing.adoc#req-sdk-memory-sealing-completes-before-enter-all-returns[sealing completes before multi-transport transition returns]) when the multi-transport runtime transition succeeds.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sw1,SW1>>)
+
+[.rule-id]
+~<<req-sdk-memory-sealed-on-enter-runtime-all-failure,[req&#126;sdk-memory-sealed-on-enter-runtime-all-failure&#126;1]>>~
+
+[[req-sdk-memory-sealed-on-enter-runtime-all-failure]]
+[.specitem,oft-sid="req~sdk-memory-sealed-on-enter-runtime-all-failure~1",oft-title="Startup memory is sealed when the multi-transport runtime transition returns after failing",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+For each startup memory used by a setup taken by the multi-transport runtime transition (<<req-sdk-memory-sealing-terms,sealing definitions>>)—whether backed by static or caller-provided storage or by startup backing obtained from a memory source or declared allocation provider—the Language Library *MUST* seal that startup memory (completing before the call returns per xref:startup-sealing.adoc#req-sdk-memory-sealing-completes-before-enter-all-returns[sealing completes before multi-transport transition returns]) when the multi-transport runtime transition fails (leaving any startup memory used solely by an unconsumed later input untouched by that call).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sw1,SW1>>)
+
+[.rule-id]
+~<<req-sdk-memory-sealed-placement-refused,[req&#126;sdk-memory-sealed-placement-refused&#126;1]>>~
+
+[[req-sdk-memory-sealed-placement-refused]]
+[.specitem,oft-sid="req~sdk-memory-sealed-placement-refused~1",oft-title="Sealed startup memory refuses further placements by name",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a startup memory is sealed, the Language Library *MUST* refuse every further placement from it with a named error.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, heap-window, review (<<case-sw2,SW2>>)
+
+[.rule-id]
+~<<req-sdk-memory-sealed-placement-refusal-changes-nothing,[req&#126;sdk-memory-sealed-placement-refusal-changes-nothing&#126;1]>>~
+
+[[req-sdk-memory-sealed-placement-refusal-changes-nothing]]
+[.specitem,oft-sid="req~sdk-memory-sealed-placement-refusal-changes-nothing~1",oft-title="A refused further placement on sealed startup memory changes nothing",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a startup memory is sealed, when the Language Library refuses a further placement from it, the Language Library *MUST* change nothing.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-sw3,SW3>>)
+
+[.rule-id]
+~<<req-sdk-memory-sealed-no-source-request,[req&#126;sdk-memory-sealed-no-source-request&#126;1]>>~
+
+[[req-sdk-memory-sealed-no-source-request]]
+[.specitem,oft-sid="req~sdk-memory-sealed-no-source-request~1",oft-title="Refused placement on sealed memory asks no memory source",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a startup memory is sealed, the Language Library *MUST NOT* ask a memory source for memory when the Language Library refuses a placement from that startup memory.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, heap-window (<<case-sw4,SW4>>)
+
+[.rule-id]
+~<<req-sdk-memory-sealed-no-provider-request,[req&#126;sdk-memory-sealed-no-provider-request&#126;1]>>~
+
+[[req-sdk-memory-sealed-no-provider-request]]
+[.specitem,oft-sid="req~sdk-memory-sealed-no-provider-request~1",oft-title="Refused placement on sealed memory asks no allocation provider",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a startup memory is sealed, the Language Library *MUST NOT* ask an allocation provider for memory when the Language Library refuses a placement from that startup memory.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, heap-window (<<case-sw4,SW4>>)
+
+[.rule-id]
+~<<req-sdk-memory-sealed-setup-refused,[req&#126;sdk-memory-sealed-setup-refused&#126;2]>>~
+
+[[req-sdk-memory-sealed-setup-refused]]
+[.specitem,oft-sid="req~sdk-memory-sealed-setup-refused~2",oft-title="Sealed startup memory refuses attempts to build new setups before recording them as live",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a startup memory is sealed for the construction operation (<<req-sdk-memory-sealing-terms,sealing definitions>>), the Language Library *MUST* refuse an attempt to build a setup on it before recording the setup as live, returning a named construction error (xref:startup-sealing.adoc#req-sdk-memory-sealing-late-setup-refused[late-setup refusal]; every recorded setup is ordered before completion under xref:startup-sealing.adoc#req-sdk-memory-sealing-setups-ordered[setup recording order]).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sw5,SW5>>)
+
+[.rule-id]
+~<<req-sdk-memory-sealed-permanent,[req&#126;sdk-memory-sealed-permanent&#126;1]>>~
+
+[[req-sdk-memory-sealed-permanent]]
+[.specitem,oft-sid="req~sdk-memory-sealed-permanent~1",oft-title="Sealed startup memory remains permanently sealed for the instance",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* keep a sealed startup memory sealed until the process, partition or firmware instance ends, so a later initialization in that instance needs startup memory that is not sealed.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sw6,SW6>>)
+
+[.rule-id]
+~<<req-sdk-memory-sealed-no-unseal-operation,[req&#126;sdk-memory-sealed-no-unseal-operation&#126;1]>>~
+
+[[req-sdk-memory-sealed-no-unseal-operation]]
+[.specitem,oft-sid="req~sdk-memory-sealed-no-unseal-operation~1",oft-title="The Language Library provides no operation returning sealed startup memory to unsealed state",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST NOT* provide any operation that returns a sealed startup memory to unsealed state.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sw6,SW6>>)
+
+[[sec-sealing-definitions]]
+==== Sealing timing definitions and per-operation scope
+
+[.rule-id]
+~<<req-sdk-memory-sealing-terms,[req&#126;sdk-memory-sealing-terms&#126;3]>>~
+
+[[req-sdk-memory-sealing-terms]]
+[.specitem,oft-sid="req~sdk-memory-sealing-terms~3",oft-title="Definitions and per-operation scope for startup-memory sealing",oft-needs="uman",oft-tags="FrameLanguageLibrary"]
+--
+These definitions establish the timing, ordering and per-operation scope terms shared across the startup-memory sealing requirements (definition-bearing `req~` item; states no standalone duty, and binds every sealing requirement that relies on these terms).
+
+Sealing a startup memory begins when the Language Library first records the memory as sealed, and completes when the Language Library has fixed the memory's linked figures, which are four separate figures: the regions linked into it, their capacity, the storage reserved in them by placements that took effect, and the Language Library's own bookkeeping in those regions.
+Region inventory and capacity are reported separately. The used-byte subtotal is the storage reserved by effective placements plus the Language Library's disjoint bookkeeping bytes. A placement later refused reserves nothing. Bookkeeping in an earlier region linked for that placement remains in the bookkeeping figure.
+The Language Library links a region into a startup memory when it makes the region part of the memory, so that a placement from the memory can reserve storage in it.
+A placement takes effect when the Language Library reserves its storage in the memory.
+A setup is built on a startup memory when the Language Library records it as a live setup that uses the memory.
+A setup is taken by the multi-transport runtime transition when the call obtains it from its input.
+A placement is in progress from the call that begins it until that call returns or ends without returning, and a placement in progress when sealing begins is in progress at sealing.
+A request to a memory source or an allocation provider is admitted when the Language Library decides to make it.
+An admitted request is in progress from its admission until the Language Library has finished handling it: the request returned no memory, the Language Library has linked the memory that the request returned into the startup memory, the Language Library has retained that memory as <<startup-sealing.adoc#req-sdk-memory-sealing-unlinked-retained,Unlinked outstanding-request memory is retained>> states, the Language Library has refused the placement and reported that memory with the refusal, or the placement that made the request has ended without returning normally.
+The Language Library has finished handling a request once it has taken the step that decides which of these applies and has counted, in the retained backing that it reports under <<startup-sealing.adoc#req-sdk-memory-sealing-unlinked-reported-retained,unlinked outstanding-request memory is reported as retained backing>>, any memory from the request that it retains.
+For a request outstanding at sealing, memory reported with a refusal is memory retained as <<startup-sealing.adoc#req-sdk-memory-sealing-unlinked-retained,Unlinked outstanding-request memory is retained>> states.
+A request in progress when sealing begins is outstanding at sealing, whether its call has not begun, is running, or has returned.
+Under a configuration's memory model, which is the rules of its language and platform for concurrent access, one event is ordered after another, and the other is ordered before it, where those rules guarantee that the other's effect is visible at it, including through a later write to the same state; two events with no such guarantee in either direction are not ordered.
+The deciding step of a placement is the step at which the Language Library decides whether it takes effect, and the deciding step of a setup is the step at which the Language Library decides whether to record it as built on the memory.
+For ordering against the start of sealing, the event of a placement or of a setup is the start of the call that begins it, and a placement or a setup in which a step of the Language Library, at or before its deciding step, finds that sealing has begun is ordered after that start, whether or not those rules guaranteed that the step would find it.
+A step of the Language Library finds that sealing has begun where, in performing that placement or that setup, it reads or updates state showing that sealing has begun; a step of another operation of the Language Library that caller code calls during that placement or that setup is no such step for it, and what caller code that a placement or a setup runs learns of the sealing does not count.
+For ordering against the completion of sealing, the event of a placement or of a setup is its deciding step.
+The event of a report is the step at which the Language Library obtains its figures.
+
+In <<req-sdk-memory-sealed-placement-refused,sealed startup memory refuses further placements by name>> and <<req-sdk-memory-sealed-placement-refusal-changes-nothing,refused sealed placement changes nothing>> and <<req-sdk-memory-sealed-setup-refused,sealed startup memory refuses new setups>>, a startup memory is sealed for an operation once its sealing has completed, and before that once the operation is ordered after the start of its sealing.
+<<req-sdk-memory-sealed-no-source-request,Refused sealed placement asks no memory source>> and <<req-sdk-memory-sealed-no-provider-request,refused sealed placement asks no allocation provider>> govern every request that the Language Library would admit once sealing has begun, of which <<startup-sealing.adoc#req-sdk-memory-sealing-admissions-ordered,placement request admissions are ordered before sealing begins>> lets the Language Library admit none; the items listed below state what holds for a request that the Language Library admitted before sealing began and for the placement that made it.
+
+Items on requests admitted before sealing began:
+
+* every requirement listed in <<sec-scope-memory-sealing-prior-requests,requests admitted before sealing began>>
+--
+
+[horizontal]
+Allocated to:: the Language Library (definitions and per-operation scope binding the sealing requirements; definition-bearing `req~` item with no standalone duty)
+Verification:: review (<<case-sw7,SW7>>)
+
+*Rationale.*
+Sealing cannot wait for caller code without risking an unbounded wait or a deadlock.
+So the Language Library closes admission when sealing begins: the requests outstanding at that point are a fixed group, and no later request joins it.
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-sw1]]SW1
+| test, review
+a|
+* *test*
+** Transition the last live setup using a startup memory (across static, caller-provided, and shared startup memory backed by a memory source or declared allocation provider) and run both succeeding and failing multi-transport runtime transitions; expect every startup memory used by a taken setup to be sealed before each return. Where a failing multi-transport transition stops before consuming a later input that uses a separate startup memory, verify that unconsumed input's startup memory is not sealed by that call.
+* *review*
+** Artifact: sealing trigger paths for static, caller-provided and admitted startup-provisioning backing. Accept when every last-setup entry and every multi-transport runtime transition exit (success or failure) invokes sealing for every startup memory used by a taken setup before return.
+a|
+* <<req-sdk-memory-sealed,Startup memory seals when last setup transitions>>
+* <<req-sdk-memory-sealed-on-enter-runtime-all-success,Startup memory seals when multi-transport transition succeeds>>
+* <<req-sdk-memory-sealed-on-enter-runtime-all-failure,Startup memory seals when multi-transport transition fails>>
+
+| [[case-sw2]]SW2
+| test, heap-window, review
+a|
+* *test*
+** Attempt a further placement on a sealed startup memory and check the named refusal error separately from state stability: either quiesce any earlier unrelated outstanding-request handling before taking the pre-attempt snapshot (since an earlier pre-sealing request can still increase separate retained backing until finality, while fixed linked figures never change after completion) or attribute mutations strictly to the refused placement attempt (as in <<case-sw3,SW3>>). Expect refusal with a named error and zero mutations caused by the attempted placement.
+* *heap-window*
+** Record a heap window across a placement begun after sealing completed; expect zero heap use on refusal.
+* *review*
+** Artifact: placement-start and sealing-start ordering under the configuration's memory model. Accept when every placement ordered after sealing start (including any whose own Language Library step at or before its deciding step observes sealing begun, excluding caller-code or unrelated-operation observations) is routed to named refusal.
+a|
+* <<req-sdk-memory-sealed-placement-refused,Sealed startup memory refuses further placements by name>>
+
+| [[case-sw3]]SW3
+| test
+a|
+* *Stimulus and expected observation:* Either quiesce any unrelated outstanding-request handling first (so no separate retained-backing update from an earlier request lands during the interval) and snapshot the sealed startup memory, its linked figures and retained-backing state before attempting a further placement, or instrument writes attributable to the refused placement itself (as in xref:startup-capacities.adoc#case-sn8[SN8]). Expect the placement to be refused with a named error and zero state mutations attributable to it (every linked figure unchanged, and—when quiesced—every recorded field matching the pre-attempt baseline).
+a|
+* <<req-sdk-memory-sealed-placement-refusal-changes-nothing,Refused sealed placement changes nothing>>
+
+| [[case-sw4]]SW4
+| test, heap-window
+a|
+* *test*
+** Trace admissions by placement: instrument the Language Library's admission step (<<req-sdk-memory-sealing-terms,admitted>>) so that every admitted request to a memory source or an allocation provider is recorded with the identity of the placement that made it, and attach memory source and allocation provider test doubles that record each call together with that placement identity.
+** Before sealing, either quiesce every earlier admitted request (let its handling finish) or attribute each such request, its supplier calls and its heap use to the placement that made it, as <<startup-sealing.adoc#case-so5,SO5>> does; a raw count of supplier calls is not evidence of an admission.
+** Seal the startup memory and attempt further placements; expect zero admissions recorded for any placement begun after sealing began.
+** *Delayed-call control:* Admit a request before sealing begins whose supplier call is held until after sealing completes (schedule (c), begins after completion, of the unlinked-return timing matrix shared by <<startup-sealing.adoc#case-su1,SU1>>–<<startup-sealing.adoc#case-su3,SU3>>); expect that late supplier call to be attributed to the pre-sealing placement that made the request and not counted as an admission after sealing.
+* *heap-window*
+** Record a heap window across a placement begun after sealing completed; expect zero heap use and zero supplier calls attributed to that placement, with any call or heap use for a request admitted before sealing attributed apart to the placement that made it.
+a|
+* <<req-sdk-memory-sealed-no-source-request,Refused sealed placement asks no memory source>>
+* <<req-sdk-memory-sealed-no-provider-request,Refused sealed placement asks no allocation provider>>
+
+| [[case-sw5]]SW5
+| test, review
+a|
+* *test*
+** Attempt to build a new setup on a startup memory after sealing has completed; expect refusal at construction with a named error and no new setup recorded.
+* *review*
+** Artifact: setup-start and sealing-start ordering under the configuration's memory model. Accept when every setup ordered after sealing start (including any whose Language Library step at or before its deciding step observes sealing begun) is refused without recording.
+a|
+* <<req-sdk-memory-sealed-setup-refused,Sealed startup memory refuses new setups>>
+
+| [[case-sw6]]SW6
+| test, review
+a|
+* *test*
+** Seal a startup memory, then run runtime traffic, a further placement attempt and a new setup attempt on it. Expect each placement and setup attempt refused by name and the memory still reported sealed. A later initialization in the same instance succeeds only on a separate unsealed startup memory.
+* *review*
+** Artifact: startup-memory state transitions and public API surface for static, caller-provided and admitted startup-provisioning backing. Accept when sealed state persists until the process, partition or firmware instance ends and no operation can return a sealed memory to unsealed state.
+a|
+* <<req-sdk-memory-sealed-permanent,Sealed startup memory stays permanently sealed>>
+* <<req-sdk-memory-sealed-no-unseal-operation,No operation unseals sealed startup memory>>
+
+| [[case-sw7]]SW7
+| review
+a|
+* *Artifact:* The Language Library's sealing implementation and configuration documentation.
+* *Accept when:* Sealing start and completion events, deciding steps, memory-model ordering definitions, and per-operation sealing scope match the definitions consistently across every sealing requirement.
+a|
+* <<req-sdk-memory-sealing-terms,Definitions and per-operation scope for startup-memory sealing>>
+|===
+
+== Governed requirement scopes for startup-memory sealing
+
+[[sec-scope-memory-sealed-in-progress-unlinked]]
+=== Sealed memory in-progress and unlinked items
+
+The table below lists the in-progress placement and unlinked-memory requirements that take precedence over the ordinary post-sealing "change nothing" duty when a placement is already in progress as sealing starts.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Normally returning in-progress placements
+| xref:startup-sealing.adoc#req-sdk-memory-sealing-in-progress-outcome[in-progress placement outcome] through xref:startup-sealing.adoc#req-sdk-memory-sealing-found-refused[sealing seen requires refusal] in xref:startup-sealing.adoc#sec-scope-sdk-memory-sealing-in-progress[Normally returning in-progress placements] (excluding xref:startup-sealing.adoc#req-sdk-memory-sealing-other-may-take-effect[unaware placement taking effect]).
+
+| Unlinked outstanding-request memory
+| xref:startup-sealing.adoc#req-sdk-memory-sealing-unlinked-not-placed[unlinked memory never placed from] through xref:startup-sealing.adoc#req-sdk-memory-sealing-unlinked-reported-apart[unlinked memory reported apart] in xref:startup-sealing.adoc#sec-sealing-unlinked[unlinked and retained memory] (excluding retained-backing finality, cap and report-ordering requirements from xref:startup-sealing.adoc#req-sdk-memory-sealing-retained-figure-stated[retained-backing finality] onward).
+|===
+
+[[sec-scope-memory-sealing-prior-requests]]
+=== Requests admitted before sealing began
+
+The table below lists the completion, in-progress placement, unlinked-memory retention and non-waiting sealing requirements governing requests admitted before sealing began and the placements that made them.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Late outstanding-request disclosure
+| xref:startup-sealing.adoc#req-sdk-memory-sealing-late-requests-stated[late outstanding requests disclosed] in xref:startup-sealing.adoc#sec-sealing-completion[sealing completion and ordering].
+
+| Completed-sealing freeze and pre-completion placements
+| xref:startup-sealing.adoc#req-sdk-memory-sealed-frozen[completed sealing stops new placements] through xref:startup-sealing.adoc#req-sdk-memory-sealed-prior-placement-may-init[prior placement late initialization] in xref:startup-sealing.adoc#sec-sealing-completion[sealing completion and ordering].
+
+| In-progress placements, unlinked retention and retained-backing reporting
+| Every requirement in xref:startup-sealing.adoc#sec-sealing-in-progress[placements in progress at sealing], plus xref:startup-sealing.adoc#req-sdk-memory-sealing-unlinked-not-placed[unlinked memory never placed from] through xref:startup-sealing.adoc#req-sdk-memory-sealing-retained-cap-stated[retained-backing cap stated], xref:startup-sealing.adoc#req-sdk-memory-sealing-retained-included[handled requests in retained report] and xref:startup-sealing.adoc#req-sdk-memory-sealing-retained-final-given[final retained figure after observations] in xref:startup-sealing.adoc#sec-sealing-unlinked[unlinked and retained memory] (excluding xref:startup-sealing.adoc#req-sdk-memory-sealing-fixed-figures-reported[fixed figures reported]).
+
+| Non-waiting sealing progress
+| xref:startup-capacities.adoc#req-sdk-memory-sealing-no-wait[sealing never waits on operations] through xref:startup-capacities.adoc#req-sdk-memory-sealing-no-caller-progress-dependence[sealing ignores caller code progress] in xref:startup-capacities.adoc#sec-sealing-no-wait[sealing never waits].
+|===

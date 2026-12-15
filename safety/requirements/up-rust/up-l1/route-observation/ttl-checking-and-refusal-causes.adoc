@@ -1,0 +1,682 @@
+= uP-L1 route observation, deadlines and TTL: TTL checks, refusal causes and counting scope
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+This page specifies where TTL checks run after metadata admission, how immediate time-based refusals are attributed and ordered against frame-owner relinquishment, and how bindings declare bidirectional mappings to middleware-native lifetimes.
+After applicable physical and metadata admission (xref:servicing-period-and-ttl-admission.adoc#sec-ro-ttl-admission-order[metadata-before-TTL admission order], which cuts off metadata-refused frames before any TTL check—including check 1's metadata decode on an invoking binding, distinct from payload decode), applicable time checks run at <<sec-ro-ttl-check-points,route arrival, queue take, and before forwarding>> (before queue admission on push).
+For every immediate time-based refusal, <<sec-ro-ttl-refusal,one cause per TTL refusal>> orders a single refusal decision and a single cause count before the refusing path's first relinquishment of the held frame owner (with deferred physical completion restoring charge separately), and <<sec-ro-ttl-external-mapping,external TTL mappings>> keep `ttl = 0` separate from immediate-expiry middleware values.
+Part of xref:README.adoc[uP-L1 route observation, deadlines and TTL].
+
+== Deadlines and TTL across bindings
+
+[[sec-ro-ttl-check-points]]
+=== Where TTL is checked
+
+After applicable physical, metadata, tenure-tie and declared-source admission checks pass, TTL checks run at each applicable checkpoint: route arrival (before queue admission on push), queue take, and—on forwarding routes—before forwarding.
+At route arrival and at queue take they form a strict gate ahead of the payload checks made there; before forwarding, the pre-forwarding check decides whether the frame may be submitted to egress, and the pre-payload items state no ordering against payload checks there.
+Metadata admission, including the selected wire's metadata decode on an invoking binding (xref:../bindings/storage/metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-decodes[check 1]), has already run before the gate.
+On a push binding, the route-arrival TTL check happens *before* queue admission: a frame refused there never enters the queue and therefore records no deadline arrival under <<deadlines-and-suspension.adoc#req-ssr-qos-deadline,deadline arrival rules>>, whereas a frame admitted to the queue *is* recorded as an arrival even if it is later refused as expired at queue take.
+
+.TTL check points and pre-payload ordering
+[cols="2,4,3",options="header"]
+|===
+| Check point | Ordering & isolation rule | Governing rules
+
+| Route TTL check at arrival (before queue admission on push)
+| Runs after metadata admission and before queue admission on push (frames refused here record no deadline arrival) and before wire payload decoding: positive-TTL expiry and unreadable-clock checks, plus zero-TTL RPC rejection at server arrival only (non-RPC `ttl = 0` frames do not expire and need no clock read); an expired frame's payload is never decoded and changes no wire state
+| <<req-ssr-qos-ttl-checked-at-arrival,Arrival check>>, <<req-ssr-qos-ttl-expired-arrival-not-decoded,payload never decoded>>, <<req-ssr-qos-ttl-expired-arrival-no-wire-state,no wire state change>>, <<deadlines-and-suspension.adoc#req-ssr-qos-deadline,deadline arrival boundary>>
+
+| Queue take
+| Expiry tested again when queued frames are taken (preserving the earlier deadline arrival even if refused here): a positive-TTL frame reads the clock (and is refused under the unreadable-clock cause if unreadable); a non-RPC `ttl = 0` frame is not expired and needs no clock read; the zero-TTL RPC check does not run at take; metadata admission is not repeated
+| <<req-ssr-qos-ttl-checked-at-take,Take check>>, <<servicing-period-and-ttl-admission.adoc#req-ssr-qos-ttl-queued-expiry-refused-as-expired,queued expiry>>
+
+| Forwarding (forwarding routes only)
+| Expiry and unreadable-clock checks run again before forwarding a taken frame (including each retry and pre-commit decision): positive-TTL expiry wins pre-commit and prevents egress, an unreadable clock is its own refusal (never expiry), a returned-success submit stays committed, and a Streamer or primitive refusal is never counted twice; the zero-TTL RPC check does not run here
+| <<ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-not-forwarded,Not forwarded>>, <<ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-expired-counted,counted as expired>>, <<ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-clock-refused,unreadable clock refused>>, <<loss-counting-and-reports.adoc#req-ssr-loss-no-double-count,no double count>>
+
+| Pre-payload precedence (route arrival and queue take only)
+| At route arrival and at queue take, where the check applies there, expiry and unreadable-clock checks precede any payload check at that point, and the zero-TTL RPC check precedes them at server route arrival only (wire encoding comparison—distinct from earlier metadata encoding-presence checks—E2E header presence, and value-requiring operation presence)
+| <<req-ssr-qos-ttl-before-payload-checks,Expiry first>>, <<req-ssr-qos-ttl-zero-before-payload-checks,zero-TTL RPC first>>, <<req-ssr-qos-clock-before-payload-checks,clock check first>>
+
+| Pre-forwarding check (forwarding routes only)
+| The forwarder's own expiry and unreadable-clock check decides before each submission to egress (including each retry), so an expired frame is never submitted; the pre-payload items above do not extend to this checkpoint. Any per-frame payload-related check that a forwarder or the Language Library's forwarding primitives make there (for example payload size) is ordered by the Streamer's selection rules, not by these items, and each refused frame is still counted once under its one selected cause
+| <<ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-not-forwarded,Not forwarded>>, xref:../../../../../up-l2/streamer/per-frame-checks-and-filters.adoc#sec-streamer-expiry-window[Streamer expiry window], xref:../../../../../up-l2/streamer/per-frame-checks-and-filters.adoc#sec-multiple-failure-selection[Streamer selection rules]
+|===
+
+[NOTE]
+====
+*Worked example — delayed egress on a forwarding route and distinct role thresholds.*
+Suppose a positive-TTL frame passes metadata admission and arrives fresh (`t_current ≤ t_id + ttl`) on a forwarding route, enters the queue (recording a deadline arrival), and is still fresh when taken from the queue.
+Before the forwarder submits the frame to egress (or before a retry submission), egress is delayed so that wall time crosses expiry:
+
+* *Pre-forward refusal:* The pre-forwarding check runs before submission, sees the frame is expired, refuses it without forwarding (`0` frames transmitted to egress), and records exactly one expired count (never counting a Streamer or primitive refusal twice).
+* *Returned-success submit:* By contrast, if a submission already returned success before expiry was observed, that submit stays committed and is not reopened.
+* *Distinct role predicates:* The element's generic dispatcher uses the strict whole-millisecond comparison (`t_current ≤ t_id + ttl` unexpired; expired at `t_current ≥ t_id + rounded_ttl + 1 ms`), whereas the Streamer's separate whole-wall-ms forwarding rule (xref:../../../../../up-l2/streamer/per-frame-checks-and-filters.adoc#sec-streamer-expiry-window[Streamer expiry window]: no expiry at elapsed `E ≤ TTL`, optional expiry at `E = TTL + 1`, mandatory expiry at `E ≥ TTL + 2`) applies only to that Streamer role and is never applied to the generic dispatcher's strict comparison.
+* *Walk-through at `TTL + 1`:* Take a frame with `ttl = 100 ms` and a readable whole-millisecond wall clock at elapsed `E = 101 ms` from `t_id`. The Streamer's window permits the Streamer either to refuse it as expired or to forward it; that permission governs the Streamer's own decision only. If the Streamer forwards through an element forwarding primitive, the element's own pre-forwarding check is independent and applies its strict comparison: `101 ms ≥ 100 ms + 1 ms`, so the element refuses the frame as expired, transmits nothing to egress and counts it once (<<ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-not-forwarded,forwarder does not forward an expired frame>>, <<ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-always-after,always refused after rounded TTL elapses>>). If the Streamer refuses it first, the Streamer's refusal is the one count and the element counts nothing more. At `E = 100 ms` neither check classifies the frame as expired. At `E = 102 ms` both predicates classify it as expired, and the first refusal ends processing with one count.
+====
+
+[.rule-id]
+~<<req-ssr-qos-ttl-checked-at-arrival,[req&#126;ssr-qos-ttl-checked-at-arrival&#126;1]>>~
+
+[[req-ssr-qos-ttl-checked-at-arrival]]
+[.specitem,oft-sid="req~ssr-qos-ttl-checked-at-arrival~1",oft-title="Expiry is checked when a frame reaches its route, before its payload is decoded",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+The element *MUST* check expiry when a frame reaches its route, before its wire decodes its payload.
+The selected wire's earlier decode of the frame's metadata on an invoking binding (xref:../bindings/storage/metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-decodes[selected wire decodes metadata in stated format]) belongs to metadata admission, which precedes this check.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro79,RO79>>)
+
+*Rationale.*
+Expiry is judged at the element's checks: when a frame reaches its route (before queue admission on push), when it is taken, and—on forwarding routes—before forwarding.
+TTL decides which frames those checks accept.
+It does not bound when a descheduled reader next takes a frame, or when an application reacts to one it has taken, which is a timing claim of a supported configuration (xref:../runtime/bounded-work-and-waits.adoc#req-ssr-bound-wait[every bounded wait has a logical deadline], xref:../runtime/bounded-work-and-waits.adoc#req-ssr-bound-wait-nonwaiting-acq[covered non-waiting acquisitions never wait], xref:../runtime/bounded-work-and-waits.adoc#req-ssr-bound-wait-nonwaiting-rel-pending[wait-prone non-waiting release becomes pending cleanup], xref:../runtime/bounded-work-and-waits.adoc#req-ssr-bound-wait-domain-no-deadline-change[allocation-domain wait changes no logical deadline], xref:../runtime/bounded-work-and-waits.adoc#req-ssr-bound-wait-domain-outcome-by-deadline[allocation-domain wait leaves deadline rules unchanged], xref:../runtime/bounded-work-and-waits.adoc#req-ssr-bound-wait-no-worker-loop-unbounded[worker loops never wait without a deadline], xref:../runtime/bounded-work-and-waits.adoc#req-ssr-clock-failure-no-second-count[clock-failure RPC expiry adds no second refusal count] and xref:../runtime/bounded-work-and-waits.adoc#req-ssr-clock-failure-no-frame-refusal[clock-failure RPC expiry adds no frame refusal]).
+
+A check of a TTL reads only the frame's attributes, so it comes before any look at the payload, and the first check that refuses a frame names the cause of its one count.
+The admission of a frame's metadata decides whether the frame is well formed and whose it is, so it comes first, once, before the frame reaches its route; the TTL checks then run on an admitted frame at each of their applicable points (route arrival, queue take, and—on forwarding routes—before forwarding).
+
+[.rule-id]
+~<<req-ssr-qos-ttl-expired-arrival-not-decoded,[req&#126;ssr-qos-ttl-expired-arrival-not-decoded&#126;1]>>~
+
+[[req-ssr-qos-ttl-expired-arrival-not-decoded]]
+[.specitem,oft-sid="req~ssr-qos-ttl-expired-arrival-not-decoded~1",oft-title="The payload of an expired frame is never decoded",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+The element *MUST NOT* decode the payload of an expired frame (expiry is checked when a frame reaches its route under <<req-ssr-qos-ttl-checked-at-arrival,expiry is checked on arrival before payload decoding>>).
+The metadata decode of check 1 of an invoking binding's admission has already run and is not such a decode; the separate prohibition on changing wire state (<<req-ssr-qos-ttl-expired-arrival-no-wire-state,an expired frame changes no wire state>>) still applies.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro79,RO79>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-expired-arrival-no-wire-state,[req&#126;ssr-qos-ttl-expired-arrival-no-wire-state&#126;1]>>~
+
+[[req-ssr-qos-ttl-expired-arrival-no-wire-state]]
+[.specitem,oft-sid="req~ssr-qos-ttl-expired-arrival-no-wire-state~1",oft-title="An expired frame changes no wire state",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+The element *MUST NOT* allow an expired frame to change any wire state (expiry is checked when a frame reaches its route under <<req-ssr-qos-ttl-checked-at-arrival,expiry is checked on arrival before payload decoding>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro79,RO79>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-checked-at-take,[req&#126;ssr-qos-ttl-checked-at-take&#126;1]>>~
+
+[[req-ssr-qos-ttl-checked-at-take]]
+[.specitem,oft-sid="req~ssr-qos-ttl-checked-at-take~1",oft-title="Expiry is checked again when a frame is taken",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+The element *MUST* check expiry when a frame is taken.
+For a frame whose TTL is 0 the check finds that it does not expire and needs no clock read; only a positive TTL is judged against the clock (<<ttl-judgement-and-rounding.adoc#req-ssr-qos-ttl-zero-no-clock,zero-TTL frames are not refused for unreadable clocks>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro80,RO80>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-before-payload-checks,[req&#126;ssr-qos-ttl-before-payload-checks&#126;1]>>~
+
+[[req-ssr-qos-ttl-before-payload-checks]]
+[.specitem,oft-sid="req~ssr-qos-ttl-before-payload-checks~1",oft-title="The expiry check comes before any payload check",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+When a frame reaches its route, and again when it is taken, where the check of its expiry applies then, the element *MUST* order that expiry check before any check that it makes of the frame's payload at that point: of its encoding, of whether it carries an E2E header, or of whether a typed operation that requires a value has one (the encoding and E2E refusal requirements below).
+
+* <<sec-scope-ssr-encoding-mismatch-and-missing,Wire encoding mismatch and missing-payload refusals>>
+
+* xref:../wires/e2e/native-protection-and-sets.adoc#sec-scope-ssr-e2e-unprotected-frame-refusal[Unprotected E2E frame refusals]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro81,RO81>>)
+
+*Rationale.*
+Checking TTL attributes before inspecting the payload lets the first refusing check name the frame's single refusal cause without touching payload state (<<req-ssr-qos-ttl-checked-at-arrival,arrival-check rationale>>).
+
+[.rule-id]
+~<<req-ssr-qos-ttl-zero-before-payload-checks,[req&#126;ssr-qos-ttl-zero-before-payload-checks&#126;1]>>~
+
+[[req-ssr-qos-ttl-zero-before-payload-checks]]
+[.specitem,oft-sid="req~ssr-qos-ttl-zero-before-payload-checks~1",oft-title="The RPC request TTL-of-0 check comes before any payload check",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+When a request reaches its route at an RPC server, the one point at which the check of an RPC request's TTL of 0 applies, the element *MUST* order that TTL-of-0 check before any check that it makes of the frame's payload at that point: of its encoding, of whether it carries an E2E header, or of whether a typed operation that requires a value has one (the encoding and E2E refusal requirements below).
+
+* <<sec-scope-ssr-encoding-mismatch-and-missing,Wire encoding mismatch and missing-payload refusals>>
+
+* xref:../wires/e2e/native-protection-and-sets.adoc#sec-scope-ssr-e2e-unprotected-frame-refusal[Unprotected E2E frame refusals]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro82,RO82>>)
+
+[.rule-id]
+~<<req-ssr-qos-clock-before-payload-checks,[req&#126;ssr-qos-clock-before-payload-checks&#126;1]>>~
+
+[[req-ssr-qos-clock-before-payload-checks]]
+[.specitem,oft-sid="req~ssr-qos-clock-before-payload-checks~1",oft-title="The unreadable-clock check comes before any payload check",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+When a frame reaches its route, and again when it is taken, where the check of an unreadable clock applies then, the element *MUST* order that unreadable-clock check before any check that it makes of the frame's payload at that point: of its encoding, of whether it carries an E2E header, or of whether a typed operation that requires a value has one (the encoding and E2E refusal requirements below).
+
+* <<sec-scope-ssr-encoding-mismatch-and-missing,Wire encoding mismatch and missing-payload refusals>>
+
+* xref:../wires/e2e/native-protection-and-sets.adoc#sec-scope-ssr-e2e-unprotected-frame-refusal[Unprotected E2E frame refusals]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro83,RO83>>)
+
+[[sec-ro-ttl-check-points-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-ro79]]RO79
+| test
+a|
+* *Stimulus:* With a readable wall clock, deliver a positive-TTL frame at whole-millisecond wall time `t_id + ttl + 1 ms` to a route whose wire has separate per-frame probes for its metadata decode and its payload decode, and whose wire and E2E state is snapshotted; deliver a fresh passing control in a separate trial with its own baseline.
+* *Expected:* The expired frame is refused on route arrival. Attributed to that frame: on an invoking binding, exactly one metadata decode (check 1 of metadata admission, before the TTL check), and on any binding zero payload decode calls; wire and E2E state are identical to the trial's baseline. The control's probes show its own decodes and are not compared against the expired frame's.
+a|
+* <<req-ssr-qos-ttl-checked-at-arrival,Expiry is checked on arrival before payload decoding>>
+* <<req-ssr-qos-ttl-expired-arrival-not-decoded,An expired frame's payload is never decoded>>
+* <<req-ssr-qos-ttl-expired-arrival-no-wire-state,An expired frame changes no wire state>>
+
+| [[case-ro80]]RO80
+| test
+a|
+* *Stimulus:* Admit a fresh positive-TTL frame into a route's queue (passing metadata admission on arrival), advance wall time past its rounded TTL plus one millisecond, and then take the frame from the queue (comparing against an unexpired queued control).
+* *Expected:* Expiry is checked again at take, the expired frame is refused and counted once as expired without re-running metadata admission, and the unexpired control is delivered.
+| <<req-ssr-qos-ttl-checked-at-take,Expiry is checked again when frames are taken>>
+
+| [[case-ro81]]RO81
+| test
+a|
+* *Stimulus:* Run separate arrival and take trials on value-requiring typed operations across non-E2E and E2E routes, testing three payload configurations: (a) an undeclared payload encoding, (b) an absent payload (`payload_length = 0` with no `payloadEncodingId`), and (c) a distinct present-empty control (`payload_length = 0` carrying a declared `payloadEncodingId`, including identifier `0` where declared). For the arrival trial, submit already-expired positive-TTL frames; for the take trial, enqueue fresh positive-TTL frames with a readable clock on a route that postpones payload checks to take, then advance wall time past `rounded_ttl + 1 ms` before taking.
+* *Expected:* At both arrival and take, the applicable expiry check executes before any payload check and refuses each expired frame once under the expired cause with zero encoding-mismatch, `+missing_payload+` or `+unprotected+` results or counts (and no repeated metadata admission at take).
+| <<req-ssr-qos-ttl-before-payload-checks,The expiry check comes before any payload check>>
+
+| [[case-ro82]]RO82
+| test
+a|
+* *Stimulus:* Submit RPC request frames with `ttl = 0` to value-requiring server routes with and without the E2E wire—instrumented with <<case-ro79,RO79>>'s separate per-frame metadata-decode and payload-decode probes—across three payload configurations: (a) an undeclared payload encoding, (b) an absent payload (`payload_length = 0` with no `payloadEncodingId`), and (c) a distinct present-empty control (`payload_length = 0` carrying a declared `payloadEncodingId`).
+* *Expected:* At server arrival, the zero-TTL RPC check executes before any wire encoding comparison, E2E-header check or value-presence check, refusing each frame once under the TTL cause with zero encoding-mismatch, `+missing_payload+` or `+unprotected+` results or counts; attributed to each otherwise admitted frame, an invoking binding records exactly one metadata decode (check 1 of metadata admission) and any binding records zero payload decodes (aligning with <<ttl-judgement-and-rounding.adoc#case-ro67,RO67>>).
+| <<req-ssr-qos-ttl-zero-before-payload-checks,Zero-TTL RPC check precedes any payload check>>
+
+| [[case-ro83]]RO83
+| test
+a|
+* *Stimulus:* Run separate arrival and take trials on value-requiring typed operations across non-E2E and E2E routes, testing three payload configurations: (a) an undeclared payload encoding, (b) an absent payload (`payload_length = 0` with no `payloadEncodingId`), and (c) a distinct present-empty control (`payload_length = 0` carrying a declared `payloadEncodingId`). For the arrival trial, make the wall clock unreadable before submitting positive-TTL frames; for the take trial, enqueue fresh positive-TTL frames while the wall clock is readable on a route that postpones payload checks to take, then make the wall clock unreadable before taking.
+* *Expected:* At both arrival and take, the applicable unreadable-clock check executes before any payload check and refuses each frame once under the unreadable-clock cause with zero encoding-mismatch, `+missing_payload+` or `+unprotected+` results or counts (and no repeated metadata admission at take).
+| <<req-ssr-qos-clock-before-payload-checks,The unreadable-clock check comes before any payload check>>
+|===
+
+[[sec-ro-ttl-refusal]]
+=== One cause per TTL refusal
+
+A frame refused by a TTL check stops immediately without running payload-encoding, E2E-header or value-presence checks, producing no `+missing_payload+` result and no second counter increment.
+For an immediate refusal by the element, one refusal decision and one cause count complete strictly before the refusing path's first relinquishment of its held frame owner (direct release/return to the binding, end of borrowed custody, or transfer/submission to deferred return or a release service—leaving the relative order between decision and count unspecified).
+Any held frame owner is handed off once through pre-reserved return and stays charged until actual physical completion finishes, which restores capacity separately.
+
+.Single-cause TTL refusal and owner-return ordering
+[cols="2,4,3",options="header"]
+|===
+| Aspect | Required behaviour | Governing rules
+
+| Skipped downstream checks & single cause
+| Skips payload encoding check, E2E header check and value-presence check; returns no `+missing_payload+` result and adds no other cause count
+| <<req-ssr-qos-ttl-one-cause,Skip encoding>>, <<req-ssr-qos-ttl-refused-no-e2e-header-check,skip E2E header>>, <<req-ssr-qos-ttl-refused-no-value-presence-check,skip value presence>>, <<req-ssr-qos-ttl-refused-no-missing-payload-result,no missing_payload>>, <<req-ssr-qos-ttl-refused-no-other-count,no other count>>
+
+| Pre-relinquishment decision, count & owner return
+| One refusal decision and one count complete strictly before the first relinquishment of the held frame owner (direct return or transfer/submission to deferred return or a release service; relative order between decision and count unspecified); any held frame owner is handed off once to pre-reserved return and stays charged until actual physical return completes
+| <<req-ssr-qos-ttl-decided-before-release,Decided before release>>, <<req-ssr-qos-ttl-refusal-decided-at-most-once,decided once>>, <<req-ssr-qos-ttl-refusal-counted-before-release,counted before release>>, <<req-ssr-qos-ttl-refusal-counted-at-most-once,counted once>>, <<req-ssr-qos-ttl-refusal-owner-handed,pre-reserved return>>, <<req-ssr-qos-ttl-refusal-owner-handed-at-most-once,handed off once>>, <<req-ssr-qos-ttl-refusal-owner-charged,stays charged>>
+|===
+
+[NOTE]
+====
+*Worked example — deferred-return submission boundary versus physical completion.*
+Suppose an element path holding a frame owner refuses an expired frame and uses a pre-reserved deferred return path:
+
+. *Before submission:* Both the single refusal decision and the single expired-cause count complete (in either relative order).
+. *First relinquishment (the cutoff boundary):* The refusing path submits/transfers the held owner to the pre-reserved deferred return queue. Both decision and count are already visible at this instant; recording the count only after submission (between submission and physical completion) violates <<req-ssr-qos-ttl-refusal-counted-before-release,counted before relinquishment>>.
+. *Later physical completion:* When the deferred return worker physically finishes returning the frame to the binding, capacity/charge is restored once (<<req-ssr-qos-ttl-refusal-owner-charged,stays charged until completion>>), with zero second decision and zero second count.
+====
+
+[.rule-id]
+~<<req-ssr-qos-ttl-one-cause,[req&#126;ssr-qos-ttl-one-cause&#126;1]>>~
+
+[[req-ssr-qos-ttl-one-cause]]
+[.specitem,oft-sid="req~ssr-qos-ttl-one-cause~1",oft-title="A frame refused by an expiry, TTL-of-0 or clock check gets no payload encoding check",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+For a frame that one of the checks of its expiry, of an RPC request's TTL of 0 or of an unreadable clock refuses, the element *MUST NOT* then check its payload's encoding at that point (xref:../payload-paths/encoding-comparison.adoc#req-ssr-wire-encoding-checked[wires receive only payloads matching their own encoding], xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-compared-first[encoding comparison precedes wire decoding or verification], xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-refused[frames with undeclared encoding identifiers are refused], xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted[frames refused for encoding mismatch are counted], xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-cause[encoding-mismatch refusal counts record the mismatch cause] and xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-once[encoding-mismatch refusals are counted at most once]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro84,RO84>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refused-no-e2e-header-check,[req&#126;ssr-qos-ttl-refused-no-e2e-header-check&#126;1]>>~
+
+[[req-ssr-qos-ttl-refused-no-e2e-header-check]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refused-no-e2e-header-check~1",oft-title="A frame refused by an expiry, TTL-of-0 or clock check gets no E2E header presence check",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+For a frame that one of the checks of its expiry, of an RPC request's TTL of 0 or of an unreadable clock refuses, the element *MUST NOT* then check at that point whether the frame carries an E2E header (xref:../wires/e2e/native-protection-and-sets.adoc#sec-scope-ssr-e2e-unprotected-frame-refusal[unprotected E2E frame refusals]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro85,RO85>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refused-no-value-presence-check,[req&#126;ssr-qos-ttl-refused-no-value-presence-check&#126;1]>>~
+
+[[req-ssr-qos-ttl-refused-no-value-presence-check]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refused-no-value-presence-check~1",oft-title="A frame refused by an expiry, TTL-of-0 or clock check gets no typed-operation value-presence check",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+For a frame that one of the checks of its expiry, of an RPC request's TTL of 0 or of an unreadable clock refuses, the element *MUST NOT* then check at that point whether a typed operation that requires a value has one (xref:../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload[value-requiring typed operations refuse absent payloads with missing_payload], xref:../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-reported[result-returning operations return missing_payload refusals directly], xref:../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted[unreturned missing_payload refusals count under their cause] and xref:../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted-once[unreturned missing_payload refusals count at most once]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro84,RO84>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refused-no-missing-payload-result,[req&#126;ssr-qos-ttl-refused-no-missing-payload-result&#126;1]>>~
+
+[[req-ssr-qos-ttl-refused-no-missing-payload-result]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refused-no-missing-payload-result~1",oft-title="A frame refused by an expiry, TTL-of-0 or clock check gets no `missing_payload` result",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+For a frame that one of the checks of its expiry, of an RPC request's TTL of 0 or of an unreadable clock refuses, the element *MUST NOT* give the frame a `+missing_payload+` result (the payload item's refusal and result for its payload do not apply to it).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro84,RO84>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refused-no-other-count,[req&#126;ssr-qos-ttl-refused-no-other-count&#126;1]>>~
+
+[[req-ssr-qos-ttl-refused-no-other-count]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refused-no-other-count~1",oft-title="A frame refused by an expiry, TTL-of-0 or clock check is not counted under another cause",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When expiry is checked.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+For a frame that one of the checks of its expiry, of an RPC request's TTL of 0 or of an unreadable clock refuses, the element *MUST NOT* count the frame under another cause (its one count is that check's, and the payload item's count for its payload does not apply to it).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro84,RO84>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-decided-before-release,[req&#126;ssr-qos-ttl-decided-before-release&#126;2]>>~
+
+[[req-ssr-qos-ttl-decided-before-release]]
+[.specitem,oft-sid="req~ssr-qos-ttl-decided-before-release~2",oft-title="An immediate refusal is decided before the element's first relinquishment of the frame owner",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Refusal ownership transfer.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+For an immediate refusal of an admitted frame by one of the element's applicable route checks of expiry, of an RPC request's TTL of 0 at server route arrival, or of an unreadable clock, the element *MUST* complete the refusal decision strictly before the refusing path's ownership of the frame ends—that is, before the first of: direct release or return of the held frame owner to its binding through the release handler (or end of borrowed custody on callback exit where applicable), or transfer/submission of that owner to a pre-reserved deferred return path or release service (and where no frame owner is held, before the refusing path relinquishes control of the frame; this does not order the decision relative to counting under <<req-ssr-qos-ttl-refusal-counted-before-release,counted before relinquishment>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro86,RO86>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refusal-decided-at-most-once,[req&#126;ssr-qos-ttl-refusal-decided-at-most-once&#126;1]>>~
+
+[[req-ssr-qos-ttl-refusal-decided-at-most-once]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refusal-decided-at-most-once~1",oft-title="An immediate refusal is decided at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For an immediate refusal of an admitted frame by one of the element's applicable route checks of expiry, of an RPC request's TTL of 0 at server route arrival, or of an unreadable clock, the element *MUST* decide that frame at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro87,RO87>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refusal-counted-before-release,[req&#126;ssr-qos-ttl-refusal-counted-before-release&#126;2]>>~
+
+[[req-ssr-qos-ttl-refusal-counted-before-release]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refusal-counted-before-release~2",oft-title="An immediate refusal is counted before the element's first relinquishment of the frame owner",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For an immediate refusal of an admitted frame by one of the element's applicable route checks of expiry, of an RPC request's TTL of 0 at server route arrival, or of an unreadable clock, the element *MUST* complete the applicable refusal count strictly before the refusing path's ownership of the frame ends—that is, before the first of: direct release or return of the held frame owner to its binding through the release handler (or end of borrowed custody on callback exit where applicable), or transfer/submission of that owner to a pre-reserved deferred return path or release service (and where no frame owner is held, before the refusing path relinquishes control of the frame; this does not order counting relative to the decision under <<req-ssr-qos-ttl-decided-before-release,decided before relinquishment>>, and physical completion restores charge separately under <<req-ssr-qos-ttl-refusal-owner-charged,owner stays charged>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro88,RO88>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refusal-counted-at-most-once,[req&#126;ssr-qos-ttl-refusal-counted-at-most-once&#126;1]>>~
+
+[[req-ssr-qos-ttl-refusal-counted-at-most-once]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refusal-counted-at-most-once~1",oft-title="An immediate refusal is counted at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For an immediate refusal of an admitted frame by one of the element's applicable route checks of expiry, of an RPC request's TTL of 0 at server route arrival, or of an unreadable clock, the element *MUST* count the frame at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro89,RO89>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refusal-owner-handed,[req&#126;ssr-qos-ttl-refusal-owner-handed&#126;1]>>~
+
+[[req-ssr-qos-ttl-refusal-owner-handed]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refusal-owner-handed~1",oft-title="The held frame owner of an immediate refusal is handed through the pre-reserved return contract",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For an immediate refusal of an admitted frame by one of the element's applicable route checks of expiry, of an RPC request's TTL of 0 at server route arrival, or of an unreadable clock, the element *MUST* hand any held frame owner through the route's and binding's pre-reserved return contract (the deferred-return and reserved-ownership requirements below).
+
+* xref:../bindings/lifecycle/deferred-return-transfer.adoc#sec-scope-ssr-binding-deferred-return-submit[Binding deferred-return submission and pre-reserved capacity]
+
+* xref:../runtime/README.adoc#sec-scope-ssr-return-reserved-ownership[Pre-reserved return, ownership transfer and local-resource charges]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro90,RO90>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refusal-owner-handed-at-most-once,[req&#126;ssr-qos-ttl-refusal-owner-handed-at-most-once&#126;1]>>~
+
+[[req-ssr-qos-ttl-refusal-owner-handed-at-most-once]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refusal-owner-handed-at-most-once~1",oft-title="The held frame owner of an immediate refusal is handed at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For an immediate refusal of an admitted frame by one of the element's applicable route checks of expiry, of an RPC request's TTL of 0 at server route arrival, or of an unreadable clock, the element *MUST* hand any held frame owner at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro91,RO91>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-refusal-owner-charged,[req&#126;ssr-qos-ttl-refusal-owner-charged&#126;1]>>~
+
+[[req-ssr-qos-ttl-refusal-owner-charged]]
+[.specitem,oft-sid="req~ssr-qos-ttl-refusal-owner-charged~1",oft-title="The held frame owner of an immediate refusal stays charged until its actual return completes",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For an immediate refusal of an admitted frame by one of the element's applicable route checks of expiry, of an RPC request's TTL of 0 at server route arrival, or of an unreadable clock, the element *MUST* keep any held frame owner charged until its actual return completes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ro92,RO92>>)
+
+[[sec-ro-ttl-refusal-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-ro84]]RO84
+| test
+a|
+* *Stimulus:* Starting from isolated refusal counters with enough headroom below saturation (`2^32 - 1`) to absorb every expected increment (or with the counting operation instrumented directly), trigger expiry, zero-TTL server RPC and unreadable-clock refusals (at arrival and, where applicable, at take) on frames that also carry an undeclared payload encoding or an absent payload on a value-requiring operation, across non-E2E and E2E routes. Run a separate saturated control where the chosen time-check cause counter is already at `2^32 - 1`.
+* *Expected:* Neither the payload-encoding check nor the value-presence check executes, no `+missing_payload+` result is returned, and in the unsaturated trial only the refusing time-check's cause counter increments by one (zero mismatch or `+missing_payload+` counts). In the saturated control, exactly one count attempt occurs for the chosen cause, the saturated counter remains at `2^32 - 1`, and zero alternative cause counters increment.
+a|
+* <<req-ssr-qos-ttl-one-cause,Time-refused frames skip the payload encoding check>>
+* <<req-ssr-qos-ttl-refused-no-value-presence-check,Time-refused frames skip the value-presence check>>
+* <<req-ssr-qos-ttl-refused-no-missing-payload-result,Time-refused frames get no missing_payload result>>
+* <<req-ssr-qos-ttl-refused-no-other-count,Time-refused frames are not counted under another cause>>
+
+| [[case-ro85]]RO85
+| test
+a|
+* *Stimulus:* On an E2E-wire route, submit an expired positive-TTL frame, a positive-TTL frame while the wall clock is unreadable, and a zero-TTL server RPC request, each lacking an E2E header.
+* *Expected:* The E2E-header presence check is skipped completely, producing zero `+unprotected+` refusals or counts while counting once under the applicable time-check cause.
+| <<req-ssr-qos-ttl-refused-no-e2e-header-check,Time-refused frames skip the E2E header check>>
+
+| [[case-ro86]]RO86
+| test
+a|
+* *Stimulus:* Instrument both the first relinquishment boundary (direct release-handler entry, callback-exit end of borrowed custody, submission/transfer entry into a pre-reserved deferred return path or release service, or, where no frame owner is held, the point at which the refusing path relinquishes control of the frame) and later physical completion during immediate refusals (expired frame, unreadable clock, zero-TTL server RPC) at route arrival, at queue take (after arrival metadata admission) and in element forwarding primitives, across invoking Zero-Copy and non-invoking bindings on routes with and without the E2E wire.
+Include a borrowed-custody trial whose first relinquishment is callback exit, and a no-owner trial whose first relinquishment is the return of control.
+* *Expected:* In every admitted combination, including the callback-exit and no-owner control-return trials, the refusal decision is already completed strictly before that first relinquishment boundary (and never deferred to the interval between submission and physical completion), with no repeated metadata admission at take; the relative order between decision and count remains unspecified.
+| <<req-ssr-qos-ttl-decided-before-release,An immediate refusal is decided before first relinquishment>>
+
+| [[case-ro87]]RO87
+| test
+a|
+* *Stimulus:* Exercise immediate refusals across arrival, queue take and element forwarding primitives (including a forwarding refusal already decided by the Streamer, and both immediate and deferred owner return), tracing refusal-decision hooks.
+* *Expected:* Each refused frame is decided at most once by the element (never re-decided during deferred return or teardown, and never re-decided after a Streamer refusal).
+| <<req-ssr-qos-ttl-refusal-decided-at-most-once,An immediate refusal is decided at most once>>
+
+| [[case-ro88]]RO88
+| test
+a|
+* *Stimulus:* Starting from refusal counters below saturation (and, in a saturated control, with the counting operation instrumented directly), trace decision, count, first relinquishment (direct release-handler entry, callback-exit end of borrowed custody, deferred-return submission/transfer entry, or, where no frame owner is held, the refusing path's return of control of the frame), and later physical completion for every reachable cause and checkpoint, including a borrowed-custody trial and a no-owner trial: (a) expiry and unreadable-clock refusals at route arrival, at queue take, and in element forwarding primitives—specifically including a fresh frame taken from the queue whose egress is delayed past mandatory expiry before submission; (b) zero-TTL RPC refusals at server route arrival only; (c) an already-counted Streamer refusal control; and (d) a forwarding submission that returns success before expiry is observed.
+* *Expected:* In (a) and (b), including the borrowed-custody and no-owner trials, both the decision and the applicable cause count (or instrumented count operation at saturation) are already visible at each applicable first relinquishment boundary (in either relative order); any count occurring only between submission and physical completion fails the case. On the delayed-egress forwarding trial, zero frames are forwarded and exactly one expired count is recorded before submission/release. Physical completion restores charge separately without a second count. In (c), zero duplicate element counts occur; in (d), the returned-success submit stays committed.
+| <<req-ssr-qos-ttl-refusal-counted-before-release,An immediate refusal is counted before first relinquishment>>
+
+| [[case-ro89]]RO89
+| test
+a|
+* *Stimulus:* Trigger immediate expiry, unreadable-clock and zero-TTL server RPC refusals across arrival, take, element forwarding (with a Streamer-already-counted refusal control) and deferred return, alongside negative controls for non-RPC `ttl = 0` frames under an unreadable clock and client pre-send zero-TTL RPC rejections.
+* *Expected:* Each element-decided refusal increments counters at most once (zero second counts on deferred return/completion; zero re-count of Streamer refusals; zero route-refusal counts for non-RPC `ttl = 0` or client pre-send zero-TTL rejections).
+| <<req-ssr-qos-ttl-refusal-counted-at-most-once,An immediate refusal is counted at most once>>
+
+| [[case-ro90]]RO90
+| test
+a|
+* *Stimulus:* Trigger immediate expiry, unreadable-clock and zero-TTL server RPC refusals both when a frame owner is held (on invoking Zero-Copy and non-invoking bindings, immediate and deferred return) and when no frame owner is held.
+* *Expected:* Every held frame owner is handed off through the route's and binding's pre-reserved return contract, while a refusal holding no frame owner creates zero owner transfers.
+| <<req-ssr-qos-ttl-refusal-owner-handed,Refused frame owner passes through pre-reserved return>>
+
+| [[case-ro91]]RO91
+| test
+a|
+* *Stimulus:* Trace pre-reserved return submissions during immediate refusals across immediate return and delayed, failed, skipped or unconfirmed deferred return paths.
+* *Expected:* Each held frame owner is handed off to the pre-reserved return contract at most once (never submitted a second time on completion, retry or destructor drop).
+| <<req-ssr-qos-ttl-refusal-owner-handed-at-most-once,Refused frame owner handed off at most once>>
+
+| [[case-ro92]]RO92
+| test
+a|
+* *Stimulus:* Track active owner-charge counters across immediate and deferred return (including delayed, failed, skipped and unconfirmed return, destructor execution and diagnostic logging) for immediately refused frames.
+* *Expected:* Transfer, destructor drop or logging alone restores zero charge; the held owner stays charged until actual return completes, at which point its charge is restored exactly once.
+| <<req-ssr-qos-ttl-refusal-owner-charged,Refused frame owner stays charged until return completes>>
+|===
+
+[[sec-ro-ttl-external-mapping]]
+=== External TTL mappings
+
+When a binding's middleware carries a lifetime field of its own, the binding declares the mapping in both directions and keeps uProtocol's "no expiry" (`ttl = 0`) strictly separate from middleware "immediate expiry" values.
+
+.Bidirectional external-lifetime mapping rules
+[cols="2,4,3",options="header"]
+|===
+| Direction | Mapping invariant | Governing rules
+
+| uProtocol TTL -> middleware lifetime
+| Binding declares the mapping for an absent, a zero and a positive TTL; an effective TTL of 0 (explicit `ttl = 0` or an unset `+ttl+`, which defaults to 0) never maps to an immediate-expiry middleware value
+| <<req-ssr-qos-ttl-external-mapping-stated,Outbound mapping>>, <<req-ssr-qos-ttl-zero-not-immediate,0 != immediate expiry>>
+
+| Middleware lifetime -> uProtocol TTL
+| Binding declares the reverse mapping for an absent, a zero and a positive middleware lifetime; immediate-expiry middleware values never map to an effective TTL of 0, neither an explicit `ttl = 0` nor an unset `+ttl+`
+| <<req-ssr-qos-ttl-external-mapping-back-stated,Inbound mapping>>, <<req-ssr-qos-ttl-external-immediate-not-zero,immediate != 0>>
+|===
+
+[.rule-id]
+~<<req-ssr-qos-ttl-external-mapping-stated,[req&#126;ssr-qos-ttl-external-mapping-stated&#126;1]>>~
+
+[[req-ssr-qos-ttl-external-mapping-stated]]
+[.specitem,oft-sid="req~ssr-qos-ttl-external-mapping-stated~1",oft-title="A binding with a middleware lifetime states how it maps a TTL to it",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*External lifetimes.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+A binding whose middleware carries a lifetime of its own for a message *MUST* state in its declaration how it maps a TTL to that lifetime, a zero and an absent value included.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its mapping of a TTL to a lifetime of its middleware's own
+Verification:: test (<<case-ro93,RO93>>)
+
+*Rationale.*
+Middleware lifetime fields often assign special meanings to zero or absent values, so declaring bidirectional mappings prevents conflating uProtocol's non-expiring `ttl = 0` with immediate expiry.
+
+[.rule-id]
+~<<req-ssr-qos-ttl-external-mapping-back-stated,[req&#126;ssr-qos-ttl-external-mapping-back-stated&#126;1]>>~
+
+[[req-ssr-qos-ttl-external-mapping-back-stated]]
+[.specitem,oft-sid="req~ssr-qos-ttl-external-mapping-back-stated~1",oft-title="A binding with a middleware lifetime states how it maps that lifetime back to a TTL",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*External lifetimes.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+A binding whose middleware carries a lifetime of its own for a message *MUST* state in its declaration how it maps that lifetime back to a TTL, a zero and an absent value included.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its mapping of a TTL from a lifetime of its middleware's own
+Verification:: test (<<case-ro94,RO94>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-external-immediate-not-zero,[req&#126;ssr-qos-ttl-external-immediate-not-zero&#126;2]>>~
+
+[[req-ssr-qos-ttl-external-immediate-not-zero]]
+[.specitem,oft-sid="req~ssr-qos-ttl-external-immediate-not-zero~2",oft-title="An external value that means immediate expiry never becomes a TTL of 0",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*External lifetimes.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+A message's _effective TTL_ is its `+ttl+` attribute after defaulting: a message whose `+ttl+` attribute is not set has an effective TTL of 0 (xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-ttl-default[unset TTL defaults to zero]).
+A binding whose middleware carries a lifetime of its own for a message *MUST NOT* turn an external value that means immediate expiry into an effective TTL of 0, whether by setting the `+ttl+` attribute to 0 or by leaving it unset.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its mapping of a TTL to and from a lifetime of its middleware's own
+Verification:: test (<<case-ro95,RO95>>)
+
+[.rule-id]
+~<<req-ssr-qos-ttl-zero-not-immediate,[req&#126;ssr-qos-ttl-zero-not-immediate&#126;2]>>~
+
+[[req-ssr-qos-ttl-zero-not-immediate]]
+[.specitem,oft-sid="req~ssr-qos-ttl-zero-not-immediate~2",oft-title="A TTL of 0 never becomes an external value that means immediate expiry",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*External lifetimes.*
+For this item the terms in <<servicing-period-and-ttl-admission.adoc#def-ssr-message-ttl-terms,shared TTL definition>> apply.
+A message's _effective TTL_ is its `+ttl+` attribute after defaulting: a message whose `+ttl+` attribute is not set has an effective TTL of 0 (xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-ttl-default[unset TTL defaults to zero]).
+A binding whose middleware carries a lifetime of its own for a message *MUST NOT* turn an effective TTL of 0, whether the `+ttl+` attribute is set to 0 or not set, into an external value that means immediate expiry.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding, for its mapping of a TTL to and from a lifetime of its middleware's own
+Verification:: test (<<case-ro95,RO95>>)
+
+[[sec-ro-ttl-external-mapping-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-ro93]]RO93
+| test
+a|
+* *Stimulus:* For each binding whose middleware carries its own message lifetime, inspect its declaration and exercise outbound mapping from uProtocol TTL (`absent`, `0`, and positive values) to middleware lifetime.
+* *Expected:* The binding's declaration states the outbound mapping covering absent, zero and positive TTLs, and runtime encoding matches the declared mapping.
+| <<req-ssr-qos-ttl-external-mapping-stated,Binding states how TTL maps to middleware lifetime>>
+
+| [[case-ro94]]RO94
+| test
+a|
+* *Stimulus:* For each binding whose middleware carries its own message lifetime, inspect its declaration and exercise inbound mapping from middleware lifetime (`absent`, `0`, and positive values) back to uProtocol TTL.
+* *Expected:* The binding's declaration states the inbound mapping covering absent, zero and positive values, and runtime decoding matches the declared mapping.
+| <<req-ssr-qos-ttl-external-mapping-back-stated,Binding states how middleware lifetime maps to TTL>>
+
+| [[case-ro95]]RO95
+| test
+a|
+* *Stimulus:* For each binding whose middleware carries its own message lifetime, using the binding's existing declared encodings: (a) map an external middleware immediate-expiry value inbound to uProtocol TTL, and inspect both whether the `+ttl+` attribute is set and its value; (b) map outbound to middleware lifetime both a message with explicit `ttl = 0` and a message whose `+ttl+` attribute is not set.
+* *Expected:* Every inbound immediate-expiry value yields a message whose effective TTL after defaulting is not 0: it neither sets `ttl = 0` nor leaves the `+ttl+` attribute unset. Neither outbound case, explicit `ttl = 0` or unset `+ttl+` (effective TTL 0), produces an immediate-expiry middleware value.
+a|
+* <<req-ssr-qos-ttl-external-immediate-not-zero,Immediate-expiry external values never become zero TTL>>
+* <<req-ssr-qos-ttl-zero-not-immediate,Zero TTL never becomes an immediate-expiry external value>>
+|===
+
+[[_shared_requirement_sets]]
+== Shared requirement scopes
+
+Requirement scopes referenced by multiple items in this specification.
+
+[[sec-scope-ssr-encoding-mismatch-and-missing]]
+=== Wire encoding mismatch and missing-payload refusal counting scope
+
+This scope covers wire encoding comparison, undeclared-encoding refusal and counting, and absent-payload refusal and counting for value-requiring typed operations.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Wire encoding comparison and mismatch refusals
+| xref:../payload-paths/encoding-comparison.adoc#req-ssr-wire-encoding-checked[Wires receive only payloads matching their own encoding], xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-compared-first[encoding comparison precedes wire decoding or verification], xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-refused[frames with undeclared encoding identifiers are refused], xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted[frames refused for encoding mismatch are counted], xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-cause[encoding-mismatch refusal counts record the mismatch cause], and xref:../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-once[encoding-mismatch refusals are counted at most once].
+
+| Missing-payload refusals on value-requiring operations
+| xref:../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload[Value-requiring typed operations refuse absent payloads with missing_payload], xref:../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-reported[result-returning operations return missing_payload refusals directly], xref:../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted[unreturned missing_payload refusals count under their cause], and xref:../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload-counted-once[unreturned missing_payload refusals count at most once].
+|===

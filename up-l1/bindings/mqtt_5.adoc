@@ -1,0 +1,1063 @@
+= MQTT 5 Transport Protocol
+:toc: preamble
+:sectnums:
+:stem: latexmath
+
+// SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+https://mqtt.org/[MQTT] is an OASIS publish/subscribe messaging protocol designed for constrained devices and low-bandwidth networks.
+An MQTT 5 transport carries each `UMessage` in one MQTT 5 PUBLISH packet: the packet's properties carry the `UAttributes`, its payload carries the `UMessage` payload unaltered, and its Topic Name is derived from the message's `source` and `sink` UUris.
+The transport also maintains the broker connection: it reconnects with exponential backoff and aligns broker subscriptions with its active registrations across both CONNACK `Session Present` outcomes (re-subscribing when no session is retained, and reconciling offline changes when a session is resumed).
+
+== Overview
+
+The mapping serves two deployments, which differ in their topic structure:
+
+1. *uEntity-2-uEntity* (_in-vehicle_ broker): uEntities within one vehicle communicate through a local MQTT 5 broker. A Publish topic carries the 5-segment `source` UUri; a directed message (Notification, RPC Request, or RPC Response) carries both the 5-segment `source` UUri and the 5-segment `sink` UUri (10 segments total).
+2. *Device-2-Device* (D2D, _off-vehicle_ broker): uEntities in vehicles communicate with a remote or cloud back end through an off-vehicle MQTT 5 broker. A topic carries only `{source.authority}/{sink.authority}` (2 segments) and admits only valid messages whose original `sink` is present with a concrete, representable `authority_name` (in addition to whole-PUBLISH MQTT 5 wire representability below).
+
+In both deployments, an MQTT 5 PUBLISH mapping's xref:../utransport.adoc#def-p1-mapping-intrinsic-domain[intrinsic domain] has separate requirements: (a) *Topic Name eligibility* for the selected deployment (5- or 10-segment in-vehicle topic vs. 2-segment D2D topic, with representable authority segments and no MQTT 5 topic-forbidden characters), and (b) *whole-PUBLISH wire representability* under MQTT 5's fixed wire limits—every UTF-8 Encoded String (including the Topic Name, every mapped User Property value such as `token` or `traceparent`, and _Content Type_) is valid UTF-8 with no `U+0000` (null) character and at most `65,535` bytes, every fixed-width property fits its wire width, and the PUBLISH packet's Remaining Length does not exceed the fixed Variable Byte Integer maximum of `268,435,455` bytes (source: MQTT Version 5.0, edition of 7 March 2019, sections 1.5.4 UTF-8 Encoded String, 1.5.5 Variable Byte Integer, and 4.7.3 Topic semantic and usage).
+Exceeding a fixed MQTT 5 wire limit lies outside the mapping's intrinsic domain (`UCode.OutOfRange` at Classic `send` step 3, subject to steps 1 and 2 of xref:../utransport.adoc#send[Classic `send` evaluation and refusal order]); any stricter level, string, or packet-size limit imposed by a specific broker (such as CONNACK _Maximum Packet Size_) is a negotiated or deployment limit, not an intrinsic limit, and fails inside the intrinsic domain at Classic step 4 with the binding's own error code.
+
+== UMessage Mapping
+
+A `UMessage` consists of its `UAttributes` and an optional payload.
+The transport maps `UAttributes` to MQTT 5 PUBLISH packet properties and `UMessage.payload` to the PUBLISH packet payload.
+
+=== UAttributes
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-attributes-mapping,[dsn&#126;up-transport-mqtt5-attributes-mapping&#126;6]>>~
+
+[#dsn-up-transport-mqtt5-attributes-mapping]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-attributes-mapping~6",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+An MQTT 5 PUBLISH packet that is used to convey a uProtocol message *MUST* carry each attribute selected for emission by the presence rules in <<mqtt5-uattributes-mapping,uAttributes Mapping to MQTT 5 PUBLISH Properties>> in the exact packet property named there, carrying no mapped User Property key (`uP`, `1`–`8`, `10`, `11`) more than once (source: MQTT Version 5.0, edition of 7 March 2019, section 3.3.2.3 PUBLISH Properties).
+
+*Whole-PUBLISH intrinsic representability (both in-vehicle and off-vehicle D2D deployments):* a valid `UMessage` lies in the MQTT 5 mapping's xref:../utransport.adoc#def-p1-mapping-intrinsic-domain[intrinsic domain] only when both (a) it is eligible for a Topic Name in the selected deployment and its Topic Name is a representable MQTT 5 UTF-8 Encoded String (`+<= 65,535+` bytes, no MQTT 5 topic-forbidden characters), and (b) the entire encoded PUBLISH packet fits MQTT 5's fixed wire limits: every mapped UTF-8 Encoded String property (notably User Property `key: 10` `token`, `key: 11` `traceparent`, `key: 3` `source`, `key: 4` `sink`, and _Content Type_) is valid UTF-8 with no `U+0000` character and at most `65,535` bytes (MQTT 5 §1.5.4), every mapped binary or numeric property fits its fixed wire width (`Correlation Data` 16 bytes, `Message Expiry Interval` 4-byte unsigned integer), and the encoded PUBLISH packet's Remaining Length does not exceed the fixed MQTT 5 Variable Byte Integer maximum of `268,435,455` bytes (MQTT 5 §1.5.5). Any valid `UMessage` that violates these fixed wire limits (for example, a policy-admitted `RpcRequest` carrying a `65,536`-byte ASCII `token` or a `token` containing `U+0000`) lies outside the MQTT 5 intrinsic domain and follows xref:../utransport.adoc#send[Classic `send` evaluation and refusal order] (`UCode.InvalidArgument` at step 1 for invalid messages, earlier contractual refusal preserved at step 2, otherwise `UCode.OutOfRange` without handover at step 3), independent of any smaller broker-negotiated limit such as CONNACK _Maximum Packet Size_ (which stays in-domain and fails at Classic step 4 with the binding's own error code).
+
+[#mqtt5-uattributes-mapping]
+.uAttributes Mapping to MQTT 5 PUBLISH Properties
+[cols="2,2,5",options="header"]
+|===
+| UAttributes Property (Protobuf field if different)
+| PUBLISH Packet Property
+| Property role and emission presence
+
+| _(version marker)_
+| User Property [key: _uP_]
+a| Mandatory uProtocol major-version marker (`1` for major version 1); always present regardless of attribute presence (`+dsn~up-transport-mqtt5-version-property~1+`).
+
+| `id`
+| User Property [key: _1_]
+a| Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. Always present.
+
+| `type`
+| User Property [key: _2_]
+a| Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. Always present.
+
+| `source`
+| User Property [key: _3_]
+a| Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. Always present.
+
+| `sink`
+| User Property [key: _4_]
+a| Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. Present when `sink` is set on the `UMessage`; omitted when absent.
+
+| `priority`
+| User Property [key: _5_]
+a| The message's priority class as defined in xref:../../basics/upriority.adoc[Message Priority]. Present when set; omitted when absent.
+
+| `ttl`
+| User Property [key: _6_] +
+_Message Expiry Interval_
+a| Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. Both omitted when `ttl` is `0` or unset; both present when `ttl > 0`.
+
+| `permissionLevel` (`permission_level`)
+| User Property [key: _7_]
+a| The service consumer's permission level as defined in xref:../../basics/permissions.adoc#_code_based_access_permissions_caps[Code-Based Access Permissions (CAPs)]. Present when set (including explicit `0`, serialized as `"0"`); omitted when absent.
+
+| `commstatus`
+| User Property [key: _8_]
+a| Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. RPC Response only (omitted on other message types): present when set on the `UMessage` (including explicit `0`, serialized as `"0"`, and any unrecognised nonzero integer); omitted when absent.
+
+| `requestId` (`reqid`)
+| _Correlation Data_
+a| Defined in xref:../../basics/uattributes.adoc#response-attributes[Response attributes]. Required on every valid RPC Response (16 big-endian bytes of the corresponding request `id`); omitted on Publish, Notification, and RPC Request.
+
+| `token`
+| User Property [key: _10_]
+a| Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. RPC Request only: present whenever `token` is set on an admitted `UMessage`—including an empty string (`""`, zero-length UTF-8 value)—and omitted only when absent.
+
+| `traceparent`
+| User Property [key: _11_]
+a| Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. Present whenever `traceparent` is set on the `UMessage`—including an empty string (`""`, zero-length UTF-8 value)—and omitted only when absent.
+
+| `payloadEncodingId` (`payload_encoding_id`)
+| _Content Type_
+a| The identifier defined in the xref:../../basics/payload_encoding_registry.adoc[payload-encoding registry]. Present if and only if `UMessage.payload` is present (including `0` and zero-length payloads).
+|===
+--
+
+[NOTE]
+====
+*Wire presence, duplicate keys, and unrelated User Properties:*
+
+* *Duplicate mapped keys:* each mapped User Property key (`uP`, `1`–`8`, `10`, `11`) represents a single-valued field. A received PUBLISH packet repeating any mapped key (for example, two conflicting `key: 3` source entries) cannot be deserialized into one valid `UMessage` and is discarded by a push transport (xref:../utransport.adoc#dsn-utransport-registerlistener-discard-invalid-messages[push transport discards invalid PDUs]).
+* *Unrelated MQTT User Properties:* User Properties whose keys lie outside `{uP, 1..8, 10, 11}` are not uProtocol fields; this mapping assigns them no meaning, and their presence does not invalidate the packet.
+* *Literal presence for optional strings (`token`, `traceparent`):* MQTT 5 UTF-8 String Pairs admit a zero-length value. Carrying a present empty string as `""` and omitting the key only when absent preserves `UMessage` metadata verbatim under xref:../utransport.adoc#req-utransport-send-preserve-data[metadata preservation] and aligns MQTT 5 with xref:cloudevents.adoc[CloudEvents]. Whether an empty Request `token` is authorized stays with the deployment authorization policy (`+dsn~up-authz-request-token~1+`); non-empty `traceparent` values remain governed by xref:../../basics/uattributes.adoc#dsn-up-attributes-traceparent[traceparent syntax].
+* *Provider output versus wire presence for `commstatus`:* a service provider sets `commstatus` on every RPC Response (`UCode.Ok` on success, closest non-`Ok` code on failure), while on receipt an omitted `key: 8` resolves to effective `UCode.Ok` (`0`) under xref:../../basics/uattributes.adoc#response-attributes[Response attributes], and any present decimal integer (including `"0"` or an unrecognised nonzero integer such as `"17"`) keeps its exact number.
+* *Compactness of _Content Type_:* encoding `payload_encoding_id` as its decimal registry integer keeps PUBLISH packets compact.
+====
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-property-presence,[dsn&#126;up-transport-mqtt5-property-presence&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-property-presence]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-property-presence~2",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, apart from the mandatory uProtocol version marker (User Property [key: _uP_], governed by `+dsn~up-transport-mqtt5-version-property~1+`) and the explicit presence rules for _ttl_ and _payloadEncodingId_ (`+dsn~up-transport-mqtt5-ttl-zero~1+`, `+dsn~up-transport-mqtt5-ttl-positive~1+`, `+dsn~up-transport-mqtt5-ttl-positive-user-property~1+`, and `+dsn~up-transport-mqtt5-content-type-sender~1+`), an attribute-derived PUBLISH property *MUST* be present whenever the corresponding `UAttributes` field is present on the `UMessage`—including an explicit numeric `0` (`"0"` for `permission_level` or `commstatus`) and a present empty string (`""` for `token` or `traceparent`). Reconstruction of the present field on receipt is stated separately in <<dsn-up-transport-mqtt5-property-presence-receipt,present property reconstructed on receipt>>.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-property-presence-receipt,[dsn&#126;up-transport-mqtt5-property-presence-receipt&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-property-presence-receipt]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-property-presence-receipt~1",oft-title="On receipt, a present attribute-derived MQTT 5 property reconstructs the corresponding present UAttributes field",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+On receipt of an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, apart from the mandatory uProtocol version marker (User Property [key: _uP_]) and the explicit presence rules for _ttl_ and _payloadEncodingId_ (`+dsn~up-transport-mqtt5-ttl-zero~1+`, `+dsn~up-transport-mqtt5-ttl-positive~1+`, `+dsn~up-transport-mqtt5-ttl-positive-user-property~1+`, and `+dsn~up-transport-mqtt5-content-type-sender~1+`), the MQTT 5 transport *MUST* reconstruct the corresponding `UAttributes` field as present, with the value that the property carries, from each attribute-derived PUBLISH property that the packet contains—including an explicit numeric `0` (`"0"` for `permission_level` or `commstatus`) and a present empty string (`""` for `token` or `traceparent`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-property-absence,[dsn&#126;up-transport-mqtt5-property-absence&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-property-absence]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-property-absence~2",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, apart from the mandatory uProtocol version marker (User Property [key: _uP_]) and the explicit presence rules for _ttl_ and _payloadEncodingId_ (`+dsn~up-transport-mqtt5-ttl-zero~1+`, `+dsn~up-transport-mqtt5-ttl-positive~1+`, `+dsn~up-transport-mqtt5-ttl-positive-user-property~1+`, and `+dsn~up-transport-mqtt5-content-type-sender~1+`), an attribute-derived PUBLISH property *MUST NOT* be present when the corresponding `UAttributes` field is absent on the `UMessage` (omitting keys `7`, `8`, `10`, and `11` only when `permission_level`, `commstatus`, `token`, or `traceparent` is absent—never when explicitly set to `0` or `""`). Reconstruction of the absent field on receipt is stated separately in <<dsn-up-transport-mqtt5-property-absence-receipt,missing property reconstructed as absent on receipt>>.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-property-absence-receipt,[dsn&#126;up-transport-mqtt5-property-absence-receipt&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-property-absence-receipt]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-property-absence-receipt~1",oft-title="On receipt, a missing attribute-derived MQTT 5 property reconstructs an absent optional UAttributes field",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+On receipt of an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, apart from the mandatory uProtocol version marker (User Property [key: _uP_]) and the explicit presence rules for _ttl_ and _payloadEncodingId_ (`+dsn~up-transport-mqtt5-ttl-zero~1+`, `+dsn~up-transport-mqtt5-ttl-positive~1+`, `+dsn~up-transport-mqtt5-ttl-positive-user-property~1+`, and `+dsn~up-transport-mqtt5-content-type-sender~1+`), the MQTT 5 transport *MUST* reconstruct an optional `UAttributes` field as absent when the packet lacks its attribute-derived PUBLISH property (keys `7`, `8`, `10`, and `11` for `permission_level`, `commstatus`, `token`, and `traceparent`), never as an explicit `0` or a present empty string.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-version-property,[dsn&#126;up-transport-mqtt5-version-property&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-version-property]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-version-property~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, the User Property [key: _uP_], which carries the uProtocol version being used, *MUST* be set to the (major) version of the uProtocol specification that the message mapping adheres to (`1` for major version 1).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-version-property-consumer-use,[dsn&#126;up-transport-mqtt5-version-property-consumer-use&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-version-property-consumer-use]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-version-property-consumer-use~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+Message consumers *MAY* use the User Property [key: _uP_] of an MQTT 5 (PUBLISH) packet, which carries the uProtocol version being used, to determine that the packet contains a uProtocol message.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-id-property,[dsn&#126;up-transport-mqtt5-id-property&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-id-property]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-id-property~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, the User Property [key: _1_], which carries the uAttributes property _id_, *MUST* be set to the lower-case https://www.rfc-editor.org/rfc/rfc9562#section-4[hyphenated string representation] of the UUID (source: RFC 9562, section 4 UUID Format).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-type-priority-properties,[dsn&#126;up-transport-mqtt5-type-priority-properties&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-type-priority-properties]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-type-priority-properties~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, the User Property [key: _2_], which carries the uAttributes property _type_, *MUST* be set to the value of the _uprotocol.ce_name_ option defined for the
+link:../../up-core-api/uprotocol/v1/uattributes.proto[UMessageType enum].
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-priority-property,[dsn&#126;up-transport-mqtt5-priority-property&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-priority-property]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-priority-property~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when `priority` is present under <<mqtt5-uattributes-mapping,uAttributes Mapping to MQTT 5 PUBLISH Properties>>, the User Property [key: _5_], which carries the message's priority class (`priority`), *MUST* be set to the value of the _uprotocol.ce_name_ option defined for the
+link:../../up-core-api/uprotocol/v1/uattributes.proto[UPriority enum].
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-source-sink-properties,[dsn&#126;up-transport-mqtt5-source-sink-properties&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-source-sink-properties]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-source-sink-properties~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, User Property [key: _3_] (always present for `source`) and, when `sink` is present under <<mqtt5-uattributes-mapping,uAttributes Mapping to MQTT 5 PUBLISH Properties>>, User Property [key: _4_] (`sink`) *MUST* each be set to the xref:../../basics/uri.adoc#uri-definition[string serialization of the UUri] that the corresponding `UAttributes` property holds.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-permission-level-commstatus-properties,[dsn&#126;up-transport-mqtt5-permission-level-commstatus-properties&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-permission-level-commstatus-properties]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-permission-level-commstatus-properties~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when `permissionLevel` (`permission_level`) is present under <<mqtt5-uattributes-mapping,uAttributes Mapping to MQTT 5 PUBLISH Properties>>, the User Property [key: _7_], which carries the service consumer's permission level, *MUST* be set to a string representation of the xref:../../basics/permissions.adoc#_code_based_access_permissions_caps[CAP] value.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-permission-level-decimal,[dsn&#126;up-transport-mqtt5-permission-level-decimal&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-permission-level-decimal]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-permission-level-decimal~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when User Property [key: _7_] (`permissionLevel` / `permission_level`) is present, it *MUST* use the decimal string representation for the value that it carries.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-commstatus-property,[dsn&#126;up-transport-mqtt5-commstatus-property&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-commstatus-property]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-commstatus-property~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when `commstatus` is present under <<mqtt5-uattributes-mapping,uAttributes Mapping to MQTT 5 PUBLISH Properties>>, the User Property [key: _8_], which carries the `UAttributes` property `commstatus`, *MUST* be set to a string representation of the link:../../up-core-api/uprotocol/v1/ucode.proto[UCode enum] integer value.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-commstatus-decimal,[dsn&#126;up-transport-mqtt5-commstatus-decimal&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-commstatus-decimal]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-commstatus-decimal~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when User Property [key: _8_] (`commstatus`) is present, it *MUST* use the decimal string representation for the value that it carries.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-reqid-correlation,[dsn&#126;up-transport-mqtt5-reqid-correlation&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-reqid-correlation]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-reqid-correlation~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when `requestId` (`reqid`) is present (required on every valid RPC Response under <<mqtt5-uattributes-mapping,uAttributes Mapping to MQTT 5 PUBLISH Properties>>), the _Correlation Data_ property *MUST* be set to the UUID's 16 byte representation in big endian order.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-token-traceparent-properties,[dsn&#126;up-transport-mqtt5-token-traceparent-properties&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-token-traceparent-properties]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-token-traceparent-properties~2",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when `token` is present on an admitted RPC Request under <<mqtt5-uattributes-mapping,uAttributes Mapping to MQTT 5 PUBLISH Properties>>, the MQTT 5 transport *MUST* set User Property [key: _10_] to the exact `token` string—including a zero-length string (`""`) when `token` is present and empty. Reconstruction on receipt is stated separately in <<dsn-up-transport-mqtt5-token-property-receipt,token reconstructed distinctly on receipt>>.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-token-property-receipt,[dsn&#126;up-transport-mqtt5-token-property-receipt&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-token-property-receipt]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-token-property-receipt~1",oft-title="On receipt, the MQTT 5 transport reconstructs an absent, present-empty, or present-nonempty token distinctly",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+On receipt of an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when the MQTT 5 transport reconstructs `token`, it *MUST* reconstruct an absent `token` where User Property [key: _10_] is missing, a present empty `token` (`""`) where that property carries a zero-length value, and a present `token` equal to the exact carried string where that property carries a nonempty value.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-traceparent-property,[dsn&#126;up-transport-mqtt5-traceparent-property&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-traceparent-property]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-traceparent-property~2",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when `traceparent` is present under <<mqtt5-uattributes-mapping,uAttributes Mapping to MQTT 5 PUBLISH Properties>>, the MQTT 5 transport *MUST* set User Property [key: _11_] to the exact `traceparent` string—including a zero-length string (`""`) when `traceparent` is present and empty. Reconstruction on receipt is stated separately in <<dsn-up-transport-mqtt5-traceparent-property-receipt,traceparent reconstructed distinctly on receipt>>.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-traceparent-property-receipt,[dsn&#126;up-transport-mqtt5-traceparent-property-receipt&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-traceparent-property-receipt]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-traceparent-property-receipt~1",oft-title="On receipt, the MQTT 5 transport reconstructs an absent, present-empty, or present-nonempty traceparent distinctly",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+On receipt of an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, the MQTT 5 transport *MUST* reconstruct an absent `traceparent` where User Property [key: _11_] is missing, a present empty `traceparent` (`""`) where that property carries a zero-length value, and a present `traceparent` equal to the exact carried string where that property carries a nonempty value.
+--
+
+.Omission, present-empty strings, explicit zero, and duplicate keys
+====
+* *In-vehicle sinkless Publish with absent optional fields and no payload:* `UMessage` has `id`, `type = Publish`, `source = up://device1/3BA/1/3/9876`, `priority` unset, `ttl = 0`, and absent `payload` (sent on the in-vehicle 5-segment topic `device1/3BA/1/3/9876`; off-vehicle D2D rejects sinkless Publish under <<dsn-up-transport-mqtt5-d2d-topic-names,D2D topic names>>). The PUBLISH packet carries only User Properties `uP = "1"`, `1 = "<uuid>"`, `2 = "up-pub.v1"`, `3 = "up://device1/3BA/1/3/9876"`; keys `4`, `5`, `6`, `7`, `8`, `10`, `11`, _Message Expiry Interval_, _Correlation Data_, and _Content Type_ are all omitted, and the PUBLISH payload is empty.
+* *Present-empty versus absent `token` and `traceparent` (round-trip):*
+  ** *Absent:* an RPC Request with `token` absent and `traceparent` absent omits both `key: 10` and `key: 11`; receipt yields absent `token` and absent `traceparent`.
+  ** *Present-empty (`""`):* under a deployment authorization policy admitting an empty Request `token`, an RPC Request with `token = ""` and `traceparent = ""` emits User Property `10 = ""` (zero-length UTF-8 value) and `11 = ""` (zero-length UTF-8 value); receipt yields present `token = ""` and present `traceparent = ""`.
+  ** *Present-nonempty:* `token = "tok-1"` and `traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"` emit `10 = "tok-1"` and `11 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"` unchanged; receipt restores `token = "tok-1"` and `traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"` identically.
+* *RPC Response with explicit numeric zero `commstatus` and contract-defined empty payload:* carries `uP = "1"`, `1`, `2 = "up-res.v1"`, `3`, `4`, `5 = "CS4"`, `6 = "5000"`, _Message Expiry Interval_ = `5`, `8 = "0"` (explicit `UCode.Ok`), _Correlation Data_ = 16 big-endian bytes of `requestId`, and _Content Type_ = `"0"` with a zero-byte PUBLISH payload.
+* *Duplicate mapped key vs. unrelated MQTT User Property:* a received packet carrying two `key: 3` User Properties (`"up://device1/3BA/1/3/9876"` and `"up://device1/3BB/1/3/9876"`) cannot be deserialized into one valid `UMessage` and is discarded as an invalid PDU, whereas an extra non-uProtocol User Property such as `x-broker-hop = "gw1"` is not a uProtocol field and leaves the message unchanged.
+====
+
+.TTL and payload encoding, worked through
+====
+The sender derives two PUBLISH properties from _ttl_ (in milliseconds), and the receiver restores _ttl_ from User Property `key: 6`:
+
+[cols="2,3,3",options="header"]
+|===
+| UMessage _ttl_ | _Message Expiry Interval_ | TTL User Property [key: _6_]
+
+| `0` (no expiration)
+| absent
+| absent
+
+| `1`
+| `1` (rounded up to whole seconds)
+| `1`
+
+| `1000`
+| `1`
+| `1000`
+
+| `1500`
+| `2`
+| `1500`
+|===
+
+On receipt, uProtocol expiry is evaluated relative to the message creation timestamp `t_id` from `id` (`t_current > t_id + ttl`, per xref:../../basics/uattributes.adoc#common-attributes[common TTL expiry predicate]; equality `t_current == t_id + ttl` is not expired).
+_Message Expiry Interval_ alone cannot preserve the original TTL, because senders round up to whole seconds (`ceil(ttl/1000)`) and brokers decrement it in whole seconds while queued.
+The informative matrix below summarizes every combination of _Message Expiry Interval_ and User Property `key: 6`:
+
+.Receiver TTL decision matrix (every combination)
+[cols="2,3,3,3",options="header"]
+|===
+| _Message Expiry Interval_ | `key: 6` absent | `key: 6` valid (`1`–`4294967295`, unique) | `key: 6` malformed, `+<= 0+`, `> 4294967295`, or duplicated
+
+| Absent
+| `ttl = 0` (non-expiring, subject to message validation such as RPC Request `ttl > 0`)
+| Use `key: 6` ms from `t_id` (<<dsn-up-transport-mqtt5-ttl-receiver-expiry,expiry rule>>)
+| Reject/discard without fallback (<<dsn-up-transport-mqtt5-ttl-receiver-expiry,expiry rule>>)
+
+| `0`
+| Reject/discard without delivery even when legacy fallback is enabled (<<dsn-up-transport-mqtt5-ttl-receiver-zero-interval,zero interval rule>>)
+| Use `key: 6` ms from `t_id` (`key: 6` wins over interval `0`, <<dsn-up-transport-mqtt5-ttl-receiver-expiry,expiry rule>>)
+| Reject/discard without fallback (<<dsn-up-transport-mqtt5-ttl-receiver-expiry,expiry rule>>)
+
+| Positive (`>= 1` s)
+| Reject if fallback declined; if optional legacy fallback is enabled, estimate finite `interval * 1000` ms from `t_id`, rejecting `> 4,294,967` s or capping at `4,294,967,295` ms without overflow or unlimited `0` (<<dsn-up-transport-mqtt5-ttl-receiver-fallback,fallback>>, <<dsn-up-transport-mqtt5-ttl-fallback-no-overflow,no overflow>>, <<dsn-up-transport-mqtt5-ttl-fallback-no-unlimited,no unlimited>>)
+| Use `key: 6` ms from `t_id` (`key: 6` wins over broker-decremented interval, <<dsn-up-transport-mqtt5-ttl-receiver-expiry,expiry rule>>)
+| Reject/discard without fallback (<<dsn-up-transport-mqtt5-ttl-receiver-expiry,expiry rule>>)
+|===
+
+When legacy fallback is enabled for an absent `key: 6` with a positive _Message Expiry Interval_:
+
+* *Loss of subsecond precision (possible late expiry):* an original `ttl = 1` ms rounds up to `1` s; arriving at age `2` ms with interval `1` s reconstructs `1000` ms, which passes `+t_current <= t_id + 1000+` even though the lost `1` ms TTL elapsed.
+* *Broker decrement (possible early expiry):* an original `ttl = 1500` ms (`2` s sent) queued for `1100` ms arrives with interval `1` s (`1000` ms), expiring immediately at age `1100` ms relative to `t_id`.
+* *Overflow edge:* an interval of `4,294,968` s exceeds `UInt32` milliseconds (`4,294,967,295` ms) and is either rejected or capped at `4,294,967,295` ms without wraparound.
+
+_Content Type_ follows the presence of the payload:
+
+[cols="2,3,4",options="header"]
+|===
+| UMessage `payload` | _Content Type_ sent | UMessage rebuilt by the receiver
+
+| absent
+| absent
+| `payload` and `payload_encoding_id` absent; an empty PUBLISH payload is expected (non-empty PUBLISH payload is rejected)
+
+| present, including zero-length
+| `payload_encoding_id` as a decimal string, for example `7`
+| `payload` (possibly zero-length) and `payload_encoding_id` present and equal to the parsed unsigned decimal integer; any value that is not a decimal unsigned integer, or is greater than `65535`, is rejected (any valid value in `0..65535` is accepted by this binding even if unfamiliar)
+|===
+
+*Round-trip `payload_encoding_id` witnesses:*
+
+* *Contract-defined `0`:* a `UMessage` with present empty `payload` (`""`, zero bytes) and `payload_encoding_id = 0` emits _Content Type_ = `"0"` with a zero-byte PUBLISH payload; receipt reconstructs present zero-byte `payload` and present `payload_encoding_id = 0`.
+* *Unfamiliar valid identifier (`65000`):* a `UMessage` with present `payload` (`0xDE 0xAD`) and `payload_encoding_id = 65000` emits _Content Type_ = `"65000"` with unchanged PUBLISH payload `0xDE 0xAD`; receipt reconstructs present `payload` (`0xDE 0xAD`) and present `payload_encoding_id = 65000` without rejecting or altering the identifier.
+====
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-ttl-zero,[dsn&#126;up-transport-mqtt5-ttl-zero&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-ttl-zero]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-ttl-zero~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet conveying a uProtocol message whose `UAttributes.ttl` is `0` (no expiration), the MQTT 5 transport *MUST NOT* set the _Message Expiry Interval_ property or User Property [key: _6_] (the TTL User Property), because MQTT applies no expiry only when _Message Expiry Interval_ is absent whereas an interval of `0` denotes a zero-second lifetime (source: MQTT Version 5.0, edition of 7 March 2019, section 3.3.2.3.3 Message Expiry Interval).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-ttl-positive,[dsn&#126;up-transport-mqtt5-ttl-positive&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-ttl-positive]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-ttl-positive~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet conveying a uProtocol message whose `UAttributes.ttl` is greater than `0`, the MQTT 5 transport *MUST* set the _Message Expiry Interval_ property to stem:[expiry := ceil(ttl/1000)].
+
+The _ttl_ property is the one that the User Property [key: _6_] (the TTL User Property) and the _Message Expiry Interval_ carry.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-ttl-positive-user-property,[dsn&#126;up-transport-mqtt5-ttl-positive-user-property&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-ttl-positive-user-property]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-ttl-positive-user-property~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet conveying a uProtocol message with any positive `UAttributes.ttl` (`1` to `4294967295`, including multiples of `1000`), the MQTT 5 transport *MUST* set User Property [key: _6_] (the TTL User Property) to the unsigned decimal string representation (ASCII digits, no sign, no leading zeros) of the original `ttl` value in milliseconds.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-ttl-receiver-expiry,[dsn&#126;up-transport-mqtt5-ttl-receiver-expiry&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-ttl-receiver-expiry]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-ttl-receiver-expiry~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a received MQTT 5 PUBLISH packet conveying a uProtocol message that carries User Property [key: _6_] (the TTL User Property), regardless of whether _Message Expiry Interval_ is absent, `0`, or positive, the receiving MQTT 5 transport *MUST* use that unique valid `key: 6` value in milliseconds together with the message creation timestamp `t_id` from `id` to apply uProtocol expiry (`t_current > t_id + ttl`), and reject any packet whose `key: 6` is malformed, non-positive, outside `1` to `4294967295`, or duplicated rather than falling back to _Message Expiry Interval_ (because MQTT servers decrement _Message Expiry Interval_ in whole seconds while queued).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-ttl-receiver-zero-interval,[dsn&#126;up-transport-mqtt5-ttl-receiver-zero-interval&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-ttl-receiver-zero-interval]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-ttl-receiver-zero-interval~2",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a received MQTT 5 PUBLISH packet conveying a uProtocol message whose _Message Expiry Interval_ is `0` and whose User Property [key: _6_] is absent, the receiving MQTT 5 transport *MUST* reject and discard the packet without delivering it—even if optional legacy fallback is enabled—rather than treating the zero interval as a non-expiring uProtocol message (a unique valid `key: 6` takes precedence under <<dsn-up-transport-mqtt5-ttl-receiver-expiry,TTL User Property expiry>>, whereas an invalid or duplicated `key: 6` rejects without fallback).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-ttl-receiver-fallback,[dsn&#126;up-transport-mqtt5-ttl-receiver-fallback&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-ttl-receiver-fallback]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-ttl-receiver-fallback~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a received MQTT 5 PUBLISH packet conveying a uProtocol message in which User Property [key: _6_] is absent and a positive _Message Expiry Interval_ is present (when both are absent, `ttl` is `0` subject to message validation), for compatibility with legacy publishers the receiving MQTT 5 transport *MAY* convert that positive _Message Expiry Interval_ to milliseconds (`interval * 1000`, evaluated relative to `t_id` from `id`) as a finite fallback TTL estimate—noting that subsecond ceiling rounding can allow late expiry relative to a lost subsecond original TTL (e.g., `1` ms rounded to `1` s) while broker decrement can cause early expiry, and that a receiver declining this fallback rejects packets carrying a positive _Message Expiry Interval_ without `key: 6` rather than treating them as non-expiring.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-ttl-fallback-no-overflow,[dsn&#126;up-transport-mqtt5-ttl-fallback-no-overflow&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-ttl-fallback-no-overflow]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-ttl-fallback-no-overflow~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When a receiving MQTT 5 transport applies the legacy fallback TTL estimate from a positive _Message Expiry Interval_ with User Property [key: _6_] absent, the conversion to milliseconds *MUST NOT* overflow (rejecting intervals above `4,294,967` s or capping at `4,294,967,295` ms without wraparound).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-ttl-fallback-no-unlimited,[dsn&#126;up-transport-mqtt5-ttl-fallback-no-unlimited&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-ttl-fallback-no-unlimited]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-ttl-fallback-no-unlimited~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When a receiving MQTT 5 transport applies the legacy fallback TTL estimate from a positive _Message Expiry Interval_ with User Property [key: _6_] absent, the conversion *MUST NOT* produce an unlimited lifetime (`ttl = 0`) from a finite expiry interval.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-content-type-sender,[dsn&#126;up-transport-mqtt5-content-type-sender&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-content-type-sender]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-content-type-sender~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, the _Content Type_ property carries the uAttributes property _payload_encoding_id_, the identifier defined in the
+xref:../../basics/payload_encoding_registry.adoc[payload-encoding registry].
+_Content Type_ *MUST* be present if and only if the UMessage `payload` field
+is present, including a present zero-length payload.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-content-type-sender-identifier,[dsn&#126;up-transport-mqtt5-content-type-sender-identifier&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-content-type-sender-identifier]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-content-type-sender-identifier~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when the _Content Type_ property is present, _Content Type_ *MUST* be a string representation of the payload-encoding identifier that the UMessage carries in _payload_encoding_id_.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-content-type-sender-decimal,[dsn&#126;up-transport-mqtt5-content-type-sender-decimal&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-content-type-sender-decimal]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-content-type-sender-decimal~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+In an MQTT 5 PUBLISH packet that is used to convey a uProtocol message, when the _Content Type_ property is present, _Content Type_ *MUST* use the decimal string
+representation for the value that it carries.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-content-type-receiver,[dsn&#126;up-transport-mqtt5-content-type-receiver&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-content-type-receiver]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-content-type-receiver~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a received MQTT 5 PUBLISH packet conveying a uProtocol message whose _Content Type_ property carries `UAttributes.payload_encoding_id`, the receiving MQTT 5 transport *MUST* reject any _Content Type_ value that is not a decimal unsigned integer or is greater than `65535` (all other validity and interpretation rules are those of the `payloadEncodingId` attribute).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-content-type-receiver-present-payload,[dsn&#126;up-transport-mqtt5-content-type-receiver-present-payload&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-content-type-receiver-present-payload]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-content-type-receiver-present-payload~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a received MQTT 5 PUBLISH packet that conveys a uProtocol message, when reconstructing a UMessage, when the _Content Type_ property is present, a receiver *MUST* yield a present `payload` (the PUBLISH packet payload, possibly zero-length).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-content-type-receiver-present-encoding-id,[dsn&#126;up-transport-mqtt5-content-type-receiver-present-encoding-id&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-content-type-receiver-present-encoding-id]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-content-type-receiver-present-encoding-id~2",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a received MQTT 5 PUBLISH packet that conveys a uProtocol message, when reconstructing a `UMessage` whose _Content Type_ property is present and valid (`0` through `65535` under <<dsn-up-transport-mqtt5-content-type-receiver,Content Type validation>>), a receiver *MUST* yield a present `payload_encoding_id` equal to that parsed unsigned integer value.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-content-type-receiver-absent-payload,[dsn&#126;up-transport-mqtt5-content-type-receiver-absent-payload&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-content-type-receiver-absent-payload]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-content-type-receiver-absent-payload~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a received MQTT 5 PUBLISH packet that conveys a uProtocol message, when reconstructing a UMessage, when the _Content Type_ property is absent, a receiver *MUST* yield an absent `payload`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-content-type-receiver-absent-encoding-id,[dsn&#126;up-transport-mqtt5-content-type-receiver-absent-encoding-id&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-content-type-receiver-absent-encoding-id]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-content-type-receiver-absent-encoding-id~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a received MQTT 5 PUBLISH packet that conveys a uProtocol message, when reconstructing a UMessage, when the _Content Type_ property is absent, a receiver *MUST* yield an absent `_payload_encoding_id_`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-content-type-receiver-absent-empty-payload,[dsn&#126;up-transport-mqtt5-content-type-receiver-absent-empty-payload&#126;1]>>~
+
+[[dsn-up-transport-mqtt5-content-type-receiver-absent-empty-payload]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-content-type-receiver-absent-empty-payload~1",oft-covers="req~utransport-send-preserve-data~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a received MQTT 5 PUBLISH packet that conveys a uProtocol message, when reconstructing a UMessage, when the _Content Type_ property is absent, a receiver *MUST* require an empty PUBLISH packet payload.
+--
+
+=== Payload
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-payload-mapping,[dsn&#126;up-transport-mqtt5-payload-mapping&#126;2]>>~
+
+[[dsn-up-transport-mqtt5-payload-mapping]]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-payload-mapping~2",oft-covers="req~utransport-send-preserve-payload~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+An MQTT 5 PUBLISH packet that is used to convey a uProtocol message *MUST* contain in its payload the unaltered value of the UMessage's _payload_ field (source: MQTT Version 5.0, edition of 7 March 2019, section 3.3.3 PUBLISH Payload).
+--
+
+
+== MQTT Topic Structure
+
+A producer publishes each message to a _topic_ on an MQTT broker; a client's matching subscriptions select messages for delivery by the broker, subject to message expiry (`ttl` and _Message Expiry Interval_), connection availability, and broker session state (see <<_connection_handling,Connection Handling>>).
+The <<_uuri_encoding_rules,UUri Encoding Rules>> turn the message's `source` and `sink` UUris into topic segments once eligibility has been established.
+
+=== uEntity-2-uEntity Communication
+
+On an in-vehicle broker, _Publish_ messages always use 5-segment Topic Names (carrying only `source`, even when the Publish carries an authority-only `sink` inside User Property `key: 4`), whereas directed messages (_Notification_, _RPC Request_, _RPC Response_) always use 10-segment Topic Names (`source` followed by `sink`); in both cases, an in-vehicle PUBLISH is in-domain only when both Topic Name representability and whole-PUBLISH MQTT 5 wire representability (<<dsn-up-transport-mqtt5-attributes-mapping,whole-PUBLISH intrinsic representability>>) hold, preserving xref:../utransport.adoc#send[Classic `send` evaluation and refusal order].
+Because a 10-segment MQTT 5 Topic Filter never matches a 5-segment Topic Name, any valid registration that can match _Publish_ messages—including an explicit `sinkFilter` whose four path fields are all wildcards—requires broker coverage on the 5-segment Publish filter in addition to any 10-segment directed filter, followed by local exact filtering against both original caller patterns.
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-e2e-topic-names,[dsn&#126;up-transport-mqtt5-e2e-topic-names&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-e2e-topic-names]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-e2e-topic-names~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+The topic name of an MQTT 5 PUBLISH packet containing a _Publish_ UMessage that is published to an _in-vehicle_ broker **MUST** consist of these segments (source: MQTT Version 5.0, edition of 7 March 2019, sections 3.3.2.1 Topic Name and 4.7.1.1 Topic level separator): `{source.authority}/{source.ue_type}/{source.ue_instance}/{source.ue_version}/{source.resource}`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-e2e-topic-names-directed,[dsn&#126;up-transport-mqtt5-e2e-topic-names-directed&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-e2e-topic-names-directed]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-e2e-topic-names-directed~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+The topic name of an MQTT 5 PUBLISH packet containing a _Notification_, _RPC Request_ or _RPC Response_ UMessage that is published to an _in-vehicle_ broker **MUST** consist of these segments (source: MQTT Version 5.0, edition of 7 March 2019, sections 3.3.2.1 Topic Name and 4.7.1.1 Topic level separator): `{source.authority}/{source.ue_type}/{source.ue_instance}/{source.ue_version}/{source.resource}/{sink.authority}/{sink.ue_type}/{sink.ue_instance}/{sink.ue_version}/{sink.resource}`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-e2e-topic-filter-publish,[dsn&#126;up-transport-mqtt5-e2e-topic-filter-publish&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-e2e-topic-filter-publish]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-e2e-topic-filter-publish~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When subscribing via an _in-vehicle_ MQTT 5 broker for any valid `(sourceFilter, sinkFilter)` registration capable of matching _Publish_ UMessages—namely when `sinkFilter` is omitted OR when an explicit `sinkFilter` has all four path fields set to wildcards (`ue_type_id = 0xFFFF`, `ue_instance_id = 0xFFFF`, `ue_version_major = 0xFF`, `resource_id = 0xFFFF`, matching authority-only _Publish_ messages under xref:../utransport.adoc#valid-source-sink-filters[valid Classic source/sink resource IDs])—the MQTT 5 transport *MUST* construct a 5-segment MQTT 5 SUBSCRIBE Topic Filter encoded per <<_uuri_encoding_rules,UUri Encoding Rules>> of the form: `{sourceFilter.authority}/{sourceFilter.ue_type}/{sourceFilter.ue_instance}/{sourceFilter.ue_version}/{sourceFilter.resource}`.
+
+Any coarser 5-segment broker subscription (such as `&#43;/&#43;/&#43;/&#43;/&#43;`) is supplemental only (never a substitute for constructing the exact 5-segment filter), and the transport still evaluates both original caller patterns locally against the decoded `source` and `sink` attributes before delivery (an explicit `sinkFilter` matches matching authority-only _Publish_ messages and never matches a sinkless _Publish_, whereas an omitted `sinkFilter` applies xref:../utransport.adoc#dsn-utransport-registerlistener-sink-filter[the omitted-sink matching rule]).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-e2e-topic-filter-directed,[dsn&#126;up-transport-mqtt5-e2e-topic-filter-directed&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-e2e-topic-filter-directed]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-e2e-topic-filter-directed~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When subscribing via an _in-vehicle_ MQTT 5 broker for a valid `(sourceFilter, sinkFilter)` registration with `sinkFilter` present capable of matching directed _Notification_, _RPC Request_, or _RPC Response_ UMessages (per xref:../utransport.adoc#valid-source-sink-filters[valid Classic source/sink resource IDs]), the MQTT 5 transport *MUST* construct a 10-segment MQTT 5 SUBSCRIBE Topic Filter encoded per <<_uuri_encoding_rules,UUri Encoding Rules>> of the form `{sourceFilter.authority}/{sourceFilter.ue_type}/{sourceFilter.ue_instance}/{sourceFilter.ue_version}/{sourceFilter.resource}/{sinkFilter.authority}/{sinkFilter.ue_type}/{sinkFilter.ue_instance}/{sinkFilter.ue_version}/{sinkFilter.resource}` (in addition to the 5-segment filter required by <<dsn-up-transport-mqtt5-e2e-topic-filter-publish,the Publish filter rule>> whenever `sinkFilter` has all four path fields set to wildcards; any coarser 10-segment broker subscription—such as `&#43;/&#43;/&#43;/&#43;/&#43;/device1/AB/1/1/12CD` alongside its exact counterpart `&#43;/&#43;/&#43;/&#43;/0/device1/AB/1/1/12CD`—is supplemental only, never a substitute for the required exact filters, and the transport still applies both original caller patterns locally against the decoded `source` and `sink` attributes before delivery).
+--
+
+==== Examples
+
+The following topic names send UMessages through an _in-vehicle_ broker. The sending uEntity runs on local authority `device1` with uEntity type ID `3BA`.
+
+.Publishing an event on a topic
+====
+[cols="2,8"]
+|===
+|*Source URI*
+|`up://device1/3BA/1/3/9876`
+
+|*Sink URI*
+|-
+
+|*MQTT Topic Name*
+|`device1/3BA/1/3/9876`
+|===
+====
+
+.Sending a Notification to another uEntity
+====
+[cols="2,8"]
+|===
+|*Source URI*
+|`up://device1/3BA/1/3/8001`
+
+|*Sink URI*
+|`up://device1/AB/2/1/0`
+
+|*MQTT Topic Name*
+|`device1/3BA/1/3/8001/device1/AB/2/1/0`
+|===
+====
+
+.Sending an RPC Request to a service provider
+====
+[cols="2,8"]
+|===
+|*Source URI*
+|`up://device1/3BA/4/3/0`
+
+|*Sink URI*
+|`up:/AB/1/1/2`
+
+|*MQTT Topic Name*
+|`device1/3BA/4/3/0/device1/AB/1/1/2`
+|===
+====
+
+.Sending an RPC Response to a service client
+====
+[cols="2,8"]
+|===
+|*Source URI*
+|`up:/3BA/1/3/67`
+
+|*Sink URI*
+|`up://device1/AB/1/1/0`
+
+|*MQTT Topic Name*
+|`device1/3BA/1/3/67/device1/AB/1/1/0`
+|===
+====
+
+The following topic filters receive UMessages through an _in-vehicle_ broker. The receiving uEntity runs on local authority `device1` with uEntity type ID `AB`.
+
+.Subscribe to a specific topic
+====
+[cols="2,8"]
+|===
+|*Source Filter*
+|`up://*/3BA/FFFF/3/9876`
+
+|*Sink Filter*
+|-
+
+|*MQTT Topic Filter*
+|`\+/3BA/+/3/9876`
+|===
+====
+
+.Receive Notifications and RPC Responses from a particular instance of a specific uEntity
+====
+Under xref:../utransport.adoc#valid-source-sink-filters[valid Classic source/sink resource IDs], `source.resource_id = FFFF` with `sink.resource_id = 0` matches both Notifications (`8000`–`FFFE`) and RPC Responses (`1`–`7FFF`, such as `source.resource_id = 2`) from that instance. To match a single Notification resource only, use its concrete event resource ID (for example `up://device1/3BA/5/4/8001` yielding `device1/3BA/5/4/8001/device1/AB/1/1/0`).
+
+[cols="2,8"]
+|===
+|*Source Filter*
+|`up://device1/3BA/5/4/FFFF`
+
+|*Sink Filter*
+|`up://device1/AB/1/1/0`
+
+|*MQTT Topic Filter*
+|`device1/3BA/5/4/+/device1/AB/1/1/0`
+|===
+====
+
+.Receive all RPC Requests for a specific method (Classic push `registerListener` vs. pull `receive`)
+====
+For Classic push `registerListener`, listening for RPC Requests to a specific method (`12CD`) requires `source.resource_id = 0` (`up://*/FFFF/FFFF/FF/0`, per xref:../utransport.adoc#valid-source-sink-filters[valid Classic source/sink resource IDs]); pairing `source.resource_id = FFFF` with a specific method fails `registerListener` with `UCode.InvalidArgument`.
+Classic pull `receive` takes its own `sourceFilter` and optional `sinkFilter` arguments under xref:../utransport.adoc#receive[the pull receive rules] rather than importing that `registerListener` rejection table.
+If a deployment also maintains an additional, coarser broker subscription (`\+/+/\+/+/+/device1/AB/1/1/12CD`), that subscription does not replace constructing the exact filter below, and the transport still applies the caller's exact filter (`source.resource_id == 0`) locally before delivery.
+
+[cols="2,8"]
+|===
+|*Source Filter*
+|`up://*/FFFF/FFFF/FF/0`
+
+|*Sink Filter*
+|`up:/AB/1/1/12CD`
+
+|*MQTT Topic Filter*
+|`\+/+/\+/+/0/device1/AB/1/1/12CD`
+|===
+====
+
+.Receive all Notifications and RPC Responses for a local uEntity instance
+====
+[cols="2,8"]
+|===
+|*Source Filter*
+|`+up://*/FFFF/FFFF/FF/FFFF+`
+
+|*Sink Filter*
+|`up:/AB/1/1/0`
+
+|*MQTT Topic Filter*
+|`\+/+/\+/+/+/device1/AB/1/1/0`
+|===
+====
+
+.Explicit all-wildcard `(sourceFilter, sinkFilter)` registration: dual 10-segment and 5-segment broker coverage
+====
+Consider a registration on local authority `device1` with `+sourceFilter = up://*/FFFF/FFFF/FF/FFFF+` and explicit `+sinkFilter = up://*/FFFF/FFFF/FF/FFFF+`.
+Because `sinkFilter` has all four path fields set to wildcards, it can match both directed messages (10-segment topics) and authority-only Publish messages (5-segment topics).
+The transport constructs *both* exact MQTT 5 SUBSCRIBE Topic Filters:
+
+* 10-segment directed filter: `&#43;/&#43;/&#43;/&#43;/&#43;/&#43;/&#43;/&#43;/&#43;/&#43;`
+* 5-segment Publish filter: `&#43;/&#43;/&#43;/&#43;/&#43;`
+
+Local exact evaluation of decoded `source` and `sink` attributes then distinguishes three arriving messages:
+
+* *Directed Notification* (`topic = device2/3BA/1/3/8001/device1/AB/1/1/0`, decoded `sink = up://device1/AB/1/1/0`): arrives via the 10-segment filter and is *delivered*.
+* *Authority-only Publish* (`topic = device2/3BA/1/3/9876`, decoded `sink = up://device2/FFFF/FFFF/FF/FFFF` or `up://device1/FFFF/FFFF/FF/FFFF` in User Property `key: 4`): arrives via the 5-segment filter and is *delivered* (including remote authority `device2`, because `sinkFilter.authority_name = *`).
+* *Sinkless Publish* (`topic = device2/3BA/1/3/9876`, User Property `key: 4` absent): arrives via the 5-segment filter and is *excluded locally* because an explicit `sinkFilter` does not match an absent `sink` (by contrast, a registration with `sinkFilter` omitted delivers sinkless Publish messages and local-authority Publish messages targeting `device1`, while excluding authority-only Publish messages targeting `device2`).
+====
+
+=== Device-2-Device Communication
+
+Off-vehicle Device-2-Device (D2D) routing forwards messages between concrete authorities using 2-segment Topic Names (`{source.authority}/{sink.authority}`).
+D2D Topic Name eligibility is evaluated on the original `UMessage` *before* any segment encoding or local-authority substitution, and whole-PUBLISH wire representability (<<dsn-up-transport-mqtt5-attributes-mapping,whole-PUBLISH intrinsic representability>>) applies jointly across the entire packet, following xref:../utransport.adoc#send[Classic `send` evaluation and refusal order]:
+
+1. *Invalid `UMessage` (`UCode.InvalidArgument`, Classic step 1):* any message failing xref:../../basics/uattributes.adoc#def-umessage-send-validation-set[the send validation set]—including a present Publish `sink` with an empty or wildcard `*` `authority_name` or any non-wildcard path field—fails with `UCode.InvalidArgument` (`+dsn~utransport-send-error-invalid-parameter~2+`).
+2. *Earlier contractual pre-mapping refusal (Classic step 2):* if a check placed by the implementation's contract before mapping has already refused a valid message, that refusal is emitted once unchanged with its own result and cause.
+3. *Valid `UMessage` outside the D2D intrinsic domain (`UCode.OutOfRange`, not handed over, Classic step 3):* either (a) the message has no D2D Topic Name image—a valid sinkless Publish (absent `sink`), a valid directed Notification, RPC Request, or RPC Response whose original `sink.authority_name` is empty (such as `up:/AB/1/1/2`), or a valid message whose required authority segment contains an MQTT 5 topic-forbidden character (such as `[v1.a&#43;b]`, <<dsn-up-transport-mqtt5-segment-authority-value,concrete authority domain>>)—or (b) the message fails whole-PUBLISH MQTT 5 wire representability under <<dsn-up-transport-mqtt5-attributes-mapping,whole-PUBLISH intrinsic representability>> (for example, a policy-admitted `RpcRequest` carrying a `65,536`-byte ASCII `token` or `U+0000`, or an encoded packet whose Remaining Length exceeds `268,435,455` bytes). Such messages fail with `UCode.OutOfRange` without handover or substitution (`+dsn~utransport-send-error-unrepresentable~1+`, `+dsn~utransport-send-unrepresentable-not-handed-over~1+`), independent of any smaller broker-negotiated packet limit.
+4. *Eligible, representable `UMessage` (in-domain):* a valid message whose original `sink` is present with a concrete, representable `authority_name` (including a valid authority-only Publish `sink` such as `up://backend/FFFF/FFFF/FF/FFFF`, whose wildcard path fields contribute no segments) and whose whole encoded PUBLISH packet fits MQTT 5's fixed wire limits maps to `{source.authority}/{sink.authority}`. Local-authority substitution (<<dsn-up-transport-mqtt5-segment-authority-empty,empty authority substitution>>) still applies to an empty `source.authority_name` on an eligible message, and never makes an absent or empty-authority `sink` eligible. Any smaller broker-negotiated limit (such as CONNACK _Maximum Packet Size_) fails in-domain at Classic step 4 with the binding's own error code.
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-d2d-topic-names,[dsn&#126;up-transport-mqtt5-d2d-topic-names&#126;4]>>~
+
+[#dsn-up-transport-mqtt5-d2d-topic-names]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-d2d-topic-names~4",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+A valid `UMessage` is eligible for an off-vehicle Device-2-Device (D2D) Topic Name if and only if its `sink` is present, its original `sink.authority_name`—evaluated before any segment encoding or local-authority substitution—is non-empty, non-wildcard, and representable under <<dsn-up-transport-mqtt5-segment-authority-value,the concrete authority segment domain>> (including a valid authority-only _Publish_ `sink` per xref:../../basics/uattributes.adoc#publish-attributes[Publish message attributes], whose wildcard path fields contribute no segments), and its `source` authority segment is likewise representable; the intrinsic domain (xref:../utransport.adoc#def-p1-mapping-intrinsic-domain[intrinsic domain]) of the off-vehicle D2D PUBLISH mapping consists of every valid `UMessage` that satisfies both this D2D Topic Name eligibility and whole-PUBLISH MQTT 5 wire representability under <<dsn-up-transport-mqtt5-attributes-mapping,uAttributes mapping>> (MQTT 5 UTF-8 Encoded String `65,535`-byte and `U+0000` restrictions, fixed field widths, and the fixed `268,435,455`-byte Remaining Length packet maximum). For every such in-domain message published to an _off-vehicle_ broker, the MQTT 5 transport *MUST* construct a 2-segment Topic Name consisting of `{source.authority}/{sink.authority}` (applying <<dsn-up-transport-mqtt5-segment-authority-empty,local-authority substitution>> to an empty `source.authority_name` only after D2D Topic Name eligibility holds; source: MQTT Version 5.0, edition of 7 March 2019, sections 3.3.2.1 Topic Name and 4.7.1.1 Topic level separator).
+
+Valid messages outside this intrinsic domain—whether ineligible for a D2D Topic Name (such as a valid sinkless _Publish_ or a directed message with an empty original `sink.authority_name`) or violating whole-PUBLISH MQTT 5 fixed wire limits (such as a `65,536`-byte `token` or a packet exceeding `268,435,455` bytes Remaining Length)—follow xref:../utransport.adoc#send[Classic `send` evaluation and refusal order] (`UCode.InvalidArgument` first for any invalid `UMessage` such as a malformed present _Publish_ `sink`; an earlier contractual refusal preserved once unchanged; otherwise `UCode.OutOfRange` without handover under `+dsn~utransport-send-error-unrepresentable~1+` and `+dsn~utransport-send-unrepresentable-not-handed-over~1+`, with no destination substitution, truncation, or coercion), whereas exceeding only a smaller broker-negotiated limit remains inside the intrinsic domain and fails at Classic step 4 with the binding's own error code.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-d2d-topic-filter,[dsn&#126;up-transport-mqtt5-d2d-topic-filter&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-d2d-topic-filter]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-d2d-topic-filter~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When subscribing via an _off-vehicle_ MQTT 5 broker to receive UMessages destined for the local device, the MQTT 5 transport *MUST* construct a 2-segment MQTT 5 SUBSCRIBE Topic Filter encoded per <<_uuri_encoding_rules,UUri Encoding Rules>> of the form: `&#43;/{local.authority}`.
+--
+
+==== Examples
+
+.Sending eligible messages vs. refused off-vehicle D2D sends (local authority `vehicle1`)
+====
+* *Two-way D2D RPC and eligible concrete-source messages:* with concrete authorities on both ends, outbound messages from `vehicle1` to `backend` use Topic Name `vehicle1/backend`, and the return RPC Response from `backend` to `vehicle1` reverses the concrete endpoints on Topic Name `backend/vehicle1`:
+** Notification: `source = up://vehicle1/3BA/1/3/8001`, `sink = up://backend/AB/1/1/0` -> Topic Name `vehicle1/backend`;
+** RPC Request (outbound): `source = up://vehicle1/3BA/1/3/0`, `sink = up://backend/AB/1/1/2` -> Topic Name `vehicle1/backend`;
+** RPC Response (return from `backend`): `source = up://backend/AB/1/1/2`, `sink = up://vehicle1/3BA/1/3/0` -> Topic Name `backend/vehicle1`;
+** Authority-only Publish: `source = up://vehicle1/3BA/1/3/8001`, `sink = up://backend/FFFF/FFFF/FF/FFFF` -> Topic Name `vehicle1/backend`.
+* *Local empty-authority `source` shorthand (outbound eligibility only):* a valid message sent from `vehicle1` with local shorthand `source` (for example, `source = up:/3BA/1/3/0`, `sink = up://backend/AB/1/1/2`) is eligible for outbound D2D Topic Name `vehicle1/backend` by local-authority substitution; however, User Property `key: 3` preserves `up:/3BA/1/3/0` verbatim. A remote responder on `backend` cannot send an off-vehicle D2D return response by copying that empty-authority `up:/3BA/1/3/0` literally into `response.sink` (which would be outside the D2D intrinsic domain on the return leg and fail with `UCode.OutOfRange`); returning over D2D requires a concrete authority `up://vehicle1/3BA/1/3/0` (which the client on `vehicle1` correlates with its original local `up:/3BA/1/3/0` via configured local-authority resolution per xref:../../basics/uattributes.adoc#dsn-up-attributes-client-response-match[client response correlation]).
+* *Valid sinkless Publish (`sink` absent):* valid under uProtocol validation, but outside the D2D intrinsic domain; fails `send` with `UCode.OutOfRange` and emits zero PUBLISH packets (assuming no earlier contractual refusal). Use the 5-segment in-vehicle mapping for sinkless local Publish traffic, or supply a concrete authority-only `sink` for D2D forwarding.
+* *Valid directed local sink (`sink = up:/AB/1/1/2`, empty original `authority_name`):* valid on an in-vehicle broker, but outside the D2D intrinsic domain because eligibility is tested before local-authority substitution; fails `send` with `UCode.OutOfRange` and emits zero PUBLISH packets (never substituted to `vehicle1/vehicle1`).
+* *Invalid present Publish `sink` (e.g., `up:/FFFF/FFFF/FF/FFFF`—a structured `UUri` with empty `authority_name == ""`—`+up://*/FFFF/FFFF/FF/FFFF+`, or `up://backend/1/FFFF/FF/FFFF`):* fails Classic send validation (step 1) with `UCode.InvalidArgument` and emits zero PUBLISH packets. (By contrast, the triple-slash string `up:///FFFF/FFFF/FF/FFFF` is rejected earlier as a URI parse failure under xref:../../basics/uri.adoc#uri-definition[URI grammar] before a `UUri` can be built.)
+* *Concrete authority containing a literal `&#43;` (e.g., RFC 3986 IPvFuture `[v1.a&#43;b]`):* valid UUri syntax, but outside the MQTT 5 intrinsic domain under <<dsn-up-transport-mqtt5-segment-authority-value,the concrete authority domain>>; fails `send` with `UCode.OutOfRange` and emits zero PUBLISH packets.
+* *Fixed MQTT 5 wire maximum vs. smaller broker-negotiated limit:* a policy-admitted `RpcRequest` (`source = up://vehicle1/3BA/1/3/0`, `sink = up://backend/AB/1/1/2`) carrying a `65,536`-byte ASCII `token` exceeds the fixed `65,535`-byte MQTT 5 UTF-8 Encoded String maximum (`key: 10`), so it lies outside the MQTT 5 intrinsic domain (<<dsn-up-transport-mqtt5-attributes-mapping,whole-PUBLISH intrinsic representability>>) and fails at Classic step 3 with `UCode.OutOfRange` and zero PUBLISH packets (even on a broker that negotiated a smaller `16,384`-byte _Maximum Packet Size_). By contrast, a `20,000`-byte ASCII `token` fits every fixed MQTT 5 wire limit and therefore stays inside the intrinsic domain; exceeding that broker's negotiated `16,384`-byte _Maximum Packet Size_ fails at Classic step 4 with the binding's own error code rather than `UCode.OutOfRange`.
+====
+
+.Receiving all UMessages in a back end
+====
+The MQTT 5 topic filter used by uEntities with authority name `backend` for receiving all types of UMessages from uEntities with arbitrary authority names via an _off-vehicle_ broker is:
+
+`&#43;/backend`
+====
+
+[#_uuri_encoding_rules]
+=== UUri Encoding Rules
+
+Once message validity and mapping eligibility hold, each topic segment encodes one UUri field.
+In an MQTT 5 SUBSCRIBE *Topic Filter*, a wildcard field becomes `&#43;` (MQTT 5 forbids `&#43;` in PUBLISH Topic Names; valid concrete message addresses have no wildcards, and the wildcard path of a valid authority-only Publish `sink` never contributes to a 2-level D2D Topic Name).
+On an eligible UUri segment, an empty `authority_name` becomes the local uEntity's host or authority name (never repairing an empty-authority D2D `sink`), a representable concrete `authority_name` (containing no MQTT 5 topic-forbidden character `&#43;`, `#`, `/`, or `NUL`) is encoded verbatim, and every non-wildcard numeric field becomes upper-case base16 without leading zeros (with numeric zero encoded as `0` on fields that admit `0`, such as `ue_version_major` or `resource_id`, whereas valid concrete `ue_instance_id` values span `1`–`FFFE`).
+
+[NOTE]
+====
+*Concrete IPvFuture literals containing `&#43;`:* xref:../../basics/uri.adoc#uri-definition[URI grammar] admits RFC 3986 `IP-literal` authorities including `IPvFuture` sub-delimiters such as `[v1.a&#43;b]`.
+Because `&#43;` is forbidden in MQTT 5 Topic Names and cannot be embedded inside a literal Topic Filter level (MQTT 5 section 4.7.1.3), such an authority is strictly distinct from the UUri wildcard authority `*` and has no verbatim MQTT 5 encoding.
+An implementation never escapes, rewrites, or broadens it to a wildcard `&#43;` level; at `send`, it lies outside the MQTT 5 intrinsic domain (`UCode.OutOfRange`, not handed over).
+====
+
+.Index of MQTT 5 topic segments and governing items
+[cols="2,2,6",options="header"]
+|===
+| Topic Segment
+| UUri Field
+| Governing items
+
+|`authority`
+|`authority_name`
+a| <<dsn-up-transport-mqtt5-segment-authority-wildcard,wildcard authority (Topic Filter only)>>, <<dsn-up-transport-mqtt5-segment-authority-empty,empty authority (local substitution)>>, <<dsn-up-transport-mqtt5-segment-authority-value,concrete representable authority>>
+
+|`ue_type`
+|`ue_type_id`
+a| <<dsn-up-transport-mqtt5-segment-ue-type-wildcard,wildcard type ID (Topic Filter only)>>, <<dsn-up-transport-mqtt5-segment-ue-type-value,concrete type ID>>, <<dsn-up-transport-mqtt5-segment-ue-type-no-leading-zeros,no leading zeros>>
+
+|`ue_instance`
+|`ue_instance_id`
+a| <<dsn-up-transport-mqtt5-segment-ue-instance-wildcard,wildcard instance ID (Topic Filter only)>>, <<dsn-up-transport-mqtt5-segment-ue-instance-value,concrete instance ID>>, <<dsn-up-transport-mqtt5-segment-ue-instance-no-leading-zeros,no leading zeros (`1`–`FFFE`)>>
+
+|`ue_version`
+|`ue_version_major`
+a| <<dsn-up-transport-mqtt5-segment-ue-version-wildcard,wildcard version (Topic Filter only)>>, <<dsn-up-transport-mqtt5-segment-ue-version-value,concrete version>>, <<dsn-up-transport-mqtt5-segment-ue-version-no-leading-zeros,no leading zeros (including `0`)>>
+
+|`resource`
+|`resource_id`
+a| <<dsn-up-transport-mqtt5-segment-resource-wildcard,wildcard resource ID (Topic Filter only)>>, <<dsn-up-transport-mqtt5-segment-resource-value,concrete resource ID>>, <<dsn-up-transport-mqtt5-segment-resource-no-leading-zeros,no leading zeros (including `0`)>>
+
+|===
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-authority-wildcard,[dsn&#126;up-transport-mqtt5-segment-authority-wildcard&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-authority-wildcard]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-authority-wildcard~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 Topic Filter segment for `authority` from a UUri filter's `authority_name`, if `authority_name` is the xref:../../basics/uri.adoc#pattern-matching[wildcard authority], the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the `&#43;` (`U+002B`, Plus Sign) character (MQTT 5 Topic Names never contain `&#43;`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-authority-empty,[dsn&#126;up-transport-mqtt5-segment-authority-empty&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-authority-empty]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-authority-empty~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `authority` from a valid UUri's `authority_name`, if `authority_name` is empty, the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the name of the host/authority that the local uEntity is running on.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-authority-value,[dsn&#126;up-transport-mqtt5-segment-authority-value&#126;2]>>~
+
+[#dsn-up-transport-mqtt5-segment-authority-value]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-authority-value~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `authority` from a UUri's `authority_name`, if `authority_name` is concrete (neither empty nor the xref:../../basics/uri.adoc#pattern-matching[wildcard authority]) and contains no MQTT 5 topic-forbidden character (`&#43;` `U+002B`, `#` `U+0023`, `/` `U+002F`, or `NUL` `U+0000`), the MQTT 5 transport *MUST* encode the segment as the verbatim UTF-8 string representation of `authority_name` (any valid concrete `authority_name` containing a forbidden character—such as an RFC 3986 IPvFuture literal `[v1.a&#43;b]`—is strictly distinct from wildcard `*`, lies outside the MQTT 5 intrinsic domain under xref:../utransport.adoc#def-p1-mapping-intrinsic-domain[intrinsic domain], fails `send` with `UCode.OutOfRange` without handover under Classic step 3 when reached, and has no exact literal MQTT 5 Topic Filter encoding, never being escaped, rewritten, or broadened into a wildcard `&#43;` level).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-ue-type-wildcard,[dsn&#126;up-transport-mqtt5-segment-ue-type-wildcard&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-ue-type-wildcard]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-ue-type-wildcard~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 Topic Filter segment for `ue_type` from a UUri filter's `ue_type_id`, if the uEntity type identifier is the xref:../../basics/uri.adoc#pattern-matching[wildcard type ID], the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the `&#43;` (`U+002B`, Plus Sign) character (MQTT 5 Topic Names never contain `&#43;`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-ue-type-value,[dsn&#126;up-transport-mqtt5-segment-ue-type-value&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-ue-type-value]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-ue-type-value~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `ue_type` from a UUri's `ue_type_id`, if the uEntity type identifier is not the xref:../../basics/uri.adoc#pattern-matching[wildcard type ID], the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the upper-case https://www.rfc-editor.org/rfc/rfc4648#section-8[base16 encoding] of `ue_type_id`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-ue-type-no-leading-zeros,[dsn&#126;up-transport-mqtt5-segment-ue-type-no-leading-zeros&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-ue-type-no-leading-zeros]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-ue-type-no-leading-zeros~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `ue_type` from a UUri's `ue_type_id`, if the uEntity type identifier is not the xref:../../basics/uri.adoc#pattern-matching[wildcard type ID], the MQTT 5 transport *MUST* omit leading `0` characters from the upper-case https://www.rfc-editor.org/rfc/rfc4648#section-8[base16 encoding] of any nonzero `ue_type_id` in the segment (encoding numeric zero as the single character `0`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-ue-instance-wildcard,[dsn&#126;up-transport-mqtt5-segment-ue-instance-wildcard&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-ue-instance-wildcard]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-ue-instance-wildcard~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 Topic Filter segment for `ue_instance` from a UUri filter's `ue_instance_id`, if the uEntity instance identifier is the xref:../../basics/uri.adoc#pattern-matching[wildcard instance ID], the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the `&#43;` (`U+002B`, Plus Sign) character (MQTT 5 Topic Names never contain `&#43;`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-ue-instance-value,[dsn&#126;up-transport-mqtt5-segment-ue-instance-value&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-ue-instance-value]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-ue-instance-value~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `ue_instance` from a UUri's `ue_instance_id`, if the uEntity instance identifier is not the xref:../../basics/uri.adoc#pattern-matching[wildcard instance ID], the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the upper-case https://www.rfc-editor.org/rfc/rfc4648#section-8[base16 encoding] of `ue_instance_id`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-ue-instance-no-leading-zeros,[dsn&#126;up-transport-mqtt5-segment-ue-instance-no-leading-zeros&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-ue-instance-no-leading-zeros]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-ue-instance-no-leading-zeros~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `ue_instance` from a UUri's `ue_instance_id`, for any valid concrete `ue_instance_id` (`1` through `FFFE`, per xref:../../basics/uri.adoc[URI definition]; `0` is not a valid concrete instance ID), the MQTT 5 transport *MUST* omit leading `0` characters from the upper-case https://www.rfc-editor.org/rfc/rfc4648#section-8[base16 encoding] of `ue_instance_id` in the segment.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-ue-version-wildcard,[dsn&#126;up-transport-mqtt5-segment-ue-version-wildcard&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-ue-version-wildcard]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-ue-version-wildcard~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 Topic Filter segment for `ue_version` from a UUri filter's `ue_version_major`, if the uEntity major version is the xref:../../basics/uri.adoc#pattern-matching[wildcard version], the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the `&#43;` (`U+002B`, Plus Sign) character (MQTT 5 Topic Names never contain `&#43;`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-ue-version-value,[dsn&#126;up-transport-mqtt5-segment-ue-version-value&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-ue-version-value]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-ue-version-value~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `ue_version` from a UUri's `ue_version_major`, if the uEntity major version is not the xref:../../basics/uri.adoc#pattern-matching[wildcard version], the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the upper-case https://www.rfc-editor.org/rfc/rfc4648#section-8[base16 encoding] of `ue_version_major`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-ue-version-no-leading-zeros,[dsn&#126;up-transport-mqtt5-segment-ue-version-no-leading-zeros&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-ue-version-no-leading-zeros]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-ue-version-no-leading-zeros~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `ue_version` from a UUri's `ue_version_major`, if the uEntity major version is not the xref:../../basics/uri.adoc#pattern-matching[wildcard version], the MQTT 5 transport *MUST* omit leading `0` characters from the upper-case https://www.rfc-editor.org/rfc/rfc4648#section-8[base16 encoding] of any nonzero `ue_version_major` in the segment (encoding numeric zero as the single character `0`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-resource-wildcard,[dsn&#126;up-transport-mqtt5-segment-resource-wildcard&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-resource-wildcard]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-resource-wildcard~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 Topic Filter segment for `resource` from a UUri filter's `resource_id`, if the resource identifier is the xref:../../basics/uri.adoc#pattern-matching[wildcard resource ID], the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the `&#43;` (`U+002B`, Plus Sign) character (MQTT 5 Topic Names never contain `&#43;`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-resource-value,[dsn&#126;up-transport-mqtt5-segment-resource-value&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-resource-value]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-resource-value~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `resource` from a UUri's `resource_id`, if the resource identifier is not the xref:../../basics/uri.adoc#pattern-matching[wildcard resource ID], the MQTT 5 transport *MUST* encode the segment as the UTF-8 string representation of the upper-case https://www.rfc-editor.org/rfc/rfc4648#section-8[base16 encoding] of `resource_id`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-mqtt5-segment-resource-no-leading-zeros,[dsn&#126;up-transport-mqtt5-segment-resource-no-leading-zeros&#126;1]>>~
+
+[#dsn-up-transport-mqtt5-segment-resource-no-leading-zeros]
+[.specitem,oft-sid="dsn~up-transport-mqtt5-segment-resource-no-leading-zeros~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When constructing an MQTT 5 topic name or filter segment for `resource` from a UUri's `resource_id`, if the resource identifier is not the xref:../../basics/uri.adoc#pattern-matching[wildcard resource ID], the MQTT 5 transport *MUST* omit leading `0` characters from the upper-case https://www.rfc-editor.org/rfc/rfc4648#section-8[base16 encoding] of any nonzero `resource_id` in the segment (encoding numeric zero as the single character `0`, as in the RPC Request example with source resource `0`).
+--
+
+[#_connection_handling]
+== Connection Handling
+
+The transport connects to a broker with a configurable Session Expiry Interval and Clean Start flag.
+When the connection drops, the transport reconnects with an exponential backoff and synchronizes broker subscriptions with its currently active Topic Filters (including wildcard filters) for both CONNACK `Session Present` outcomes: re-subscribing to every active filter when `Session Present = 0`, and reconciling offline registration additions and removals against the resumed broker session when `Session Present = 1` (unless the transport's contract rejects registration changes while disconnected).
+
+[.rule-id]
+~<<req-up-transport-mqtt5-session-config,[req&#126;up-transport-mqtt5-session-config&#126;2]>>~
+
+[[req-up-transport-mqtt5-session-config]]
+[.specitem,oft-sid="req~up-transport-mqtt5-session-config~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+Each transport implementing this specification *MUST* provide means to configure the value of the https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901048[Session Expiry Interval] property of the MQTT CONNECT packet being used when establishing a connection to a broker (source: MQTT Version 5.0, edition of 7 March 2019, section 3.1.2.11.2 Session Expiry Interval).
+--
+
+[.rule-id]
+~<<req-up-transport-mqtt5-clean-start-config,[req&#126;up-transport-mqtt5-clean-start-config&#126;1]>>~
+
+[[req-up-transport-mqtt5-clean-start-config]]
+[.specitem,oft-sid="req~up-transport-mqtt5-clean-start-config~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+Each transport implementing this specification *MUST* provide means to configure the value of the https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901039[Clean Start] flag of the MQTT CONNECT packet being used when establishing a connection to a broker (source: MQTT Version 5.0, edition of 7 March 2019, section 3.1.2.4 Clean Start).
+--
+
+[.rule-id]
+~<<req-up-transport-mqtt5-reconnection,[req&#126;up-transport-mqtt5-reconnection&#126;2]>>~
+
+[[req-up-transport-mqtt5-reconnection]]
+[.specitem,oft-sid="req~up-transport-mqtt5-reconnection~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+Each transport implementing this specification *MUST* re-establish a lost connection to an MQTT broker.
+--
+
+[.rule-id]
+~<<req-up-transport-mqtt5-reconnection-backoff,[req&#126;up-transport-mqtt5-reconnection-backoff&#126;1]>>~
+
+[[req-up-transport-mqtt5-reconnection-backoff]]
+[.specitem,oft-sid="req~up-transport-mqtt5-reconnection-backoff~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When re-establishing a lost connection to an MQTT broker, each transport implementing this specification *MUST* use an exponential backoff strategy.
+--
+
+[.rule-id]
+~<<req-up-transport-mqtt5-resubscribe,[req&#126;up-transport-mqtt5-resubscribe&#126;2]>>~
+
+[#req-up-transport-mqtt5-resubscribe]
+[.specitem,oft-sid="req~up-transport-mqtt5-resubscribe~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+After successful reconnection to an MQTT 5 broker, each transport implementing this specification *MUST* align the broker's Topic Filter subscriptions (including wildcard filters) with the transport's active registrations at reconnection across both CONNACK https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901078[Session Present] outcomes (source: MQTT Version 5.0, edition of 7 March 2019, section 3.2.2.1.1 Session Present): when `Session Present = 0`, by subscribing to every currently active Topic Filter (excluding filters unregistered before or during the disconnect and including filters added before reconnection); and when `Session Present = 1` (resumed broker session), by reconciling the resumed broker session against the active registrations—subscribing to every active Topic Filter not yet acknowledged in that broker session and unsubscribing from every previously acknowledged Topic Filter no longer required by any active registration (or, where the transport's contract disallows offline registration changes, rejecting those changes while disconnected so the acknowledged filter set already matches).
+--
+
+.Reconnection reconciliation across both CONNACK outcomes (offline removal of filter `A` and addition of filter `B`)
+====
+Suppose filter `A` was acknowledged on the broker before a disconnect; while disconnected, the caller unregisters `A` and registers `B` (assuming the transport permits offline registration changes):
+
+[cols="2,3,4",options="header"]
+|===
+| CONNACK `Session Present` | Broker state upon reconnect | Transport action required
+
+| `0` (no session retained)
+| Broker holds no subscriptions
+| Send `SUBSCRIBE` for `B` only (omit removed `A`)
+
+| `1` (session resumed)
+| Broker still holds `A` and lacks `B`
+| Reconcile the resumed session: send `UNSUBSCRIBE` for `A` and `SUBSCRIBE` for `B` so broker filters match `+{B}+`
+|===
+
+If the transport's contract instead disallows offline registration changes, both the offline removal of `A` and offline addition of `B` fail while disconnected, so upon reconnect with `Session Present = 1` the active set and the broker's acknowledged set both remain `+{A}+` without discrepancy.
+====
+
+.Illustrative backoff values for reconnecting to a broker
+====
+An illustrative capped doubling schedule (initial delay `500` ms, capped at `10000` ms) is:
+
+[cols="3,2,2,2,2,2,2",options="header"]
+|===
+| Reconnect attempt | 1 | 2 | 3 | 4 | 5 | `n >= 6`
+| Backoff (ms)      | `500` | `1000` | `2000` | `4000` | `8000` | `10000`
+|===
+====

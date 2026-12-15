@@ -1,0 +1,170 @@
+= Failure map and worked Protobuf example
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Serialized wire failures are handled in their specified check order: refusals decidable before the first heap acquisition happen before that acquisition, earlier metadata and TTL refusals short-circuit later checks, and E2E-protected routes run their wrapper protection checks before inner payload decoding.
+Conditions that still form valid encodings of some value in the wire's format—such as silent corruption to another valid encoding or bytes of a different message type—cannot be detected from payload bytes by a plain serialized format decoder alone and require route-level type agreement or end-to-end protection.
+The Protobuf example applies the main serialized-wire rules to Protocol Buffers binary encoding with concrete schemas and literal bytes, including the boundary between a present empty payload and an absent payload.
+
+Part of xref:README.adoc[Serialized wires and owned values].
+
+[[failures]]
+== What fails, and where
+
+Each failure is handled at its specified check stage in order (earlier refusals keep their cause and count without invoking later checks; on an E2E-protected route, the E2E wrapper's integrity and counter checks run before inner decoding).
+What a plain serialized format decoder can reject _as malformed_ is limited to inputs that its format does not make an encoding of the declared type.
+A decode can still fail on an input that is a valid encoding, without that input being malformed: where materializing the valid value needs a declared allocation that fails, the refusal is a resource refusal, reported apart from a malformed input (see the allocation-failure row below).
+
+[cols="3,2,4",options="header"]
+|===
+| Condition | Detection stage | Governing rules
+
+| Value encoding exceeds route payload bound or provided storage
+| Before sending: decided before the first heap acquisition where the size is already known; otherwise during the write, when the overflow is found. In both cases nothing is sent.
+| <<format-and-encoding.adoc#req-ssr-wire-refuse-oversize,Oversize value refused>>; <<format-and-encoding.adoc#req-ssr-wire-refuse-oversize-nothing-sent,nothing sent before oversize refusal>>; xref:../../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refusal-before-first-heap[refusal decided before first heap acquisition if decidable]
+
+| Value unrepresentable in the declared format
+| Encoding
+| <<format-and-encoding.adoc#req-ssr-wire-unrepresentable-error,Unrepresentable value returns error>>; <<format-and-encoding.adoc#req-ssr-wire-unrepresentable-nothing-sent,nothing sent for unrepresentable value>>
+
+| Wire over-reports written bytes or replaces the payload writer (where memory safety depends on a byte count, a length, or a claim from wire code)
+| After encoding (triggered wherever memory safety depends on a wire-supplied byte count, length, or claim)
+| xref:../heap-claims-and-wire-boundary.adoc#req-ssr-unsafe-wire-no-trusted-count[Element never trusts wire counts for memory safety]; xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-writer-checked[element checks writer after encoding]; xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-replaced-writer-refused[replaced writer refused]; xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-over-report-refused[over-reported byte count refused]
+
+| Frame already refused by an earlier check (metadata admission or TTL)
+| Before the encoding comparison
+| Keeps its earlier refusal; no encoding comparison, no missing-payload check and no extra count: xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-pre-refused-no-compare[no comparison after an earlier refusal]; xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-pre-refused-no-missing-check[no missing-payload check after it]
+
+| Frame with no E2E header on an E2E-protected receive route (its payload is absent, or names an identifier other than the E2E wire's), where it reaches the element's missing-header check because no earlier admission, sender-membership or time check has refused it
+| Before any payload decode or verification wire call (after any earlier metadata decode by an invoking binding's selected wire): the element's missing-header check
+| Refused as `+unprotected+` by the element before it gives the frame's payload to any wire, replacing the mismatch and missing-payload outcomes; the E2E wire never sees the frame's payload. An earlier metadata decode by the wire that an invoking binding selects for frame metadata is separate from payload decoding and verification and can precede this check. A frame that sender membership refuses first keeps that refusal and gets no later check (xref:../e2e/sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-no-ttl-check[membership-refused frame gets no TTL check]). A _present_ zero-length payload naming the E2E wire's own identifier is not such a frame: it is an encoding question, shown in the present-empty row below. Governing rules: xref:../e2e/refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-request-before-wire[unprotected RPC requests fail before wire payload processing]; xref:../e2e/refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-response-before-wire[unprotected RPC responses fail before wire payload processing]; xref:../e2e/refusals-and-unprotected.adoc#sec-scope-ssr-e2e-unprotected-request-topic[unprotected E2E request and topic frame refusal requirements]; xref:../e2e/refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-refusal-named[unprotected-frame refusals report the unprotected variant]
+
+| Non-E2E RPC response tied to a pending call: TTL-admitted non-`Ok` status (any payload encoding identifier—matching or undeclared—or absent payload), or `Ok` with permitted absence
+| At the RPC client, after the tie, any applicable membership check and the TTL check (precedes the undeclared-identifier mismatch check below)
+| Is not refused for its identifier or a missing payload, and completes the call provided this response wins the first qualifying terminal commitment for the still-pending tenure at or before the call deadline `D` (`+t <= D+`); a late attempt supplies no outcome. Preserve any earlier winner and expire only a still-pending call at the first decision after `D` or on a failed required clock read. For example, a TTL-admitted tied non-`Ok` RPC response carrying an unknown payload encoding identifier declared by no route wire completes the call (on a winning commitment by `D`) with zero payload decode calls and zero mismatch counts (cf. xref:../../payload-paths/encoding-comparison.adoc#sec-pp-encoding-exits[encoding comparison Exit 3]). Absence of a payload refusal is distinct from the call's final outcome: xref:../../../up-l2/api/rpc-server-requests.adoc#req-ssr-rpc-failed-response-completes[non-E2E non-Ok responses complete calls after TTL check]; xref:../../../up-l2/api/rpc-server-requests.adoc#req-ssr-rpc-absent-payload-completes[non-E2E Ok responses with permitted absence complete]
+
+| Remaining admitted unprotected receive frame with a present payload whose identifier is declared by no wire of the route (on a composed route, by none of its wires), excluding earlier refusals, E2E `+unprotected+` frames, and the TTL-admitted tied non-`Ok` RPC response exit above
+| Before decoding (after the earlier exits above)
+| Refused under the mismatch cause and counted once (zero payload decode calls): xref:../../payload-paths/encoding-comparison.adoc#req-ssr-wire-encoding-checked[encoding checked before decode]; xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-refused[frames with undeclared encoding identifiers are refused]; xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-mismatch-counted-once[mismatch counted once]; xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-no-trial-wire-decode[no trial decoding across wires]; xref:../../payload-paths/encoding-comparison.adoc#req-ssr-encoding-numeric-compare[numeric comparison including identifier 0]
+
+| RPC request whose header parses, refused before decoding on a route without the E2E wire (check 1 `TTL == 0`, or check 2 undeclared encoding identifier or missing required payload)
+| At the RPC server (checks 1–2)
+| The server produces one answer, with commstatus `+InvalidArgument+`, and attempts to transmit it subject to the route's send policy; a transmission that fails is counted separately from the refusal that produced the answer, and the client then receives no reply. Unparseable headers, expired TTL, unreadable clock and pre-E2E refusals produce no answer at all: xref:../../../up-l2/api/rpc-server-requests.adoc#req-ssr-peer-rpc-check-order[ordered server checks]; xref:../../../up-l2/api/rpc-server-requests.adoc#req-ssr-peer-rpc-undecodable-answered[undecodable request is answered]; xref:../../../up-l2/api/rpc-server-refusals-and-sets.adoc#req-ssr-peer-rpc-unparseable-not-answered[unparseable requests get no answer]; xref:../../../up-l2/api/rpc-server-refusals-and-sets.adoc#req-ssr-peer-rpc-expired-not-answered[expired or clock-unreadable requests get no answer]; xref:../../../up-l2/api/rpc-server-refusals-and-sets.adoc#req-ssr-peer-rpc-pre-e2e-not-answered[pre-E2E refused requests get no answer]
+
+| RPC request whose header parses and passes earlier checks (including E2E protection on a protected route), then fails check 4 inner payload decoding for a reason other than an E2E check
+| At the RPC server (check 4)
+| The server produces one answer, with commstatus `+InvalidArgument+`, on both unprotected and E2E-protected routes, and attempts to transmit it subject to the route's send policy; a failed transmission is counted separately and leaves the client with no reply (E2E check refusals follow the separate E2E server-refusal rules): xref:../../../up-l2/api/rpc-server-requests.adoc#req-ssr-peer-rpc-check-order[ordered server checks]; xref:../../../up-l2/api/rpc-server-requests.adoc#req-ssr-peer-rpc-undecodable-answered[undecodable request is answered]; xref:../e2e/server-refusal-answers.adoc#req-ssr-e2e-refusal-answered[E2E server states the applicable refusal class]
+
+| Malformed input, mid-element truncation, or unaccepted bytes
+| Decoding
+| xref:../wire-contract-and-safety.adoc#req-ssr-wire-no-panic[Panic-free decoding]; xref:../wire-contract-and-safety.adoc#req-ssr-wire-invalid-input-error[invalid input returns decode error]; <<decoding-and-overlay.adoc#req-ssr-wire-decode-failure-valid-slot,failed decode leaves a valid slot value>>; <<decoding-and-overlay.adoc#req-ssr-wire-decode-failure-no-half-owned,a failed decode leaves nothing half-owned>>; <<decoding-and-overlay.adoc#req-ssr-wire-refusal-fixed-size-error,refusal is a returned error>>; <<decoding-and-overlay.adoc#req-ssr-wire-refusal-error-fixed-size,refusal error has fixed size>>
+
+| Earlier exits for a present zero-length payload, checked before the next row (none of them calls an inner or plain payload decoder)
+| Before decoding
+| A non-E2E RPC response tied to a pending call whose commstatus is not `Ok` completes the call once its TTL check admits it and provided this response wins the first qualifying terminal commitment for the still-pending tenure at or before the call deadline `D`, with no payload decode call (row above). On an E2E-protected serialized route, a zero-length payload that names the E2E wire's own identifier does enter the outer E2E wire wrapper and fails its header check (counted once in the E2E counter); on a protected-native route it fails native preflight as `native shape`; in neither case does an inner decoder run (xref:../e2e/refusals-and-unprotected.adoc#sec-e2e-refusals-and-unprotected[missing-header gate precedence]). A zero-length payload naming another identifier on a protected route is refused as `unprotected` (row above).
+
+| Present empty payload (zero-length) that reaches a plain serialized decoder, or the inner decoder of a frame that the E2E wire has accepted
+| Decoding
+| Decode error where the format defines no empty encoding; otherwise decoded to the format-defined value when every allocation at a declared allocation point succeeds. On a serialized wire, if a declared allocation fails and the wire returns a failed-allocation refusal, the Language Library reports `UCode.ResourceExhausted` (distinct from `UCode.InvalidArgument`): xref:../wire-contract-and-safety.adoc#req-ssr-wire-invalid-input-error[error when format defines no empty encoding]; xref:../wire-contract-and-safety.adoc#req-ssr-wire-empty-encoding-decoded[format-defined empty payload decoded]; xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-allocation-failed-read[allocation-failed typed read fails as resource exhausted]
+
+| Present empty frame metadata (selected wire)
+| Metadata decoding
+| Where a route selects the wire to decode frame metadata: decode error if the wire's stated metadata format defines no empty encoding; otherwise decoded to that format-defined metadata value (shared-metadata paths admit no runtime heap allocation permission): xref:../wire-contract-and-safety.adoc#req-ssr-wire-invalid-input-error[error when format defines no empty encoding]; xref:../wire-contract-and-safety.adoc#req-ssr-wire-empty-encoding-metadata-decoded[format-defined empty metadata decoded]; xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-permission-not-shared-metadata[no shared metadata heap permission]
+
+| Message with no payload (absent payload), on an unprotected route
+| Before decoding
+| xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absent-not-decoded[Absent payload never decoded as empty]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-missing-payload[refused with missing_payload on value-requiring routes]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absence-reported[absent payload reported where permitted]
+
+| Allocation failure at a declared allocation point
+| Encoding or decoding
+| *Exhaustion disposition:* the element guarantees an exhaustion error return where the declared resource and failure policy specifies an error return or the covered scope requires *Recoverable exhaustion*; otherwise the declared external failure policy governs exhaustion (while element code never aborts). *Status mapping on returned wire refusal:* the Language Library maps a returned encode allocation refusal to `UCode.ResourceExhausted` on send and a returned decode allocation refusal to `UCode.ResourceExhausted` on typed read: xref:../../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-declared-exhaustion-error[required declared exhaustion is returned as an error]; xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-allocation-failed-send[allocation-failed send fails as resource exhausted]; xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-allocation-failed-read[allocation-failed typed read fails as resource exhausted]; xref:../../../../../../basics/resources/heap-policies.adoc[wire, binding and provider heap policies]; <<allocation-and-guarantees.adoc#guarantees,allocation and stronger guarantees>>
+
+| Corrupted bytes that remain a valid encoding of another value
+| A plain format decoder cannot distinguish these valid encodings; when an E2E wire wraps the route, E2E checks detect covered corruption within the selected profile's residual-error analysis
+| xref:../wire-contract-and-safety.adoc#req-ssr-wire-invalid-input-error[Format validity boundary]; xref:../../../../../elements/up-rust/assumptions-of-use/e2e-selection-and-mechanisms.adoc#aou-seooc-e2e-protection[integrator selects E2E protection where needed]
+
+| Bytes of another message type that decode without error
+| Not detected by untyped format
+| <<format-and-encoding.adoc#req-ssr-wire-no-type-proof,Serialized decode is not type proof>>
+|===
+
+[[open]]
+A successful decode never proves which message type a sender intended: a payload's type is the type declared by its route (<<format-and-encoding.adoc#req-ssr-wire-no-type-proof,serialized decode is not type proof>>).
+Likewise, a message with no payload is never passed to a wire decoder as an empty byte slice (xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absent-not-decoded[absent payloads never decode as empty input]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-no-made-up-value[no fabricated values for absent payloads]).
+
+[[protobuf]]
+== A worked example: Protobuf
+
+The format facts in the "On Protobuf" column rest on the Protocol Buffers documentation at source revision `d75b49a09168103d132dcccf7dc9d6e126ba1f98` (8 October 2026): "Encoding" (https://github.com/protocolbuffers/protocolbuffers.github.io/blob/d75b49a09168103d132dcccf7dc9d6e126ba1f98/content/programming-guides/encoding.md[`content/programming-guides/encoding.md`], sections "Message Structure", "Missing Elements", "Repeated Elements", "Last One Wins", "Groups", "Field Order", "Implications", and "Encoded Proto Size Limitations"), "Language Guide (proto 2)" (https://github.com/protocolbuffers/protocolbuffers.github.io/blob/d75b49a09168103d132dcccf7dc9d6e126ba1f98/content/programming-guides/proto2.md[`content/programming-guides/proto2.md`], sections "Required is Strongly Deprecated" and "Default Field Values"), "Application Note: Field Presence" (https://github.com/protocolbuffers/protocolbuffers.github.io/blob/d75b49a09168103d132dcccf7dc9d6e126ba1f98/content/programming-guides/field_presence.md[`content/programming-guides/field_presence.md`], sections "Presence in Tag-value stream (Wire Format) Serialization" and "Semantic Differences"), and "Feature Settings for Editions" (https://github.com/protocolbuffers/protocolbuffers.github.io/blob/d75b49a09168103d132dcccf7dc9d6e126ba1f98/content/editions/features.md[`content/editions/features.md`], sections `features.field_presence` and `features.repeated_field_encoding`).
+That binary wire encoding is what RFC 9996 (Media Types for Protocol Buffers, July 2026, section 7.1) identifies as version 1; schema language edition (proto2, proto3, or an edition) is separate and noted where relevant.
+Normative behavior of a wire, route, or element is governed strictly by the linked specification items below.
+
+*Shared message used in the examples below:*
+Consider a Protobuf message `Sample` with no required fields: field `1` (`optional uint32 a`, tag `0x08`), field `2` (`optional uint32 b`, tag `0x10`), field `3` (`repeated uint32 vals`, packed tag `0x1A` or unpacked tag `0x18`), and field `4` (`optional bytes note`, tag `0x22`).
+Where the sizing row illustrates a bounded Rust type, `vals` is omitted and `note` is bounded to at most 8 bytes.
+Unless an entry explicitly injects an allocation failure, the format-decoding examples in the table below assume every declared allocation succeeds and every earlier admission or protection gate has already passed.
+
+.The rules for serialized wires, worked through for Protobuf
+====
+[cols="2,5,3",options="header"]
+|===
+| Matter | On Protobuf | Governing rules
+
+| The format
+| Protobuf binary encoding of one message type; the wire declares the payload encoding identifier assigned by the registry and pins the format specification version.
+| <<format-and-encoding.adoc#req-ssr-wire-serialized-format,One declared format>>; <<format-and-encoding.adoc#req-ssr-wire-serialized-format-id-originatable,originatable encoding ID>>; <<format-and-encoding.adoc#req-ssr-wire-serialized-format-spec,format specification>>; <<format-and-encoding.adoc#req-ssr-wire-serialized-format-fixed-version,fixed format spec version>>
+
+| An empty input vs an absent payload
+| For `Sample` (no required field), a present zero-length byte slice (`[]`) is the valid encoding of `Sample` with no field set (readers supply field defaults), so a Protobuf wire decodes it to that message rather than refusing it; required fields exist in proto2 and via the legacy edition setting. This assumes an ordinary unprotected typed route with resources available, and an operation whose payload reaches the Protobuf decoder (none of the earlier exits in the <<failures,failure map>> applies). On such a route, where the wire's declared policy (or a required *Recoverable exhaustion* guarantee) returns an error on exhaustion and decoding the empty input fails at a declared allocation point, the wire returns a failed-allocation refusal and the Language Library reports `UCode.ResourceExhausted`, not `UCode.InvalidArgument`. By contrast, a message with no payload never reaches the Protobuf decoder, and its outcome depends on whether an earlier gate handles it before the presence or missing-header gate: a frame refused earlier—for example, an E2E-protected frame refused by TTL before the missing-header check—keeps that earlier refusal and time count without counting as `+unprotected+` or `missing_payload`; on a non-E2E RPC client route, a timely TTL-admitted tied non-`Ok` response with no payload completes the call with that non-`Ok` commstatus even when the operation requires a response value on `Ok` (zero decode calls, zero `missing_payload` or mismatch counts); only once a frame actually reaches the relevant presence or missing-header gate with no earlier exit applying is an absent payload refused as `missing_payload` on an ordinary value-requiring operation of an unprotected route, reported as absent where an unprotected operation permits absence, or refused and counted as `+unprotected+` on an E2E-protected route.
+| xref:../wire-contract-and-safety.adoc#req-ssr-wire-invalid-input-error[Invalid input error]; xref:../../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-declared-exhaustion-error[required declared exhaustion returned as error]; xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-allocation-failed-read[allocation-failed typed read fails as resource exhausted]; xref:../wire-contract-and-safety.adoc#req-ssr-wire-empty-encoding-decoded[format-valid empty payload decoded]; xref:../../payload-paths/payload-presence.adoc#req-ssr-encoding-absent-not-decoded[absent payload not decoded]
+
+| An input that ends early
+| Under the table-wide resources-available premise (every declared allocation succeeds), truncation inside a tag, varint, length-delimited field, or group is malformed and returns a decode error: for example, `08 01 10 80` encodes `a = 1` cleanly (`08 01`) followed by tag `10` (`b`) and an unfinished continuation byte `80`, so decoding fails with a decode error. (Where a valid prefix performs a declared allocation before a malformed tail and that allocation fails first, the resource refusal takes precedence, as case (3) of the slot-decoding row below demonstrates.) Truncation cleanly after a complete field—such as `08 01` alone—remains a valid encoding of `Sample { a: Some(1), .. }` whenever every required field is present; a plain format decoder cannot detect that cut from payload bytes alone.
+| xref:../wire-contract-and-safety.adoc#req-ssr-wire-invalid-input-error[Invalid typed input returns decode error]
+
+| Unknown fields
+| Well-formed fields unknown to the message type are valid Protobuf encodings and produce no decode error.
+| <<format-and-encoding.adoc#req-ssr-wire-serialized-accepts-format,Decodes everything format allows>>; <<format-and-encoding.adoc#req-ssr-wire-serialized-no-leniency,no added leniency>>; <<format-and-encoding.adoc#req-ssr-wire-serialized-no-default,no implicit wire defaults>>
+
+| Multiple valid encodings of one value
+| Distinct fields may arrive interleaved in any order (for example, `10 02 08 01` and `08 01 10 02` both decode to `a = 1, b = 2`), and repeated numeric/boolean/enum fields may be packed or unpacked while preserving element order within the repeated field (`1A 02 01 02` and `18 01 18 02` both yield `vals = [1, 2]`, whereas `18 02 18 01` yields a different value `[2, 1]`). By contrast, duplicate occurrences of a singular scalar follow last-one-wins (`08 01 08 05` decodes to `a = 5`, while `08 05 08 01` decodes to `a = 1`). On a separate implicit-presence schema (fields without presence tracking, unlike the explicit `optional` fields in `Sample`), default values may be omitted or included; on `Sample` itself, `[]` decodes to `a: None` (absent) whereas `08 00` decodes to `a: Some(0)` (present with value `0`). The decoder accepts every format-valid variant regardless of which variant its own encoder writes (default encoder choices depend on schema edition and feature settings).
+| xref:../wire-contract-and-safety.adoc#req-ssr-wire-invalid-input-error[Format validity]; <<format-and-encoding.adoc#req-ssr-wire-serialized-accepts-format,decodes everything format allows>>; xref:../wire-contract-and-safety.adoc#req-ssr-wire-empty-encoding-decoded[empty payload decoding]
+
+| Repeatable encoding
+| Protobuf does not require deterministic serialization globally. An ordinary up-rust Protobuf wire fixes every open encoder choice so encoding the same value always emits identical bytes: for example, on `Sample` it always writes fields in field-number order (`08 01 10 02`), always packs repeated numeric fields (`1A 02 01 02`), and preserves explicit presence (`[]` for `Sample { a: None, .. }` versus `08 00` for `Sample { a: Some(0), .. }`, never omitting a present zero on `Sample`). On a separate implicit-presence schema (such as a proto3 message with `uint32 a = 1;` without `optional`), the encoder fixes the open choice by always omitting a default-valued field (`0` encodes as `[]`), while its decoder still accepts the explicit zero encoding (`08 00`) as value `0` alongside the other format-valid alternatives (`10 02 08 01` or `18 01 18 02`). For a sequenced wire, replaying the same input value sequence from equal starting states produces the same encodings in the same order (xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-repeatable-sequenced[sequenced wire encodes equal states identically]; xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-repeatable-sequenced-order[sequenced wire preserves encoding order from equal states]).
+| xref:../heap-claims-and-wire-boundary.adoc#req-ssr-wire-repeatable-ordinary[Ordinary serialized wire encodes values deterministically]
+
+| Sizing and oversize refusal
+| Size is computed from the value and the encoder's fixed choices and can be reported as exact. Distinguish four bounds: (1) *Format ceiling:* Protobuf caps every message below 2 GiB. (2) *Enforced encoder cap:* any lower limit that the wire or encoder enforces. (3) *Largest reachable encoding for the declared type and encoder:* for the bounded `Sample` variant (`a: u32`, `b: u32`, `note` of at most 8 bytes, no `vals`), the largest reachable output is `6 + 6 + 10 = 22` bytes (each `u32` at `u32::MAX` takes 1 tag byte + 5 varint bytes; an 8-byte `note` takes 1 tag byte `0x22` + 1 length byte `0x08` + 8 bytes); for a type with unbounded strings, bytes, or repeated fields, the largest encoding that the type and encoder can actually produce can lie strictly below both the format ceiling and any enforced cap, so neither of those is assumed attainable (xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#protobuf[packed `fixed32` witness]: largest reachable 2,147,483,646 bytes against an unreachable ceiling of 2,147,483,647). (4) *Route payload bound:* if the route sets a 16-byte payload bound, a 22-byte `Sample` is valid in the format and within the encoder's 22-byte maximum yet refused before sending anything.
+| <<format-and-encoding.adoc#req-ssr-wire-largest-encoding-stated,Largest encoding stated>>; <<format-and-encoding.adoc#req-ssr-wire-exact-size,exact reported size>>; <<format-and-encoding.adoc#req-ssr-wire-refuse-oversize,oversize value refused>>; <<format-and-encoding.adoc#req-ssr-wire-refuse-oversize-nothing-sent,nothing sent before refusal>>
+
+| Decoding into a slot
+| A Protobuf merge routine depends on prior message contents, so a wire wrapping merge cannot simply merge onto the previous slot value. Suppose the slot holds prior value `V_prev`, which owns heap buffer `B_prior`, and compare three runs. +
+(1) *Success (resources available),* `22 01 41`: field `note` with the one byte `41`. Decoding acquires buffer `B_note` for that byte and succeeds; the slot then holds `Sample { note: Some([0x41]), .. }`, which owns `B_note`, no stale field of `V_prev` survives, and `V_prev` (with `B_prior`) ends exactly once. +
+(2) *Malformed-tail refusal (resources available),* `22 01 41 10 80`: the same field followed by tag `10` and the unfinished varint `80` for `b`. With declared allocations succeeding, decoding acquires `B_note` and then fails on the malformed tail with a decode error (typed-read status `UCode.InvalidArgument`); the wire releases `B_note` exactly once, because the failed attempt acquired it, delivers no partial value, and leaves the slot holding a valid value: either `V_prev` unchanged and still owning `B_prior`, or a valid replacement that holds no buffer acquired by the failed attempt, with the displaced `V_prev` ended exactly once (in either order). +
+(3) *Prefix allocation failure on the same bytes,* `22 01 41 10 80`: rerun the identical input while injecting a returning failure on the declared allocation of `B_note` (under a policy or required *Recoverable exhaustion* guarantee that returns an error on exhaustion). Because the prefix allocation fails before the decoder reaches the malformed tail `10 80`, the wire returns a failed-allocation resource refusal rather than a decode error, the Language Library maps that typed read to `UCode.ResourceExhausted` (distinct from `UCode.InvalidArgument`), nothing is half-owned, and the slot retains a valid value as above.
+| <<decoding-and-overlay.adoc#req-ssr-wire-decode-replaces-slot,Decoding replaces slot value>>; <<decoding-and-overlay.adoc#req-ssr-wire-decode-input-only,decode depends on input alone>>; <<decoding-and-overlay.adoc#req-ssr-wire-decode-failure-valid-slot,failed decode leaves a valid slot value>>; <<decoding-and-overlay.adoc#req-ssr-wire-decode-failure-no-half-owned,a failed decode leaves nothing half-owned>>; xref:../wire-contract-and-safety.adoc#req-ssr-wire-invalid-input-error[invalid typed input returns decode error]; xref:../../../../../../up-l1/wires/serialized/decoding-refusals-and-examples.adoc#req-sdk-serialized-status-allocation-failed-read[allocation-failed typed read fails as resource exhausted]
+
+| Ownership and the heap
+| Heap use depends on the wire and Rust type, not on Protobuf itself. Decoding strings, bytes, or repeated fields into growable buffers requires declaring decode allocation and allocator policy (admitted as ordinary ownership); decoding fixed-size fields while discarding unknown fields can claim heap class `none`.
+| <<decoding-and-overlay.adoc#req-ssr-wire-decoded-value-owned,Owned decoded values>>; <<decoding-and-overlay.adoc#req-ssr-wire-decoded-value-static-refs,static or shared references>>; xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class]; xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-wire-declares[wire heap class]; xref:../../../../../../basics/resources/heap-policies.adoc[wire, binding and provider heap policies]; xref:../../../basics/resources/heap-ordinary-permits.adoc#req-ssr-guarantee-ordinary-not-refused[ordinary serialized routes]; <<allocation-and-guarantees.adoc#guarantees,allocation and stronger guarantees>>
+
+| Type identity
+| Protobuf bytes carry no message type name, so bytes of one message type can decode cleanly as another without error.
+| <<format-and-encoding.adoc#req-ssr-wire-no-type-proof,Serialized decode is not type proof>>
+
+| Transport independence
+| A Protobuf wire runs on both Zero-Copy and Owned bindings: Zero-Copy writes directly into the transmit slot, while Owned writes into setup-reserved storage with no element staging by the wire, and the Owned binding then makes exactly one copy of the payload at each transfer, on sending and on receiving, by its own declared operation.
+| xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-written-once[Single payload write]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-written-into-loan[Zero-Copy direct slot write]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-written-into-reserved-storage[Owned reserved storage]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-not-staged[no element staging]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-handoff-copy-once[Owned binding copies payloads at each transfer]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-handoff-one-copy[at most once]; xref:../../payload-paths/payload-writes-and-reads.adoc#req-ssr-payload-handoff-copy-declared[by its declared operation]
+|===
+====

@@ -1,0 +1,1149 @@
+= up-rust SEooC requirements: basics/uuid
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Every `up-rust` message ID uses UUIDv7 format and is produced by a dedicated per-route generator seeded once during initialization from platform entropy.
+In runtime mode, generation runs without heap allocation or panic — including on a thread's first eligible call and while the wall clock is unreadable — and refuses whenever producing an ID would repeat a generator input within its stated period (2^64^ IDs per route on every supported profile, host and MCU alike).
+For the conditional narrowed 32-bit-sequence generator model (not used on current supported profiles), two independent guards additionally refuse after 2^31^ successes within one 64 ms bucket and on unreadable-clock calls while last good time is saturated at its signed 32-bit 64 ms tick limits.
+Cross-restart collision probability is explicitly quantified; any claim that message IDs never repeat across restarts requires a checked persistent construction rather than initialization entropy alone.
+
+Part of xref:README.adoc[basics safety overlays].
+The platform-neutral UUID rules appear in xref:../../../../basics/uuid.adoc#uuid-overview[the UUID overview]; integrator assumptions for cross-restart non-repeating IDs appear in xref:../../../elements/up-rust/assumptions-of-use/lola-identity-and-clauses.adoc#aou-seooc-ids-never-repeat[restart-unique message IDs] and xref:../../../elements/up-rust/assumptions-of-use/lola-identity-and-clauses.adoc#aou-seooc-ids-not-entropy-only[non-entropy-only restart uniqueness].
+
+== Message ID uniqueness and generation
+
+[[sec-ssr-ids-uniqueness-and-format]]
+=== Uniqueness and UUIDv7 format
+
+Request correlation depends on distinguishing messages across time and reuse, and uProtocol specifies UUIDv7 for message IDs in `UAttributes` (xref:../../../../basics/uuid.adoc#uuid-overview[UUID overview], `+dsn~uuid-spec~2+`).
+Every generated ID uses UUIDv7 format, and the generator refuses whenever producing an ID would repeat an input within its stated period.
+
+[.rule-id]
+~<<def-ssr-ids-generator-input,[def&#126;ssr-ids-generator-input&#126;2]>>~
+
+[[def-ssr-ids-generator-input]]
+[.specitem,oft-sid="def~ssr-ids-generator-input~2",oft-title="Message-ID generator input, period, rollover and restart boundaries",oft-tags="SafetyUpRustCore"]
+--
+[[sec-ssr-ids-generator-input]]A message ID's _input_ for a route's generator is the three-part tuple `(carried time, route sequence counter value, route seeded value)`:
+
+* *Carried time:* a UUIDv7 Unix millisecond value in 0 to 2^48^ − 1 inclusive—specifically, the wall-clock millisecond read for the call when readable, or the route's _last good time_ while the wall clock cannot be read. On every supported full-width profile, the route's full-width last good time is initialized from the successful wall-clock read required on runtime entry (xref:../up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-clock-unreadable-refused[runtime-entry wall-clock check]) and updated to the latest good wall-clock reading on every subsequent readable call (including a backward good reading, following the latest good reading rather than a high-water mark).
+* *Route sequence counter value:* the candidate sequence counter value assigned for this ID on that route.
+* *Route seeded value:* the seed fixed for the lifetime of that generator at initialization.
+
+Two inputs are _equal_ only when all three parts are equal.
+
+*Period and rollover.*
+A generator's _period_ starts when the generator is seeded at initialization and spans the stated number of issued IDs for that generator (<<req-ssr-ids-period-stated,each generator's period is stated>>: 2^64^ IDs per route on every supported profile, including narrow atomic targets; the conditional 32-bit items below remain conditional on a generator with a 32-bit sequence and do not replace the supported 2^64^ period).
+The repeat check compares each candidate against inputs already issued in the current period of that generator, including the candidate that would wrap the sequence counter, before any rollover.
+At the end of the supported 2^64^ period (closed before sequence wrap, xref:platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-windows[narrowed-value and finite period limits]): the 2^64^-th ID since seeding is admitted; every subsequent call on that generator—whether its carried time equals an earlier timestamp `T` or advances to a fresh timestamp `T + 1`, and on any retry after refusal—is refused (<<req-ssr-ids-period-exhausted-refusal,message-ID generation refused after period exhaustion>>) without rolling over the sequence, resetting the comparison history, or starting a fresh period, and each refusal is counted under <<req-ssr-ids-refusal-counted,the specified message-ID generation refusals are counted>>.
+
+*Restarts.*
+A restart seeds a new generator and starts a separate comparison period; inputs are compared only within one period of one generator.
+Cross-restart collision probability and restart-uniqueness guarantees are governed separately by <<sec-ssr-ids-collision-residuals,stated collision residuals>>, <<sec-ssr-ids-no-repeat-restarts,never-repeating message IDs across restarts>>, and the neutral creator's message-ID rule (xref:../../../../basics/uattributes.adoc#dsn-up-attributes-id[unique UUIDv7 per message across restarts], `+dsn~up-attributes-id~3+`), which requires regenerating before issue when a repeat is detected and so forbids deliberate reissue. (The UUID overview at xref:../../../../basics/uuid.adoc#uuid-overview[UUID overview] governs UUIDv7 format only and states no non-reissue rule.)
+
+*Three distinct notions.*
+_Input equality_ is the equality of two three-part inputs of one generator within one period, which <<req-ssr-ids-unique,message-ID generation refuses repeated input>> governs.
+_Coincident output bits_ are two issued IDs whose 128 bits happen to coincide without equal inputs (for example, IDs of different generators or of different starts), whose chance is quantified by the <<sec-ssr-ids-collision-residuals,stated collision residuals>>.
+_Deliberate reissue_ is knowingly giving a different message an ID already issued to an earlier message of the same creator, which the neutral creator's message-ID rule cited above forbids.
+--
+
+[.rule-id]
+~<<req-ssr-ids-unique,[req&#126;ssr-ids-unique&#126;1]>>~
+
+[[req-ssr-ids-unique]]
+[.specitem,oft-sid="req~ssr-ids-unique~1",oft-title="Message-ID generation refuses repeated input",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Refusal to generate.*
+The element's message-ID generator *MUST* refuse to generate where generating would repeat a message ID's <<def-ssr-ids-generator-input,input>> within its stated <<def-ssr-ids-generator-input,period>> (<<req-ssr-ids-period-stated,each generator's period is stated>> and <<req-ssr-ids-period-in-package,generator period statement is in configuration package>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-uf1,UF1>>, <<case-uf2,UF2>>, <<case-uf3,UF3>>, <<case-uf4,UF4>>)
+
+[.rule-id]
+~<<req-ssr-ids-period-exhausted-refusal,[req&#126;ssr-ids-period-exhausted-refusal&#126;1]>>~
+
+[[req-ssr-ids-period-exhausted-refusal]]
+[.specitem,oft-sid="req~ssr-ids-period-exhausted-refusal~1",oft-title="Message-ID generation refuses every call after the end of the generator's period",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Refusal to generate.*
+The element's message-ID generator *MUST* refuse every call made after it has issued the 2^64^-th ID since its seeding.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-uf1,UF1>>, <<case-rb1,RB1>>)
+
+[.rule-id]
+~<<req-ssr-ids-uuidv7,[req&#126;ssr-ids-uuidv7&#126;1]>>~
+
+[[req-ssr-ids-uuidv7]]
+[.specitem,oft-sid="req~ssr-ids-uuidv7~1",oft-title="Message IDs are UUIDv7",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Every message ID the element generates *MUST* be a UUIDv7, as up-spec's rules require.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-uf5,UF5>>)
+
+[[sec-ssr-ids-uniqueness-and-format-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-uf1]]UF1
+| test
+a|
+* On the supported full-width generator (2^64^ period), record the seeded value and setup wall-clock reading `t_setup_ms`:
+** *First-call unreadable fallback:* enter runtime mode (requiring a readable wall clock at entry under xref:../up-l1/runtime/mode-entry.adoc#req-ssr-mode-entry-clock-unreadable-refused[runtime-entry wall-clock check]), immediately fault the wall clock before the first runtime generation call, and expect the first eligible call to succeed carrying `t_setup_ms`;
+** *Backward step then unreadable fallback:* take a readable call at `t1`, step the wall clock backward to a valid earlier reading `t2 < t1`, generate a readable ID carrying `t2`, then fault the wall clock and expect the next unreadable call to carry `t2` (confirming the latest good reading replaces the fallback);
+** *Large sample:* drive the wall clock across readable and unreadable intervals and verify zero equal three-part inputs within the period.
+* *Period boundary (both next candidates and retry):* advance the generator via test hook to the 2^64^-th ID since seeding (first ID carried time `T`); expect the 2^64^-th ID to be admitted, then exercise (a) a next call with carried time still `T`, (b) a next call with carried time advanced to `T + 1`, and (c) a retry after refusal—expecting refusal on all three without rolling over the sequence or starting a new period, and expecting the refusal counter to increment for each refusal (<<req-ssr-ids-period-exhausted-refusal,refusal after the end of the period>>; <<req-ssr-ids-refusal-counted,specified refusals counted>>).
+* *Restart:* restart the route; expect a new seeding and a new comparison period, comparing inputs only within each period (never issuing a known duplicate to a different message across starts—the deliberate-reissue restriction of the neutral creator's message-ID rule, xref:../../../../basics/uattributes.adoc#dsn-up-attributes-id[unique UUIDv7 per message across restarts], distinct from input equality and from coincident output bits as <<def-ssr-ids-generator-input,generator input>> separates them; cross-restart residual and persistent construction are checked in <<case-cr1,CR1>> and <<case-nr2,NR2>>).
+a|
+* <<req-ssr-ids-unique,Message-ID generation refuses repeated input>>
+* <<req-ssr-ids-period-exhausted-refusal,Message-ID generation refused after period exhaustion>>
+
+| [[case-uf2]]UF2
+| test
+a|
+* _Conditional (narrowed 32-bit-sequence generator model only; record non-applicability on supported full-width profiles):_ drive an unreadable-clock outage through 2^31^ generated IDs followed by 2^31^ refused calls via test hook.
+* Expect refusal once the 2^31^ bucket bound is reached and zero repeated inputs across all generated IDs.
+a|
+* <<req-ssr-ids-unique,Message-ID generation refuses repeated input>>
+
+| [[case-uf3]]UF3
+| test
+a|
+* Generate a readable ID on a route at wall-clock reading `t1`, step the wall clock backward to a valid earlier reading `t2 < t1`, generate a readable ID carrying `t2`, then fault the wall clock and generate again.
+* Expect the route sequence counter value to take its next value on every issued ID regardless of carried time, so no three-part input repeats (or a refusal once a stated bound is reached): the carried time goes backward from `t1` to `t2`, and the next call while the wall clock is unreadable reuses `t2` as last good time with a fresh sequence value.
+* The carried time, and therefore the numeric or lexicographic order of the issued UUIDs, can go backward; this case does not check UUID ordering.
+a|
+* <<req-ssr-ids-unique,Message-ID generation refuses repeated input>>
+
+| [[case-uf4]]UF4
+| test
+a|
+* Initialize a route with the wall clock at epoch `0`, generate IDs, then step the wall clock forward to the current wall time and continue generating.
+* Expect zero repeated inputs across the transition.
+a|
+* <<req-ssr-ids-unique,Message-ID generation refuses repeated input>>
+
+| [[case-uf5]]UF5
+| test
+a|
+* Inspect version, variant, and timestamp fields of generated message IDs across normal and unreadable-clock paths.
+* Expect every generated ID to conform to UUIDv7 layout rules.
+a|
+* <<req-ssr-ids-uuidv7,Message IDs are UUIDv7>>
+|===
+
+[[sec-ssr-ids-per-route-seeding]]
+=== Per-route generator and initialization seeding
+
+For each route, the 74 bits beyond the millisecond come from a dedicated per-route generator (<<req-ssr-ids-generator-per-route,route message IDs come from that route's generator>>), with at most one generator supplying that route (<<req-ssr-ids-generator-one-per-route,at most one message-ID generator per route>>). Each generator is seeded (<<req-ssr-ids-seeded-once,each route's message-ID generator is seeded>>) at most once (<<req-ssr-ids-seeded-at-most-once,route message-ID generator seeded at most once>>) from initialization-only entropy (<<req-ssr-ids-seed-initialization-entropy,message-ID generator seeds come from initialization-only entropy>>).
+
+[.rule-id]
+~<<req-ssr-ids-generator-per-route,[req&#126;ssr-ids-generator-per-route&#126;1]>>~
+
+[[req-ssr-ids-generator-per-route]]
+[.specitem,oft-sid="req~ssr-ids-generator-per-route~1",oft-title="Each route's message IDs come from a generator of that route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The 74 bits beyond the millisecond of the element's message IDs *MUST* come, for each route, from a generator of that route.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-idg1,IDG1>>)
+
+[.rule-id]
+~<<req-ssr-ids-generator-one-per-route,[req&#126;ssr-ids-generator-one-per-route&#126;1]>>~
+
+[[req-ssr-ids-generator-one-per-route]]
+[.specitem,oft-sid="req~ssr-ids-generator-one-per-route~1",oft-title="No more than one message-ID generator supplies each route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+For each route, the 74 bits beyond the millisecond of the element's message IDs *MUST* come from no more than one generator.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-idg1,IDG1>>)
+
+[.rule-id]
+~<<req-ssr-ids-seeded-once,[req&#126;ssr-ids-seeded-once&#126;1]>>~
+
+[[req-ssr-ids-seeded-once]]
+[.specitem,oft-sid="req~ssr-ids-seeded-once~1",oft-title="Each route's message-ID generator is seeded",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* have each route's message-ID generator seeded.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-idg1,IDG1>>)
+
+[.rule-id]
+~<<req-ssr-ids-seeded-at-most-once,[req&#126;ssr-ids-seeded-at-most-once&#126;1]>>~
+
+[[req-ssr-ids-seeded-at-most-once]]
+[.specitem,oft-sid="req~ssr-ids-seeded-at-most-once~1",oft-title="Each route's message-ID generator is seeded no more than once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* have each route's message-ID generator seeded no more than once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-idg1,IDG1>>)
+
+[.rule-id]
+~<<req-ssr-ids-seed-initialization-entropy,[req&#126;ssr-ids-seed-initialization-entropy&#126;1]>>~
+
+[[req-ssr-ids-seed-initialization-entropy]]
+[.specitem,oft-sid="req~ssr-ids-seed-initialization-entropy~1",oft-title="Message-ID generator seeds come from initialization-only entropy",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* seed each route's message-ID generator from initialization-only entropy (xref:platform/init-services-and-entropy.adoc#req-ssr-platform-entropy[initialization entropy comes from a declared source], xref:platform/init-services-and-entropy.adoc#req-ssr-platform-entropy-contract-stated[initialization entropy uses source with stated contract], xref:platform/init-services-and-entropy.adoc#req-ssr-platform-entropy-os-collision-stated[OS entropy contract states restart collision probability], xref:platform/init-services-and-entropy.adoc#req-ssr-platform-entropy-persistent-storage-stated[persistent entropy contract states storage across restarts] and xref:platform/init-services-and-entropy.adoc#req-ssr-platform-entropy-persistent-advance-stated[persistent entropy contract states advancement across restarts]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review, test (<<case-idg2,IDG2>>)
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-idg1]]IDG1
+| test
+a|
+* Open two routes with instrumented generator construction and seeding, then send messages on both routes.
+* Expect each route's 74 non-millisecond bits to come from exactly one generator owned by that route, seeded once during initialization with its seed counter remaining at `1` across runtime traffic.
+a|
+* <<req-ssr-ids-generator-per-route,Route message IDs come from that route's generator>>
+* <<req-ssr-ids-generator-one-per-route,At most one message-ID generator per route>>
+* <<req-ssr-ids-seeded-once,Each route's message-ID generator is seeded>>
+* <<req-ssr-ids-seeded-at-most-once,Route message-ID generator seeded at most once>>
+
+| [[case-idg2]]IDG2
+| review, test
+a|
+* *review:* Artifact: generator seed initialization path and platform entropy contract. Accept when seeds originate solely from the declared initialization-only entropy source.
+* *test:* Run with a stubbed platform entropy source recording read timestamps; expect reads only during initialization and zero reads after entering runtime mode.
+a|
+* <<req-ssr-ids-seed-initialization-entropy,Message-ID generator seeds come from initialization-only entropy>>
+|===
+
+[[sec-ssr-ids-collision-residuals]]
+=== Stated collision residuals and derivations
+
+Random seeding quantifies the probability of chance collisions rather than guaranteeing that independent starts differ.
+The element therefore states both the residual probability and its derivation across four scopes so integrators can verify correlation risk.
+
+[.rule-id]
+~<<def-ssr-ids-collision-exposure-basis,[def&#126;ssr-ids-collision-exposure-basis&#126;1]>>~
+
+[[def-ssr-ids-collision-exposure-basis]]
+[.specitem,oft-sid="def~ssr-ids-collision-exposure-basis~1",oft-title="Event and exposure basis of a stated message-ID collision residual",oft-tags="SafetyUpRustCore"]
+--
+A stated chance-collision probability for message IDs of one source refers to a named _event_ over a named _exposure basis_, made of these parts:
+
+* *Event:* either one specified pair of IDs colliding, or any colliding pair existing among a population;
+* *Population:* the IDs compared—those of one generator within one millisecond, those of one route's generator, those of all generators of the source's routes, or those issued across the source process's starts;
+* *Count:* the number of IDs issued per generator in the population and, across starts, the number of starts covered;
+* *Time window:* the operating interval over which those IDs are issued;
+* *Clock reuse:* the reuse of carried time that the population admits—IDs within one millisecond, reuse of the last good time while the wall clock is unreadable, and backward wall-clock steps;
+* *Seed assumptions:* each generator's seed entropy and the independence of seeds across routes and starts, as the declared initialization entropy source's contract states them (xref:platform/init-services-and-entropy.adoc#req-ssr-platform-entropy-contract-stated[initialization entropy uses source with stated contract]).
+--
+
+NOTE: *Informative union bound across pairs.* Distinct pairs `(i, j)` with `i < j` in a population can have different pairwise collision probabilities p~ij~ (for example, pairs from the same generator within one period can have p~ij~ = 0 while pairs across different clocks or seeds have p~ij~ > 0), so multiplying an arbitrary specified pair's probability by the pair count is invalid in general. For any population of `N` IDs, the probability that any pair collides satisfies the union bound P(any collision) ≤ min(1, sum of p~ij~ over i < j). The product bound min(1, (N(N − 1)/2) × p) (pair count times p) applies only when p is a common upper bound satisfying p~ij~ ≤ p for every distinct pair `(i, j)` in the population. Because the event and exposure basis determine what is bounded, a residual without its event and exposure basis cannot be compared across scopes.
+
+.Collision-residual probability and derivation scopes
+[cols="2,3,3",options="header"]
+|===
+| Scope | Probability | Derivation
+| Per pair within one millisecond | <<req-ssr-ids-residual-per-pair,Per-millisecond pair collision residual is stated>> | <<req-ssr-ids-residual-per-pair-derivation,Per-millisecond pair collision residual derivation is stated>>
+| Within one route | <<req-ssr-ids-residual-within-route,The within-route collision residual is stated>> | <<req-ssr-ids-residual-within-route-derivation,Within-route collision residual derivation is stated>>
+| Across a source's routes | <<req-ssr-ids-residual-across-routes,The cross-route collision residual is stated>> | <<req-ssr-ids-residual-across-routes-derivation,Cross-route collision residual derivation is stated>>
+| Across restarts (including unreadable wall clock) | <<req-ssr-ids-residual-across-restarts,The cross-restart collision residual is stated>> | <<req-ssr-ids-residual-across-restarts-derivation,Cross-restart collision residual derivation is stated>>
+|===
+
+[[ssr-ids-chance-collision-probability]]
+*Chance collision probability:* two message IDs of one source can collide by chance; each residual item below governs the probability of such a chance collision for the event and exposure basis (<<def-ssr-ids-collision-exposure-basis,collision residual exposure basis>>) that its paired derivation names.
+
+[.rule-id]
+~<<req-ssr-ids-residual-per-pair,[req&#126;ssr-ids-residual-per-pair&#126;2]>>~
+
+[[req-ssr-ids-residual-per-pair]]
+[.specitem,oft-sid="req~ssr-ids-residual-per-pair~2",oft-title="The per-pair collision residual within a millisecond is stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* state the <<ssr-ids-chance-collision-probability,chance collision probability>> per pair within one millisecond for the <<def-ssr-ids-collision-exposure-basis,collision residual exposure basis>> named by its derivation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-cr1,CR1>>)
+
+[.rule-id]
+~<<req-ssr-ids-residual-per-pair-derivation,[req&#126;ssr-ids-residual-per-pair-derivation&#126;2]>>~
+
+[[req-ssr-ids-residual-per-pair-derivation]]
+[.specitem,oft-sid="req~ssr-ids-residual-per-pair-derivation~2",oft-title="The derivation of the per-pair collision residual within a millisecond is stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* state the derivation of the <<ssr-ids-chance-collision-probability,chance collision probability>> per pair within one millisecond, naming every part of its <<def-ssr-ids-collision-exposure-basis,collision residual exposure basis>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-cr1,CR1>>)
+
+[.rule-id]
+~<<req-ssr-ids-residual-within-route,[req&#126;ssr-ids-residual-within-route&#126;2]>>~
+
+[[req-ssr-ids-residual-within-route]]
+[.specitem,oft-sid="req~ssr-ids-residual-within-route~2",oft-title="The within-route collision residual is stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* state the <<ssr-ids-chance-collision-probability,chance collision probability>> within one route for the <<def-ssr-ids-collision-exposure-basis,collision residual exposure basis>> named by its derivation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-cr1,CR1>>)
+
+[.rule-id]
+~<<req-ssr-ids-residual-within-route-derivation,[req&#126;ssr-ids-residual-within-route-derivation&#126;2]>>~
+
+[[req-ssr-ids-residual-within-route-derivation]]
+[.specitem,oft-sid="req~ssr-ids-residual-within-route-derivation~2",oft-title="The derivation of the within-route collision residual is stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* state the derivation of the <<ssr-ids-chance-collision-probability,chance collision probability>> within one route, naming every part of its <<def-ssr-ids-collision-exposure-basis,collision residual exposure basis>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-cr1,CR1>>)
+
+[.rule-id]
+~<<req-ssr-ids-residual-across-routes,[req&#126;ssr-ids-residual-across-routes&#126;2]>>~
+
+[[req-ssr-ids-residual-across-routes]]
+[.specitem,oft-sid="req~ssr-ids-residual-across-routes~2",oft-title="The cross-route collision residual is stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* state the <<ssr-ids-chance-collision-probability,chance collision probability>> across a source's routes for the <<def-ssr-ids-collision-exposure-basis,collision residual exposure basis>> named by its derivation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-cr1,CR1>>)
+
+[.rule-id]
+~<<req-ssr-ids-residual-across-routes-derivation,[req&#126;ssr-ids-residual-across-routes-derivation&#126;2]>>~
+
+[[req-ssr-ids-residual-across-routes-derivation]]
+[.specitem,oft-sid="req~ssr-ids-residual-across-routes-derivation~2",oft-title="The derivation of the cross-route collision residual is stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* state the derivation of the <<ssr-ids-chance-collision-probability,chance collision probability>> across a source's routes, naming every part of its <<def-ssr-ids-collision-exposure-basis,collision residual exposure basis>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-cr1,CR1>>)
+
+[.rule-id]
+~<<req-ssr-ids-residual-across-restarts,[req&#126;ssr-ids-residual-across-restarts&#126;2]>>~
+
+[[req-ssr-ids-residual-across-restarts]]
+[.specitem,oft-sid="req~ssr-ids-residual-across-restarts~2",oft-title="The cross-restart collision residual is stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* state the <<ssr-ids-chance-collision-probability,chance collision probability>> across the source process's restarts (including while the wall clock cannot be read and the last good time is reused) for the <<def-ssr-ids-collision-exposure-basis,collision residual exposure basis>> named by its derivation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-cr1,CR1>>)
+
+[.rule-id]
+~<<req-ssr-ids-residual-across-restarts-derivation,[req&#126;ssr-ids-residual-across-restarts-derivation&#126;2]>>~
+
+[[req-ssr-ids-residual-across-restarts-derivation]]
+[.specitem,oft-sid="req~ssr-ids-residual-across-restarts-derivation~2",oft-title="The derivation of the cross-restart collision residual is stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* state the derivation of the <<ssr-ids-chance-collision-probability,chance collision probability>> across the source process's restarts (including while the wall clock cannot be read and the last good time is reused), naming every part of its <<def-ssr-ids-collision-exposure-basis,collision residual exposure basis>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-cr1,CR1>>)
+
+[[sec-ssr-ids-collision-residuals-rationale]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-cr1]]CR1
+| review
+a|
+* Artifact: the element's safety/configuration documentation stating message-ID collision residuals and their mathematical derivations.
+* Accept when each collision scope (per pair within one millisecond, within one route, across a source's routes, and across restarts including unreadable wall clock) states both a quantified probability and a valid derivation matching the generator design, and each derivation names every part of its <<def-ssr-ids-collision-exposure-basis,event and exposure basis>>: the event, the population, the number of IDs (and, across restarts, of starts), the time window, the clock reuse admitted and the seed assumptions.
+* *Contrasting examples for the same route generator:* (a) the probability that one specified pair of its IDs collides, and (b) the probability that any pair among the `N` IDs it issues over a stated operating interval—including IDs reusing the last good time during a stated wall-clock outage—collides; (b) satisfies the union bound P(any collision) ≤ min(1, sum of p~ij~ over i < j) over all `N(N − 1)/2` distinct pairs (reducing to min(1, (N(N − 1)/2) × p) only with a common upper bound p across every pair), rather than multiplying an arbitrary specified pair's probability (a) by the pair count. Reject a stated residual whose event or exposure basis is left open, and a cross-route or cross-restart residual whose basis is not stated on the same parts as the within-route one.
+a|
+* <<req-ssr-ids-residual-per-pair,Per-millisecond pair collision residual is stated>>
+* <<req-ssr-ids-residual-per-pair-derivation,Per-millisecond pair collision residual derivation is stated>>
+* <<req-ssr-ids-residual-within-route,The within-route collision residual is stated>>
+* <<req-ssr-ids-residual-within-route-derivation,Within-route collision residual derivation is stated>>
+* <<req-ssr-ids-residual-across-routes,The cross-route collision residual is stated>>
+* <<req-ssr-ids-residual-across-routes-derivation,Cross-route collision residual derivation is stated>>
+* <<req-ssr-ids-residual-across-restarts,The cross-restart collision residual is stated>>
+* <<req-ssr-ids-residual-across-restarts-derivation,Cross-restart collision residual derivation is stated>>
+|===
+
+[[sec-ssr-ids-no-repeat-restarts]]
+=== Never-repeating message IDs across restarts
+
+Because random initialization seeding yields only a quantified collision probability, no claim that message IDs never repeat across restarts can rest on initialization entropy alone.
+Where a supported configuration offers restart-unique IDs, it relies on a checked persistent construction whose operating conditions are published in the configuration package.
+
+[.rule-id]
+~<<req-ssr-ids-no-entropy-only-claim,[req&#126;ssr-ids-no-entropy-only-claim&#126;1]>>~
+
+[[req-ssr-ids-no-entropy-only-claim]]
+[.specitem,oft-sid="req~ssr-ids-no-entropy-only-claim~1",oft-title="No never-repeat statement for message IDs rests on entropy alone",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+*No repetition across restarts.*
+The element *MUST NOT* rest a statement that its message IDs never repeat across restarts on initialization entropy alone, as xref:platform/init-services-and-entropy.adoc#req-ssr-platform-non-repetition-not-entropy[Non-repetition never rests on a random seed alone] states for every value.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-nr1,NR1>>)
+
+[.rule-id]
+~<<req-ssr-ids-never-repeat-construction,[req&#126;ssr-ids-never-repeat-construction&#126;1]>>~
+
+[[req-ssr-ids-never-repeat-construction]]
+[.specitem,oft-sid="req~ssr-ids-never-repeat-construction~1",oft-title="Offered never-repeating message IDs come from a persistent construction",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*No repetition across restarts.*
+Where a supported configuration offers message IDs that never repeat across restarts, the element *MUST* provide them through a persistent construction.
+Who relies on such IDs, and how, is stated in xref:../../../elements/up-rust/assumptions-of-use/lola-identity-and-clauses.adoc#aou-seooc-ids-never-repeat[restart-unique message IDs come from a providing configuration] and xref:../../../elements/up-rust/assumptions-of-use/lola-identity-and-clauses.adoc#aou-seooc-ids-not-entropy-only[restart-unique message IDs need more than initialization entropy].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review, test (<<case-nr1,NR1>>, <<case-nr2,NR2>>)
+
+[.rule-id]
+~<<req-ssr-ids-never-repeat-construction-checked,[req&#126;ssr-ids-never-repeat-construction-checked&#126;2]>>~
+
+[[req-ssr-ids-never-repeat-construction-checked]]
+[.specitem,oft-sid="req~ssr-ids-never-repeat-construction-checked~2",oft-title="The persistent construction of offered never-repeating message IDs is checked",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*No repetition across restarts.*
+Where a supported configuration offers message IDs that never repeat across restarts, the persistent construction through which the element provides them *MUST* be checked—by review of the construction together with fault-injected restarts—to establish that, under the configuration's stated restart conditions, the persistent state is durably advanced before any ID drawn from the new state is issued, so a restart at any point cannot reissue an ID from a range already handed out.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review, test (<<case-nr1,NR1>>, <<case-nr2,NR2>>)
+
+[.rule-id]
+~<<req-ssr-ids-never-repeat-conditions-stated,[req&#126;ssr-ids-never-repeat-conditions-stated&#126;1]>>~
+
+[[req-ssr-ids-never-repeat-conditions-stated]]
+[.specitem,oft-sid="req~ssr-ids-never-repeat-conditions-stated~1",oft-title="The conditions of the persistent construction are stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+*No repetition across restarts.*
+Where a supported configuration offers message IDs that never repeat across restarts, the element *MUST* state the conditions of the persistent construction through which it provides them.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-nr1,NR1>>)
+
+[.rule-id]
+~<<req-ssr-ids-never-repeat-conditions-in-package,[req&#126;ssr-ids-never-repeat-conditions-in-package&#126;1]>>~
+
+[[req-ssr-ids-never-repeat-conditions-in-package]]
+[.specitem,oft-sid="req~ssr-ids-never-repeat-conditions-in-package~1",oft-title="The statement of the persistent construction's conditions is in the configuration's package",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+*No repetition across restarts.*
+Where a supported configuration offers message IDs that never repeat across restarts, the element *MUST* give its statement of the conditions of the persistent construction through which it provides them in the configuration's package.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-nr1,NR1>>)
+
+[[sec-ssr-ids-no-repeat-restarts-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-nr1]]NR1
+| review
+a|
+* Artifact: configuration-package claims, persistent-construction design/implementation, and fault-injected restart evidence from <<case-nr2,NR2>> for any supported configuration offering restart-unique message IDs.
+* Accept when no restart-uniqueness claim rests on initialization entropy alone, any configuration offering never-repeating IDs across restarts documents its operating conditions in its configuration package, and review of the construction together with the restart evidence from <<case-nr2,NR2>> confirms the durable-before-issue criterion of <<req-ssr-ids-never-repeat-construction-checked,persistent message-ID construction is checked>>.
+* *Walk-through:* a construction reserves ranges of IDs by durably writing the next range start `R + N` before issuing any ID from `[R, R + N)`. A restart after that write but before the first ID of the range resumes at `R + N`, skipping unused IDs but reusing none; a construction that writes the new start only after issuing from the range fails, because a restart in between reissues those IDs.
+a|
+* <<req-ssr-ids-no-entropy-only-claim,No never-repeat claim rests on entropy alone>>
+* <<req-ssr-ids-never-repeat-construction,Never-repeating message IDs use persistent construction>>
+* <<req-ssr-ids-never-repeat-construction-checked,Persistent message-ID construction is checked>>
+* <<req-ssr-ids-never-repeat-conditions-stated,The conditions of the persistent construction are stated>>
+* <<req-ssr-ids-never-repeat-conditions-in-package,Persistent-construction conditions stated in configuration package>>
+
+| [[case-nr2]]NR2
+| test
+a|
+* Where a supported configuration offers a persistent never-repeat construction, exercise the construction under fault-injected restarts and unreadable wall clocks—generating a large sample of message IDs across restarts, including a restart injected immediately after a new durable range becomes available and before its first ID is issued, and a restart injected mid-range.
+* Expect zero repeated IDs across restarts, providing the dynamic restart evidence checked alongside construction review in <<case-nr1,NR1>>; where no persistent construction is configured, record non-applicability under <<case-nr1,NR1>>.
+a|
+* <<req-ssr-ids-never-repeat-construction,Never-repeating message IDs use persistent construction>>
+* <<req-ssr-ids-never-repeat-construction-checked,Persistent message-ID construction is checked>>
+|===
+
+[[sec-ssr-ids-runtime-generation]]
+=== Runtime generation, unreadable clocks, and cost bounds
+
+In runtime mode on every route — including serialized routes that declare allocation — message-ID generation continues while the wall clock is unreadable, never refuses solely because the clock cannot be read, uses zero heap memory, never panics, and produces a thread's first ID without lazy first-use setup.
+
+[.rule-id]
+~<<req-ssr-ids-generate-unreadable-clock,[req&#126;ssr-ids-generate-unreadable-clock&#126;1]>>~
+
+[[req-ssr-ids-generate-unreadable-clock]]
+[.specitem,oft-sid="req~ssr-ids-generate-unreadable-clock~1",oft-title="The element supports message-ID generation while the wall clock cannot be read",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When a message ID is needed on a route in runtime mode, the element *MUST* support generating it also while the wall clock cannot be read, on every route, a serialized route that declares allocation included.
+Applicable refusal requirements remain in force, including <<req-ssr-ids-unique,message-ID generation refuses repeated input>>, <<req-ssr-ids-seq32-bucket-refusal,the 32-bit generator refuses after the bucket bound>> and <<req-ssr-ids-seq32-saturated-refusal,the 32-bit generator refuses unreadable-clock IDs while saturated>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-rg1,RG1>>, <<case-rg2,RG2>>)
+
+[.rule-id]
+~<<req-ssr-ids-unreadable-clock-not-refusal-ground,[req&#126;ssr-ids-unreadable-clock-not-refusal-ground&#126;1]>>~
+
+[[req-ssr-ids-unreadable-clock-not-refusal-ground]]
+[.specitem,oft-sid="req~ssr-ids-unreadable-clock-not-refusal-ground~1",oft-title="An unreadable wall clock alone is no ground for refusing message-ID generation",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When a message ID is needed on a route in runtime mode, on every route, a serialized route that declares allocation included, the element *MUST NOT* refuse generating it solely because the wall clock cannot be read (<<req-ssr-ids-generate-unreadable-clock,message IDs generated while wall clock is unreadable>>).
+Applicable refusal requirements remain in force, including <<req-ssr-ids-unique,message-ID generation refuses repeated input>>, <<req-ssr-ids-seq32-bucket-refusal,the 32-bit generator refuses after the bucket bound>> and <<req-ssr-ids-seq32-saturated-refusal,the 32-bit generator refuses unreadable-clock IDs while saturated>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-rg1,RG1>>, <<case-rg2,RG2>>)
+
+[.rule-id]
+~<<req-ssr-ids-generate-no-heap,[req&#126;ssr-ids-generate-no-heap&#126;1]>>~
+
+[[req-ssr-ids-generate-no-heap]]
+[.specitem,oft-sid="req~ssr-ids-generate-no-heap~1",oft-title="Message-ID generation uses no heap",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In generating a message ID, the element *MUST* use no heap, on every route, a serialized route that declares allocation included, and also when the wall clock cannot be read.
+The capability to generate when the wall clock cannot be read is stated in <<req-ssr-ids-generate-unreadable-clock,message IDs generated while wall clock is unreadable>> and <<req-ssr-ids-unreadable-clock-not-refusal-ground,unreadable wall clock alone never refuses generation>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-rg3,RG3>>)
+
+[.rule-id]
+~<<req-ssr-ids-generate-no-panic,[req&#126;ssr-ids-generate-no-panic&#126;1]>>~
+
+[[req-ssr-ids-generate-no-panic]]
+[.specitem,oft-sid="req~ssr-ids-generate-no-panic~1",oft-title="Message-ID generation does not panic",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In generating a message ID, the element *MUST NOT* panic, on every route, a serialized route that declares allocation included, and also when the wall clock cannot be read.
+The capability to generate when the wall clock cannot be read is stated in <<req-ssr-ids-generate-unreadable-clock,message IDs generated while wall clock is unreadable>> and <<req-ssr-ids-unreadable-clock-not-refusal-ground,unreadable wall clock alone never refuses generation>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-rg4,RG4>>)
+
+[.rule-id]
+~<<req-ssr-ids-first-without-setup,[req&#126;ssr-ids-first-without-setup&#126;1]>>~
+
+[[req-ssr-ids-first-without-setup]]
+[.specitem,oft-sid="req~ssr-ids-first-without-setup~1",oft-title="The first message ID on a thread needs no first-use setup",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's generation of the first message ID on a thread *MUST* need no first-use setup.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-rg3,RG3>>)
+
+[.rule-id]
+~<<req-ssr-ids-first-generated,[req&#126;ssr-ids-first-generated&#126;1]>>~
+
+[[req-ssr-ids-first-generated]]
+[.specitem,oft-sid="req~ssr-ids-first-generated~1",oft-title="The element generates the first message ID on a thread",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+On a thread's first eligible call to a route's message-ID generator, the element *MUST* generate the message ID without priming or warmup (while per-route refusal rules—including <<req-ssr-ids-unique,repeated-input refusal>>, <<req-ssr-ids-seq32-bucket-refusal,32-bit bucket refusal>>, and <<req-ssr-ids-seq32-saturated-refusal,32-bit saturated refusal>>—remain in force if that shared route generator is already in a refusal state).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-rg3,RG3>>)
+
+[[sec-ssr-ids-runtime-generation-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-rg1]]RG1
+| test
+a|
+* Generate a large sample of message IDs during normal operation, across a restart, and with the wall clock returning unreadable.
+* Expect generation to succeed while the clock is unreadable (never refusing solely for unreadable clock) with zero repeated inputs within the stated period.
+a|
+* <<req-ssr-ids-generate-unreadable-clock,Message IDs generated while wall clock is unreadable>>
+* <<req-ssr-ids-unreadable-clock-not-refusal-ground,Unreadable wall clock alone never refuses generation>>
+
+| [[case-rg2]]RG2
+| test
+a|
+* *Supported full-width generator:* drive message-ID generation under a stuck clock and an intermittently readable clock; expect generation to succeed while the clock is unreadable, never refusing solely for an unreadable clock, up to the 2^64^ period boundary. The bucket-limit and saturation guards do not apply to this generator.
+* *Conditional narrowed 32-bit-sequence model* (where configured; record non-applicability on supported profiles, as in <<case-rg4,RG4>>): drive the same clocks and a saturated last good time; expect success until the bucket limit (2^31^ successes in one 64 ms bucket) or the saturated-last-good-time refusal is reached, never refusing solely for an unreadable clock.
+a|
+* <<req-ssr-ids-generate-unreadable-clock,Message IDs generated while wall clock is unreadable>>
+* <<req-ssr-ids-unreadable-clock-not-refusal-ground,Unreadable wall clock alone never refuses generation>>
+
+| [[case-rg3]]RG3
+| heap-window
+a|
+* *Pre-window setup (outside the heap window):* spawn the cold test threads and prepare all fixtures *before* entering runtime mode and opening the heap window (because the shared heap-window definition in xref:../../../languages/rust-assurance/binding-inventories-and-methods.adoc#sec-rust-verification-method-table[heap-window measurement] counts every thread from transition return), keeping the message-ID generator completely untouched on those threads and synchronizing release with heap-free atomic flags/barriers.
+* Open the heap window across:
+** a pre-spawned cold thread's first eligible call on an active route (expecting valid first-call UUIDv7 output with no priming, no first-use setup, and zero heap activity);
+** a pre-spawned cold thread's first call on a shared route whose generator is already in an exhausted/refusal state (expecting clean refusal with no first-use setup and zero heap activity);
+** IDs generated while the wall clock is unreadable and on a serialized route that declares allocation.
+* Close the heap window *before* joining the threads and tearing down test fixtures so thread creation and teardown cannot contaminate heap counts.
+* Check three observations separately: (1) zero heap acquisitions and releases in the heap window; (2) the returned result (a valid UUIDv7 or a clean refusal); and (3) zero first-use setup, observed independently of heap events through a test-build counter of one-time initialization paths (such as lazy thread-local or once-cell initialization) reached on each cold thread. Positive control for (3): a deliberately lazily initialized dummy reached by the cold thread increments that counter.
+a|
+* <<req-ssr-ids-generate-no-heap,Message-ID generation uses no heap>>
+* <<req-ssr-ids-first-without-setup,First message ID needs no first-use setup>>
+* <<req-ssr-ids-first-generated,Element generates a thread's first message ID>>
+
+| [[case-rg4]]RG4
+| test
+a|
+* Run every generation and edge-case scenario with a panic hook installed that fails the test:
+** supported full-width generator: normal UUIDv7 generation, large sample, restart, unreadable wall clock, clock step-back, epoch-0 to present jump, and 2^64^ period boundary via hook;
+** conditional narrowed 32-bit-sequence model (where configured; record non-applicability on supported full-width profiles): 2^31^ bucket limit followed by 2^31^ refused calls, stuck/intermittent clock, saturated last good time, and counted refusals.
+* Expect zero panics across all paths.
+a|
+* <<req-ssr-ids-generate-no-panic,Message-ID generation does not panic>>
+|===
+
+[[sec-ssr-ids-refusal-and-bounds]]
+=== Refusal counting and stated generator bounds
+
+[[sec-ssr-ids-refusal-and-bounds-rationale]]
+A finite generator needs explicit refusal bounds whenever its clock cannot advance; its period and bucket limits depend on sequence width (a 64-bit counter with full last good time gives a period of 2^64^ IDs per route per xref:platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-msgid-counter[full-width message-ID counter] and xref:platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-msgid-last-good-time[full-width last good time]).
+Each generator's period and refusal bounds are stated in its configuration package, and every specified refusal is counted.
+
+[.rule-id]
+~<<req-ssr-ids-refusal-counted,[req&#126;ssr-ids-refusal-counted&#126;2]>>~
+
+[[req-ssr-ids-refusal-counted]]
+[.specitem,oft-sid="req~ssr-ids-refusal-counted~2",oft-title="The specified message-ID generation refusals are counted",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Refusal to generate.*
+The element's message-ID generator *MUST* count each refusal to generate that it makes under <<req-ssr-ids-unique,message-ID generation refuses repeated input>>, <<req-ssr-ids-period-exhausted-refusal,message-ID generation refused after period exhaustion>>, <<req-ssr-ids-seq32-bucket-refusal,the 32-bit generator refuses after the bucket bound>> or <<req-ssr-ids-seq32-saturated-refusal,the 32-bit generator refuses unreadable-clock IDs while saturated>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-rb1,RB1>>)
+
+[.rule-id]
+~<<req-ssr-ids-period-stated,[req&#126;ssr-ids-period-stated&#126;1]>>~
+
+[[req-ssr-ids-period-stated]]
+[.specitem,oft-sid="req~ssr-ids-period-stated~1",oft-title="Each generator's period is stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+*Refusal to generate.*
+The element *MUST* state each message-ID generator's <<def-ssr-ids-generator-input,period>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-rb2,RB2>>)
+
+[.rule-id]
+~<<req-ssr-ids-period-in-package,[req&#126;ssr-ids-period-in-package&#126;1]>>~
+
+[[req-ssr-ids-period-in-package]]
+[.specitem,oft-sid="req~ssr-ids-period-in-package~1",oft-title="Each generator's period statement is in its configuration's package",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+*Refusal to generate.*
+The element *MUST* give its statement of each message-ID generator's <<def-ssr-ids-generator-input,period>> in that generator's supported configuration's package.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-rb2,RB2>>)
+
+[.rule-id]
+~<<req-ssr-ids-bounds-stated,[req&#126;ssr-ids-bounds-stated&#126;1]>>~
+
+[[req-ssr-ids-bounds-stated]]
+[.specitem,oft-sid="req~ssr-ids-bounds-stated~1",oft-title="Each generator's refusal bounds are stated",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+*Refusal to generate.*
+The element *MUST* state each message-ID generator's refusal bounds (governing generation within its <<def-ssr-ids-generator-input,period>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-rb2,RB2>>)
+
+[.rule-id]
+~<<req-ssr-ids-bounds-in-package,[req&#126;ssr-ids-bounds-in-package&#126;1]>>~
+
+[[req-ssr-ids-bounds-in-package]]
+[.specitem,oft-sid="req~ssr-ids-bounds-in-package~1",oft-title="Each generator's refusal-bounds statement is in its configuration's package",oft-needs="uman",oft-tags="SafetyUpRustCore"]
+--
+*Refusal to generate.*
+The element *MUST* give its statement of each message-ID generator's refusal bounds (governing generation within its <<def-ssr-ids-generator-input,period>>) in that generator's supported configuration's package.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-rb2,RB2>>)
+
+[[sec-ssr-ids-refusal-and-bounds-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-rb1]]RB1
+| test
+a|
+* Trigger each specified generation refusal — including every call after the 2^64^-th ID since seeding (with carried time equal to `T` and advanced to `T + 1`) and, for a 32-bit sequence, calls beyond 2^31^ IDs within one 64 ms bucket and unreadable-clock calls while last good time is saturated.
+* Expect the generation-refusal counter to increment for every refusal.
+a|
+* <<req-ssr-ids-refusal-counted,The specified message-ID generation refusals are counted>>
+* <<req-ssr-ids-period-exhausted-refusal,Message-ID generation refused after period exhaustion>>
+
+| [[case-rb2]]RB2
+| review
+a|
+* Artifact: configuration-package generator documentation and generator implementation constants.
+* Accept when each generator's period and refusal bounds are stated inside its configuration package and match the implemented arithmetic.
+a|
+* <<req-ssr-ids-period-stated,Each generator's period is stated>>
+* <<req-ssr-ids-period-in-package,Generator period statement is in configuration package>>
+* <<req-ssr-ids-bounds-stated,Each generator's refusal bounds are stated>>
+* <<req-ssr-ids-bounds-in-package,Generator refusal bounds stated in configuration package>>
+|===
+
+[[sec-ssr-ids-seq32-bounds]]
+=== Conditional model: bounds for a narrowed 32-bit sequence generator
+
+[[sec-ssr-ids-seq32-bounds-rationale]]
+Every supported profile (host and MCU alike, including 32-bit atomic targets) keeps the logical message-ID counter and last good time at full width (2^64^ route period) regardless of underlying atomic word size (xref:platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-msgid-counter[full-width message-ID counter], xref:platform/narrowed-windows-and-sets.adoc#req-ssr-atomic-full-width-msgid-last-good-time[full-width last good time]).
+The conditional requirements and test cases (`SB1`–`SB7`, `SBG1`) below apply *only* to a non-supported/illustrative narrowed 32-bit-sequence generator model; where no 32-bit sequence generator is configured, record non-applicability.
+In that model, good setup and wall-clock readings are UUIDv7 Unix milliseconds in 0 to 2^48^ − 1 inclusive (a model premise, never a new refusal for an otherwise valid wall reading), and the bucket key is the signed integer 64 ms tick offset `+k = floor((t_ms - t_setup_ms) / 64)+` computed in wide signed precision relative to the route's setup wall-clock reading `t_setup_ms` (for example, with non-aligned `t_setup_ms = 100 ms`, readings `100..=163 ms` stay in bucket `k = 0` and `164 ms` is the first crossing to `k = 1`, resetting the per-bucket budget).
+On a failed wall-clock read while the stored tick offset `k` is unsaturated, the carried millisecond is `max(0, t_setup_ms + 64 * k)`, clamping at `0` when the mathematical bucket floor is negative so the carried time remains a valid unsigned 48-bit UUIDv7 millisecond in that same bucket `k`.
+
+.Conditional 32-bit sequence generator outcomes (check refusal guards in order)
+[cols="2,3,3",options="header"]
+|===
+| Clock / sequence condition (evaluated in order) | Generator outcome | Governing rules
+
+| 1. Unreadable wall clock while last good time is saturated (even if the current 64 ms bucket has room, e.g., only 1 ID issued)
+| Refuses generation and counts the refusal (last good time saturates at −2^31^ or 2^31^ − 1 64 ms ticks from setup rather than wrapping).
+| <<req-ssr-ids-seq32-time-bound-closed,32-bit generator carried-time refusal bound>>; <<req-ssr-ids-seq32-last-good-time-precision,Last good time kept to 64 ms precision>>; <<req-ssr-ids-seq32-last-good-time-origin,32-bit generator seeds last good time at setup>>; <<req-ssr-ids-seq32-last-good-time-saturation,The 32-bit generator's last good time saturates>>; <<req-ssr-ids-seq32-saturated-refusal,The 32-bit generator refuses unreadable-clock IDs while saturated>>
+
+| 2. 2^31^ successes already issued within the current 64 ms bucket (stuck or unreadable clock; cumulative across revisits to the same bucket key `k`)
+| Refuses generation without advancing the 32-bit sequence and counts the refusal.
+| <<req-ssr-ids-seq32-bounds-closed,32-bit generator sequence-count refusal bound>>; <<req-ssr-ids-seq32-bucket-refusal,The 32-bit generator refuses after the bucket bound>>; <<req-ssr-ids-seq32-refusal-no-advance,Bucket-refused calls do not advance the 32-bit sequence>>
+
+| 3. Generating would repeat an <<def-ssr-ids-generator-input,input>> within the stated <<def-ssr-ids-generator-input,period>> (using the actual carried time, including `max(0, t_setup_ms + 64 * k)` on an unsaturated failed read)
+| Refuses generation and counts the refusal.
+| <<req-ssr-ids-unique,Message-ID generation refuses repeated input>>; <<req-ssr-ids-refusal-counted,The specified message-ID generation refusals are counted>>
+
+| 4. Otherwise (clock readable carrying `t_ms`, or unreadable with unsaturated `k` carrying `max(0, t_setup_ms + 64 * k)`; fewer than 2^31^ successes in bucket `k`; and fresh input)
+| Generates UUIDv7 ID and advances sequence; input can recur only if both the same millisecond recurs and the two IDs' zero-based successful-issue indices differ by a positive multiple of 2^32^ (one sequence cycle leaves 2^32^ − 1 intervening successes).
+| <<req-ssr-ids-seq32-recurrence-stated,32-bit generator recurrence condition>>; <<req-ssr-ids-seq32-repeat-window,32-bit generator input repeats only on recurring millisecond>>; <<req-ssr-ids-seq32-repeat-separation,32-bit generator repeats only after full period>>; <<req-ssr-ids-seq32-bucket-detect,The 32-bit generator detects bucket changes>>; <<req-ssr-ids-seq32-bucket-detect-own-value,32-bit generator detects bucket changes on own value>>
+|===
+
+[.rule-id]
+~<<req-ssr-ids-seq32-bounds-closed,[req&#126;ssr-ids-seq32-bounds-closed&#126;1]>>~
+
+[[req-ssr-ids-seq32-bounds-closed]]
+[.specitem,oft-sid="req~ssr-ids-seq32-bounds-closed~1",oft-title="The 32-bit generator's sequence-count refusal bound is the stated one",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the element *MUST* ensure that the bound of the generator's sequence count at which the generator refuses to generate is exclusively the one stated in <<req-ssr-ids-seq32-bucket-refusal,the 32-bit generator refuses after the bucket bound>>, and never another bound of its sequence count.
+The refusal required by <<req-ssr-ids-unique,message-ID generation refuses repeated input>>, and refusals required by other applicable requirements on their own subjects, remain in force.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review, test (<<case-sb1,SB1>>, <<case-sb4,SB4>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-time-bound-closed,[req&#126;ssr-ids-seq32-time-bound-closed&#126;1]>>~
+
+[[req-ssr-ids-seq32-time-bound-closed]]
+[.specitem,oft-sid="req~ssr-ids-seq32-time-bound-closed~1",oft-title="The 32-bit generator's carried-time refusal bound is the stated one",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the element *MUST* ensure that the bound of the time that the generator's message IDs carry at which the generator refuses to generate is exclusively the one stated in <<req-ssr-ids-seq32-saturated-refusal,the 32-bit generator refuses unreadable-clock IDs while saturated>>, under the saturation stated in <<req-ssr-ids-seq32-last-good-time-saturation,the 32-bit generator's last good time saturates>>, and never another bound of the time that its message IDs carry.
+The refusal required by <<req-ssr-ids-unique,message-ID generation refuses repeated input>>, and refusals required by other applicable requirements on their own subjects, remain in force.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-sb2,SB2>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-recurrence-stated,[req&#126;ssr-ids-seq32-recurrence-stated&#126;1]>>~
+
+[[req-ssr-ids-seq32-recurrence-stated]]
+[.specitem,oft-sid="req~ssr-ids-seq32-recurrence-stated~1",oft-title="The 32-bit generator's recurrence condition is the stated one",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the element *MUST* ensure that the condition on recurrence of a message ID's input is the one stated in <<req-ssr-ids-seq32-repeat-window,32-bit generator input repeats only on recurring millisecond>> and <<req-ssr-ids-seq32-repeat-separation,32-bit generator repeats only after full period>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review, test (<<case-sb3,SB3>>, <<case-sb4,SB4>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-repeat-window,[req&#126;ssr-ids-seq32-repeat-window&#126;1]>>~
+
+[[req-ssr-ids-seq32-repeat-window]]
+[.specitem,oft-sid="req~ssr-ids-seq32-repeat-window~1",oft-title="The 32-bit generator's input repeats only when the same millisecond recurs",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the element *MUST* ensure that within one route, a message ID's <<def-ssr-ids-generator-input,input>> repeats only when the same millisecond recurs.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sb4,SB4>>, <<case-sb5,SB5>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-repeat-separation,[req&#126;ssr-ids-seq32-repeat-separation&#126;2]>>~
+
+[[req-ssr-ids-seq32-repeat-separation]]
+[.specitem,oft-sid="req~ssr-ids-seq32-repeat-separation~2",oft-title="The 32-bit generator's input repeats only when successful-issue indices differ by a positive multiple of 2^32",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the element *MUST* ensure that within one route, a message ID's <<def-ssr-ids-generator-input,input>> repeats only when the zero-based successful-issue indices `i` and `j` of the two IDs on that generator (counting successful issues since seeding, where a refused call takes no index) satisfy that `j − i` is a positive multiple of 2^32^.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sb4,SB4>>, <<case-sb5,SB5>>)
+
+.Sequence-cycle wrap candidate (conditional 32-bit model)
+====
+The _sequence cycle_ is 2^32^ successful issues, after which the 32-bit sequence counter value recurs; it is labelled separately from the generator's comparison <<def-ssr-ids-generator-input,period>>, which counts issued IDs.
+
+. The ID with successful-issue index `i = 0` carries time `T` and sequence value `s`.
+. 2^32^ − 1 further IDs succeed (indices `1` to 2^32^ − 1) carrying other times, so they do not charge the bucket of `T`.
+. The wall clock steps back to `T`. The next candidate would take index `j` = 2^32^ (so `j − i` = 2^32^, with 2^32^ − 1 intervening successes) and sequence value `s` again, so its input equals that of index `0`: the generator refuses it under <<req-ssr-ids-unique,message-ID generation refuses repeated input>> and counts the refusal under <<req-ssr-ids-refusal-counted,the specified message-ID generation refusals are counted>>.
+. Control: in a variant where the wall clock steps back to `T` one success earlier, the candidate carrying `T` takes index 2^32^ − 1 (2^32^ − 2 intervening successes) and a sequence value different from `s`, so its input is fresh and it is issued.
+====
+
+[.rule-id]
+~<<req-ssr-ids-seq32-bucket-refusal,[req&#126;ssr-ids-seq32-bucket-refusal&#126;1]>>~
+
+[[req-ssr-ids-seq32-bucket-refusal]]
+[.specitem,oft-sid="req~ssr-ids-seq32-bucket-refusal~1",oft-title="The 32-bit generator refuses after the bucket bound",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the generator *MUST* refuse generation after 2^31^ IDs within one 64 ms bucket of the time the message IDs carry, whether the wall clock cannot be read or reads but does not move.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sb4,SB4>>, <<case-sb6,SB6>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-refusal-no-advance,[req&#126;ssr-ids-seq32-refusal-no-advance&#126;1]>>~
+
+[[req-ssr-ids-seq32-refusal-no-advance]]
+[.specitem,oft-sid="req~ssr-ids-seq32-refusal-no-advance~1",oft-title="Bucket-refused calls do not advance the 32-bit sequence",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the generator *MUST NOT* advance the sequence on a call refused under <<req-ssr-ids-seq32-bucket-refusal,the 32-bit generator refuses after the bucket bound>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sb4,SB4>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-bucket-detect,[req&#126;ssr-ids-seq32-bucket-detect&#126;1]>>~
+
+[[req-ssr-ids-seq32-bucket-detect]]
+[.specitem,oft-sid="req~ssr-ids-seq32-bucket-detect~1",oft-title="The 32-bit generator detects bucket changes",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the element *MUST* detect the changes of the 64 ms bucket of the time the message IDs carry.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sb6,SB6>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-bucket-detect-own-value,[req&#126;ssr-ids-seq32-bucket-detect-own-value&#126;1]>>~
+
+[[req-ssr-ids-seq32-bucket-detect-own-value]]
+[.specitem,oft-sid="req~ssr-ids-seq32-bucket-detect-own-value~1",oft-title="The 32-bit generator's bucket changes are detected on a value of their own",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the element *MUST* detect changes of the 64 ms carried-time bucket key (`+k = floor((t_ms - t_setup_ms) / 64)+`) by comparing against a dedicated stored bucket-key state word (separate from the 32-bit sequence counter) so a new key starts with a 2^31^ budget and a revisited key resumes its remaining budget.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sb6,SB6>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-last-good-time-precision,[req&#126;ssr-ids-seq32-last-good-time-precision&#126;2]>>~
+
+[[req-ssr-ids-seq32-last-good-time-precision]]
+[.specitem,oft-sid="req~ssr-ids-seq32-last-good-time-precision~2",oft-title="The 32-bit generator keeps the last good time to 64 ms and clamps failed-read carried time at 0 ms",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, taking good setup and wall-clock readings as UUIDv7 Unix milliseconds in 0 to 2^48^ − 1 inclusive, the element *MUST* store the last good time at 64 ms bucket granularity as the signed 32-bit integer tick offset `+k = floor((t_ms - t_setup_ms) / 64)+` (computed in wide signed precision, with endpoint saturation per <<req-ssr-ids-seq32-last-good-time-saturation,last good time saturates>>) from the route's setup reading `t_setup_ms`, carry `t_ms` on a readable call, and carry `max(0, t_setup_ms + 64 * k)`—the earliest representable UUIDv7 millisecond in bucket `k`—on a failed wall-clock read while `k` is unsaturated (using that actual carried time for the UUIDv7 timestamp and <<def-ssr-ids-generator-input,input equality>>, and the setup-relative bucket `k` for cumulative bucket accounting).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sb5,SB5>>, <<case-sbg1,SBG1>>)
+
+[NOTE]
+====
+*Why clamping at `0` preserves bucket invariants and adds no refusal.*
+Every good wall-clock reading `t_ms >= 0` lies in bucket `+k = floor((t_ms - t_setup_ms) / 64)+`.
+Whenever the mathematical bucket floor `t_setup_ms + 64 * k` is negative, `0` lies inside that exact same bucket `k` (`+t_setup_ms + 64 * k < 0 <= t_ms < t_setup_ms + 64 * (k + 1)+`), stays `+<= t_ms+` and within 0 to 2^48^ − 1 inclusive (requiring no upper clamp), charges the same cumulative bucket budget `k`, and introduces no additional carried-time refusal bound (preserving <<req-ssr-ids-seq32-time-bound-closed,32-bit generator carried-time refusal bound>>).
+====
+
+.Wide floor division and lower-edge clamping (`+100 -> 0 -> unreadable+`)
+====
+[source,rust]
+----
+// Wide signed Euclidean floor division avoids negative-truncation and overflow bugs:
+let k_obs: i128 = (i128::from(t_ms) - i128::from(t_setup_ms)).div_euclid(64);
+let k_stored: i32 = k_obs.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
+// On an unsaturated failed wall-clock read:
+let carried_ms: u64 = (i128::from(t_setup_ms) + 64 * i128::from(k_stored)).max(0) as u64;
+----
+
+With `t_setup_ms = 100` and a good wall-clock reading `t_ms = 0`:
+
+. `k_obs = (0i128 - 100).div_euclid(64) = -2`, which is unsaturated (`k_stored = -2`). The readable call carries `0 ms` and charges bucket `-2`.
+. The mathematical bucket start is `100 + 64 * (-2) = -28 ms`, which is negative and not representable as an unsigned 48-bit UUIDv7 timestamp.
+. On the next failed wall-clock read, `carried_ms = (-28i128).max(0) as u64 = 0 ms`. With a fresh sequence value and remaining budget in bucket `-2`, the generator emits a valid UUIDv7 carrying `0 ms`, charges bucket `-2` (same remaining budget), and raises no extra refusal.
+====
+
+[.rule-id]
+~<<req-ssr-ids-seq32-last-good-time-origin,[req&#126;ssr-ids-seq32-last-good-time-origin&#126;1]>>~
+
+[[req-ssr-ids-seq32-last-good-time-origin]]
+[.specitem,oft-sid="req~ssr-ids-seq32-last-good-time-origin~1",oft-title="The 32-bit generator keeps the last good time from the clock's reading at the route's setup",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the element *MUST* keep the last good time from the clock's reading at the route's setup.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sbg1,SBG1>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-last-good-time-saturation,[req&#126;ssr-ids-seq32-last-good-time-saturation&#126;1]>>~
+
+[[req-ssr-ids-seq32-last-good-time-saturation]]
+[.specitem,oft-sid="req~ssr-ids-seq32-last-good-time-saturation~1",oft-title="The 32-bit generator's last good time saturates",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, the element *MUST* make the signed 32-bit 64 ms last-good-time tick offset relative to setup saturate at the lower endpoint −2^31^ (`-2,147,483,648`) ticks and the upper endpoint 2^31^ − 1 (`2,147,483,647`) ticks (inclusive unsaturated range −(2^31^ − 1) through 2^31^ − 2 ticks, approximately ±4.36 years).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sb5,SB5>>, <<case-sb6,SB6>>, <<case-sb7,SB7>>)
+
+[.rule-id]
+~<<req-ssr-ids-seq32-saturated-refusal,[req&#126;ssr-ids-seq32-saturated-refusal&#126;1]>>~
+
+[[req-ssr-ids-seq32-saturated-refusal]]
+[.specitem,oft-sid="req~ssr-ids-seq32-saturated-refusal~1",oft-title="The 32-bit generator refuses unreadable-clock IDs while saturated",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Bounds for a generator with a 32-bit sequence.*
+For each of the element's message-ID generators with a 32-bit sequence, while the last good time is saturated as <<req-ssr-ids-seq32-last-good-time-saturation,The 32-bit generator's last good time saturates>> states, the generator *MUST* refuse a message ID needed while the wall clock cannot be read.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sb6,SB6>>)
+
+[[sec-ssr-ids-seq32-bounds-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-sb1]]SB1
+| review
+a|
+* Artifact: the 32-bit generator's stated sequence-count refusal bound and source code.
+* Accept when the documented closed refusal bound matches the implemented 2^31^-per-64 ms-bucket refusal logic.
+a|
+* <<req-ssr-ids-seq32-bounds-closed,32-bit generator sequence-count refusal bound>>
+
+| [[case-sb2]]SB2
+| review
+a|
+* Artifact: the 32-bit generator's stated carried-time refusal bound and source code.
+* Accept when the documented carried-time bound matches the implemented last-good-time saturation limit.
+a|
+* <<req-ssr-ids-seq32-time-bound-closed,32-bit generator carried-time refusal bound>>
+
+| [[case-sb3]]SB3
+| review
+a|
+* Artifact: the 32-bit generator's stated recurrence condition and source code.
+* Accept when the documented recurrence condition matches the implementation and labels separately (a) the _sequence cycle_—2^32^ successful issues, after which the 32-bit sequence counter value recurs, with indices `i < j` recurring only when `j − i` is a positive multiple of 2^32^—and (b) the generator's comparison <<def-ssr-ids-generator-input,period>> in issued IDs, together with the recurring-millisecond condition; the documentation shows the wrap candidate at index _j_ = _i_ + 2^32^ and its refusal outcome as in the worked example under <<req-ssr-ids-seq32-repeat-separation,32-bit generator repeats only after full period>>.
+a|
+* <<req-ssr-ids-seq32-recurrence-stated,32-bit generator recurrence condition>>
+
+| [[case-sb4]]SB4
+| test
+a|
+* On a 32-bit sequence generator via test hook, drive an outage of 2^31^ generated IDs followed by 2^31^ calls beyond the bucket bound.
+* Expect calls past 2^31^ in the same 64 ms bucket to be refused without advancing the sequence, with zero repeated inputs (recurrence possible only on the same millisecond with zero-based successful-issue indices differing by a positive multiple of 2^32^).
+a|
+* <<req-ssr-ids-seq32-bounds-closed,32-bit generator sequence-count refusal bound>>
+* <<req-ssr-ids-seq32-recurrence-stated,32-bit generator recurrence condition>>
+* <<req-ssr-ids-seq32-repeat-window,32-bit generator input repeats only on recurring millisecond>>
+* <<req-ssr-ids-seq32-repeat-separation,32-bit generator repeats only after full period>>
+* <<req-ssr-ids-seq32-bucket-refusal,The 32-bit generator refuses after the bucket bound>>
+* <<req-ssr-ids-seq32-refusal-no-advance,Bucket-refused calls do not advance the 32-bit sequence>>
+
+| [[case-sb5]]SB5
+| test
+a|
+* Generate IDs on a 32-bit sequence generator, step the wall clock backward, and continue generating through boundary transitions. Distinguish three quantities: the observed bucket key of each good reading, `+k_obs = floor((t_ms - t_setup_ms) / 64)+` (wide Euclidean floor division); the stored last good tick, which follows the latest good reading (it is not a high-water mark); and the carried time, which on a readable call is `t_ms` and on an unsaturated failed read is `max(0, t_setup_ms + 64 * k_stored)`.
+* *Worked revisit policy:* with `t_setup_ms = 100 ms`, issue 2^31^ IDs at `100 ms` (key `0`) via a test hook, then take good readings of `164 ms` and then `163 ms`, which give observed and stored keys `1` and then `0`; on the next failed read the carried time is `100 ms` (key `0`). The bucket bound of <<req-ssr-ids-seq32-bucket-refusal,the 32-bit generator refuses after the bucket bound>> counts every ID whose carried time falls in a bucket, so IDs issued in bucket `0` before and after the backward step together never exceed 2^31^.
+* *Lower-edge negative-floor case (`+100 -> 0 -> unreadable+`):* with `t_setup_ms = 100 ms`, take a good reading `t_ms = 0 ms` (`k_obs = k_stored = -2`, mathematical bucket start `-28 ms`), then fault the wall clock; expect the failed read to carry `max(0, -28) = 0 ms` (still bucket `-2`), issue a valid UUIDv7 with a fresh sequence and remaining bucket budget, and charge bucket `-2` cumulatively without adding any new time refusal.
+* Expect the stored tick and carried time above, saturation without wrapping at either endpoint, refusal without sequence advance on returning to depleted key `0` and on the following unreadable read, and zero repeated inputs outside the stated recurring-millisecond / successful-issue-index condition (including checking pre-wrap repetition separately).
+a|
+* <<req-ssr-ids-seq32-repeat-window,32-bit generator input repeats only on recurring millisecond>>
+* <<req-ssr-ids-seq32-repeat-separation,32-bit generator repeats only after full period>>
+* <<req-ssr-ids-seq32-last-good-time-precision,Last good time kept to 64 ms precision>>
+* <<req-ssr-ids-seq32-last-good-time-saturation,The 32-bit generator's last good time saturates>>
+
+| [[case-sb6]]SB6
+| test
+a|
+* _Conditional (narrowed 32-bit-sequence model only):_ exercise three conditions and check each expected outcome:
+** a stuck wall clock (reaching 2^31^ successes in one 64 ms bucket -> refuses further IDs and counts them);
+** an intermittently readable clock crossing 64 ms boundaries relative to a non-aligned setup reading (detects bucket changes on its dedicated bucket-key word so a new key starts with a 2^31^ budget and a revisited key resumes its remaining budget);
+** a saturated last good time with an unreadable clock and a non-full bucket (e.g., only 1 ID issued in the bucket) -> saturates without wrap, refuses unreadable-clock generation, and increments the refusal counter.
+a|
+* <<req-ssr-ids-seq32-bucket-refusal,The 32-bit generator refuses after the bucket bound>>
+* <<req-ssr-ids-seq32-bucket-detect,The 32-bit generator detects bucket changes>>
+* <<req-ssr-ids-seq32-bucket-detect-own-value,32-bit generator detects bucket changes on own value>>
+* <<req-ssr-ids-seq32-last-good-time-saturation,The 32-bit generator's last good time saturates>>
+* <<req-ssr-ids-seq32-saturated-refusal,The 32-bit generator refuses unreadable-clock IDs while saturated>>
+
+| [[case-sb7]]SB7
+| test
+a|
+* _Conditional (narrowed 32-bit-sequence model only):_ test exact saturation endpoints and their adjacent unsaturated neighbors relative to `t_setup_ms`: −(2^31^ − 1) ticks (unsaturated), −2^31^ ticks (lower saturation), 2^31^ − 2 ticks (unsaturated), and 2^31^ − 1 ticks (upper saturation), plus further out-of-range offsets.
+* Expect offsets inside −(2^31^ − 1) through 2^31^ − 2 ticks to remain unsaturated and offsets at or beyond −2^31^ or 2^31^ − 1 ticks to saturate cleanly without wrapping.
+a|
+* <<req-ssr-ids-seq32-last-good-time-saturation,The 32-bit generator's last good time saturates>>
+
+| [[case-sbg1]]SBG1
+| test
+a|
+* _Conditional (narrowed 32-bit-sequence model only):_ initialize with a controllable clock at a non-aligned reading (e.g., `t_setup_ms = 100 ms`), then step across sub-64 ms offsets (`100..=163 ms`, staying in bucket `k = 0`), the first crossing (`164 ms`, advancing to `k = 1`), multi-64 ms intervals, and the lower-edge step `t_ms = 0 ms` (`k = -2`, mathematical floor `-28 ms`) followed by an unreadable wall-clock call (expecting carried time `max(0, -28) = 0 ms` in bucket `-2`).
+* Expect stored last good time to originate at `t_setup_ms`, advance strictly at 64 ms bucket granularity (`+k = floor((t_ms - t_setup_ms) / 64)+`), and clamp unsaturated failed-read carried times at `0 ms`.
+a|
+* <<req-ssr-ids-seq32-last-good-time-precision,Last good time kept to 64 ms precision>>
+* <<req-ssr-ids-seq32-last-good-time-origin,32-bit generator seeds last good time at setup>>
+|===

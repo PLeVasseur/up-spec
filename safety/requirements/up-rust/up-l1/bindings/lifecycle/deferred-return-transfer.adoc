@@ -1,0 +1,240 @@
+= Binding lifecycle: deferred return transfer and completion
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Dropping a retained frame starts the return on the caller's runtime path.
+Where the middleware's release of that retained frame can wait, or where it involves separately permitted Class 2 middleware deferred lifecycle work, the middleware release cannot run inline in the drop; instead, the binding hands the whole retained frame owner once to its autonomous deferred return through a pre-reserved return representation without waiting, allocating or panicking.
+Handoff moves ownership off the caller's path but does not complete return: the frame counts as returned — and restores its charge — only when its physical return has been confirmed.
+(Release of the binding's own Class 3 heap allocation on a serialized route is governed separately in xref:frame-drop.adoc#req-ssr-binding-drop-release-on-path[serialized route storage release] and xref:frame-drop.adoc#req-ssr-binding-drop-release-deferred[non-waiting route deferred storage release].)
+The verification cases for these rules are in xref:deferred-return-middleware-permits.adoc#sec-bl-deferred-return-verification[deferred-return verification].
+
+Part of xref:README.adoc[the binding lifecycle requirements].
+
+== Binding runtime allocation, frame return and bounds
+
+[[sec-bl-deferred-return]]
+=== Deferred return
+
+A middleware lock that can wait is a blocking operation even when its uncontended release is brief, and a measured lock delay is not an accepted wait.
+
+.Handing a retained frame to deferred return
+[cols="3,3",options="header"]
+|===
+| The transfer | Rule
+
+| happens where the middleware's release of a retained frame can wait or involves permitted Class 2 deferred lifecycle work
+| <<req-ssr-binding-drop-deferred-handoff,required handoff>>
+
+| happens at most once per frame
+| <<req-ssr-binding-drop-deferred-handoff-at-most-once,at most once>>
+
+| does not wait, allocate or panic
+| <<req-ssr-binding-drop-deferred-handoff-no-wait,no wait>>; <<req-ssr-binding-drop-deferred-handoff-no-alloc,no allocation>>; <<req-ssr-binding-drop-deferred-handoff-no-panic,no panic>>
+
+| uses a pre-reserved return representation with room for every owner that the route admits
+| <<req-ssr-binding-drop-deferred-handoff-pre-reserved,pre-reserved>>; <<req-ssr-binding-drop-deferred-handoff-capacity,capacity>>
+
+| is not completed return; neither is a destructor's return or a log line
+| <<req-ssr-binding-return-completion-honest,completion honest>>
+|===
+
+*Worked trace (native route admitting 2 simultaneous retained owners, `A` and `B`).*
+The binding pre-reserves return capacity for all `2` simultaneous owners at setup (for example, `2` dedicated entries in a lock-free transfer structure).
+Each step tracks both *outstanding charges* and *published credits* under xref:../../runtime/ownership-passing-and-no-replay.adoc#sec-cleanup-ownership[charge restoration and query linearization] (where confirmation and credit publication are separate steps; an implementation that confirms and publishes atomically has no intermediate gap between them).
+
+[cols="3,4,2",options="header"]
+|===
+| Event | Observable result | Rule
+
+| Application drops `A` and `B` (both require deferred return)
+| Both whole-owner transfers fit in the pre-reserved capacity, each handed once without waiting, allocating or panicking; outstanding charges = `2` (`A` and `B`), published credits = `0`.
+| <<req-ssr-binding-drop-deferred-handoff-at-most-once,handed at most once>>; <<req-ssr-binding-drop-deferred-handoff-no-wait,no wait on transfer>>; <<req-ssr-binding-drop-deferred-handoff-pre-reserved,pre-reserved>>; <<req-ssr-binding-drop-deferred-handoff-capacity,capacity>>
+
+| Middleware dependency of `A` stalls; physical return of `B` confirms, before ``B``'s credit publication (intermediate query)
+| A capacity query linearized after ``B``'s confirmation but before ``B``'s credit publication still sees outstanding charges = `2`, published credits = `0`; unrelated binding calls, arrival reports, health reports and unrelated returns proceed without waiting behind `A`.
+| xref:../../runtime/ownership-passing-and-no-replay.adoc#sec-cleanup-ownership[query linearization]; xref:drop-panics-bounds-and-retirement.adoc#req-ssr-binding-pending-release-isolated[calls isolated], xref:drop-panics-bounds-and-retirement.adoc#req-ssr-binding-pending-release-isolated-arrival[arrivals isolated], xref:drop-panics-bounds-and-retirement.adoc#req-ssr-binding-pending-release-isolated-health[health isolated] (xref:drop-panics-bounds-and-retirement.adoc#case-bl45[BL45]); xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-isolation-binding-unrelated-returns[unrelated returns isolated] (xref:../../runtime/release-service-and-waits.adoc#case-cw1[CW1], xref:../../runtime/release-service-and-waits.adoc#case-cw2[CW2]; drop path xref:frame-drop.adoc#case-bl17[BL17 (Drop)])
+
+| Credit publication for `B` occurs
+| ``B``'s single observable `+1` restoration publishes once: outstanding charges = `1` (`A`), published credits = `1` (no query ever observes `+2` for `B`).
+| xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion-binding[restored on completion]; xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-at-most-once-binding[restored at most once]
+
+| Destructor of `A` returns and a diagnostic log appears
+| `A` remains charged: outstanding charges = `1`, published credits = `1` (destructor return and logging are neither confirmed physical return nor credit publication).
+| <<req-ssr-binding-return-completion-honest,completion honest>>; xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-not-restored-early-binding[never restored early]
+
+| Physical return of `A` later confirms and publishes its credit
+| A query between ``A``'s confirmation and publication (if separate) still sees outstanding charges = `1`, published credits = `1`; upon ``A``'s single `+1` credit publication, outstanding charges = `0`, published credits = `2`.
+| xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion-binding[restored on completion]; xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-at-most-once-binding[restored at most once]; <<req-ssr-binding-return-completion-honest,completion honest>>
+|===
+
+For pending-cleanup isolation rules governing stalled returns, see xref:frame-drop.adoc#sec-pending-cleanup-references[Frame drop: pending-cleanup reference catalogue], xref:frame-drop.adoc#ref-pending-cleanup-isolation[Frame drop: pending-cleanup isolation] and <<sec-scope-binding-deferred-return-isolation,Deferred-return charging and isolation rules>>.
+
+[[sec-scope-ssr-binding-deferred-return-submit]]
+==== Binding deferred-return submission and pre-reserved capacity requirements
+
+[.rule-id]
+~<<req-ssr-binding-drop-deferred-handoff,[req&#126;ssr-binding-drop-deferred-handoff&#126;1]>>~
+
+[[req-ssr-binding-drop-deferred-handoff]]
+[.specitem,oft-sid="req~ssr-binding-drop-deferred-handoff~1",oft-title="A retained frame whose release can wait or involves permitted Class 2 deferred lifecycle work is handed to the binding's deferred return",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Where the middleware's own release of a retained frame can wait or involves separately permitted Class 2 middleware deferred lifecycle work, the binding *MUST* have the drop instead hand the whole frame owner to the binding's autonomous deferred return.
+
+A release that the deferred return performs is pending cleanup, charged until actual physical return completes and transitively isolated as the items listed below state.
+
+* <<sec-scope-binding-deferred-return-isolation,Deferred-return charging and isolation rules>>
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<deferred-return-middleware-permits.adoc#case-bl28,BL28>>, <<deferred-return-middleware-permits.adoc#case-bl29,BL29>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-deferred-handoff-at-most-once,[req&#126;ssr-binding-drop-deferred-handoff-at-most-once&#126;1]>>~
+
+[[req-ssr-binding-drop-deferred-handoff-at-most-once]]
+[.specitem,oft-sid="req~ssr-binding-drop-deferred-handoff-at-most-once~1",oft-title="A retained frame whose release requires deferred handoff is handed to the binding's deferred return at most once",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding's drop hands a retained frame's whole frame owner to the binding's autonomous deferred return under <<req-ssr-binding-drop-deferred-handoff,required handoff>>, the binding *MUST* ensure that the drop hands that owner at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<deferred-return-middleware-permits.adoc#case-bl28,BL28>>, <<deferred-return-middleware-permits.adoc#case-bl29,BL29>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-deferred-handoff-no-wait,[req&#126;ssr-binding-drop-deferred-handoff-no-wait&#126;1]>>~
+
+[[req-ssr-binding-drop-deferred-handoff-no-wait]]
+[.specitem,oft-sid="req~ssr-binding-drop-deferred-handoff-no-wait~1",oft-title="Handing a retained frame to the binding's deferred return does not wait",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding's drop hands a retained frame's whole frame owner to the binding's autonomous deferred return under <<req-ssr-binding-drop-deferred-handoff,required handoff>>, the binding *MUST* ensure that the transfer does not wait.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<deferred-return-middleware-permits.adoc#case-bl28,BL28>>, <<deferred-return-middleware-permits.adoc#case-bl29,BL29>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-deferred-handoff-no-alloc,[req&#126;ssr-binding-drop-deferred-handoff-no-alloc&#126;1]>>~
+
+[[req-ssr-binding-drop-deferred-handoff-no-alloc]]
+[.specitem,oft-sid="req~ssr-binding-drop-deferred-handoff-no-alloc~1",oft-title="Handing a retained frame to the binding's deferred return does not allocate",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding's drop hands a retained frame's whole frame owner to the binding's autonomous deferred return under <<req-ssr-binding-drop-deferred-handoff,required handoff>>, the binding *MUST* ensure that the transfer does not allocate.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<deferred-return-middleware-permits.adoc#case-bl28,BL28>>, <<deferred-return-middleware-permits.adoc#case-bl29,BL29>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-deferred-handoff-no-panic,[req&#126;ssr-binding-drop-deferred-handoff-no-panic&#126;1]>>~
+
+[[req-ssr-binding-drop-deferred-handoff-no-panic]]
+[.specitem,oft-sid="req~ssr-binding-drop-deferred-handoff-no-panic~1",oft-title="Handing a retained frame to the binding's deferred return does not panic",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding's drop hands a retained frame's whole frame owner to the binding's autonomous deferred return under <<req-ssr-binding-drop-deferred-handoff,required handoff>>, the binding *MUST* ensure that the transfer does not panic.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<deferred-return-middleware-permits.adoc#case-bl28,BL28>>, <<deferred-return-middleware-permits.adoc#case-bl29,BL29>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-deferred-handoff-pre-reserved,[req&#126;ssr-binding-drop-deferred-handoff-pre-reserved&#126;1]>>~
+
+[[req-ssr-binding-drop-deferred-handoff-pre-reserved]]
+[.specitem,oft-sid="req~ssr-binding-drop-deferred-handoff-pre-reserved~1",oft-title="Handing a retained frame to the binding's deferred return uses a pre-reserved return representation",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding's drop hands a retained frame's whole frame owner to the binding's autonomous deferred return under <<req-ssr-binding-drop-deferred-handoff,required handoff>>, the binding *MUST* perform that transfer through a pre-reserved return representation.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<deferred-return-middleware-permits.adoc#case-bl28,BL28>>, <<deferred-return-middleware-permits.adoc#case-bl29,BL29>>)
+
+[.rule-id]
+~<<req-ssr-binding-drop-deferred-handoff-capacity,[req&#126;ssr-binding-drop-deferred-handoff-capacity&#126;1]>>~
+
+[[req-ssr-binding-drop-deferred-handoff-capacity]]
+[.specitem,oft-sid="req~ssr-binding-drop-deferred-handoff-capacity~1",oft-title="The pre-reserved return representation for deferred return transfer covers every admitted owner",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Each binding *MUST* ensure that the pre-reserved return representation used for deferred return transfer under <<req-ssr-binding-drop-deferred-handoff-pre-reserved,deferred-return transfer uses pre-reserved representation>> covers every admitted owner.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<deferred-return-middleware-permits.adoc#case-bl28,BL28>>, <<deferred-return-middleware-permits.adoc#case-bl29,BL29>>)
+
+==== Confirmed physical return completion
+
+[.rule-id]
+~<<req-ssr-binding-return-completion-honest,[req&#126;ssr-binding-return-completion-honest&#126;1]>>~
+
+[[req-ssr-binding-return-completion-honest]]
+[.specitem,oft-sid="req~ssr-binding-return-completion-honest~1",oft-title="No unconfirmed return is treated as completed",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Transfer to deferred return, the return of a destructor call, or emitting a diagnostic log does not constitute completed physical return; the binding *MUST NOT* treat a failed, skipped or unconfirmed return as completed.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review, test (<<deferred-return-middleware-permits.adoc#case-bl28,BL28>>, <<deferred-return-middleware-permits.adoc#case-bl30,BL30>>)
+
+[[sec-scope-binding-deferred-return-isolation]]
+==== Deferred-return charging and isolation rules
+
+This scope gathers the deadline-free pending-cleanup wait, pending-release charging, completion restoration, pending-cleanup isolation, and transitive isolation requirements governing deferred-return transfers.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Pending-cleanup waits and bounded release service
+| xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-wait-scoped[Element pending cleanup deadline-free wait permission] through xref:../../runtime/release-service-and-waits.adoc#req-ssr-cleanup-no-unbounded-computation-binding[Binding release service gets no unbounded computation]
+
+| Pending-release charging
+| xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-charged[Decoded value stays charged until destroyed] through xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-charged-binding[Binding keeps unfinished deferred releases charged]
+
+| Completion charge restoration
+| xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion[Element restores sample charge when release completes] through xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-not-restored-early-binding[Binding restores sample charge only after return completes]
+
+| Pending-cleanup isolation
+| All requirements in xref:../../runtime/pending-cleanup-isolation.adoc[pending cleanup isolation]
+
+| Transitive cleanup isolation
+| xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive[Element cleanup isolates allocation domain locks] through xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-cleanup-isolation-transitive-callbacks-binding[Binding cleanup isolates callbacks]
+|===
+
+These rules govern the <<req-ssr-binding-drop-deferred-handoff,required deferred-return handoff>>.
+Each included requirement keeps its own actor (element or binding), trigger, condition and modality, including conditional wait permissions.
+Element and binding duties appear in pairs; xref:../../runtime/pending-cleanup-isolation.adoc#sec-cleanup-isolated[the pending-cleanup isolation matrix] pairs each protected activity with the element and binding hold and occupy duties.
+Caller receive and caller send isolation apply only while the route has xref:../../runtime/pending-cleanup-isolation.adoc#def-ssr-cleanup-genuine-remaining-capacity[genuine remaining capacity].
+
+[[sec-pending-cleanup-references]]
+== Pending-cleanup reference catalogue
+
+For deferred-return transfer and completion, the canonical pending-cleanup catalogue and its admission-condition paragraph live in xref:frame-drop.adoc#sec-pending-cleanup-references[Frame drop: pending-cleanup reference catalogue].
+
+[[ref-pending-cleanup-isolation]]
+For isolation entries governing deferred-return transfers, see xref:frame-drop.adoc#ref-pending-cleanup-isolation[Frame drop: pending-cleanup isolation] and <<sec-scope-binding-deferred-return-isolation,Deferred-return charging and isolation rules>>.

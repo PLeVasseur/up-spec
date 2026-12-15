@@ -1,0 +1,658 @@
+= Protected native responses and header-only slots
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Under the native protection composition, an RPC server cannot fabricate a fixed-layout Rust value when it replies with an E2E refusal answer or a non-`Ok` commstatus, nor can it open a second response wire without letting traffic bypass E2E verification.
+Instead, each protected RPC method uses a single response wire governed by a closed three-shape table: `Value` at outer extent `E` for `Ok` responses, and header-only `Control` or `Failed` responses at outer extent `H`.
+This chapter defines that three-shape contract, the specialization of `UStatus` error-detail handling on native-protected routes, Zero-Copy slot shortening and fresh slot requests for `H` bytes with recorded length `H`, and the single-response-wire rule.
+
+Part of xref:README.adoc[up-rust SEooC requirements: up-l1/wires/e2e].
+
+== End-to-end protection wire
+
+[[sec-e2e-native-response-shapes]]
+=== Protected native response shapes, header-only slots and single response wire
+
+.Protected native response contract overview
+[cols="2,4,3",options="header"]
+|===
+| Contract area | Required behavior | Governing rules
+
+| Closed three-shape response table
+| Every protected-native response takes one of three shapes—`Value` (extent `E`), `Control` (extent `H`), or `Failed` (extent `H`)—with table-locked value placement, result, status, refusal-kind byte (offset 32), CRC spans, and composition encoding ID; shape validation runs before accepting any value, accepting any refusal answer, or completing any call (preserving refusal reporting and accounting), rejecting non-table triples or nonzero reserved offsets 33–39 as `corrupt`, with no fabricated values and no extra empty-response wire.
+| <<req-ssr-e2e-native-response-shape-value-extent,Value extent E>>; <<req-ssr-e2e-native-response-shape-control-extent,Control extent H>>; <<req-ssr-e2e-native-response-shape-failed-extent,Failed extent H>>; <<req-ssr-e2e-native-response-value-placement,value placement>>; <<req-ssr-e2e-native-response-result-field,result>>; <<req-ssr-e2e-native-response-status-field,status>>; <<req-ssr-e2e-native-response-refusal-kind-byte,refusal-kind>>; <<req-ssr-e2e-native-response-crc-input,CRC input>>; <<req-ssr-e2e-native-response-encoding-id,encoding ID>>; <<req-ssr-e2e-native-response-checked-before-effect,checked before effect>>; <<req-ssr-e2e-native-response-corrupt-rejected,invalid triple corrupt>>; <<req-ssr-e2e-native-response-reserved-zero,offsets 33–39 zero>>; <<req-ssr-e2e-native-no-made-up-value,no fabricated value>>; <<req-ssr-e2e-native-no-extra-wire,no second wire>>
+
+| Error detail, requests and topics
+| Native-protected services carry typed outcome detail inside an `Ok` `Value` response (non-`Ok` typed detail selects a serialized inner wire); `Failed` responses carry no `UStatus` payload and, once timely, correlated, and accepted by the wire and element for a live call, complete by commstatus without decoding a `UStatus` or building a value; requests and topics use only the `Value` shape (zero-sized type for empty requests).
+| <<req-ssr-e2e-native-detail-in-value,Typed detail in Value>>; <<req-ssr-e2e-native-detail-answers-ok,answers Ok>>; <<req-ssr-e2e-native-detail-non-ok-serialized,non-Ok uses serialized wire>>; <<req-ssr-e2e-native-request-topic-value-only,requests/topics Value only>>; <<req-ssr-e2e-native-empty-request-zero-size,zero-sized empty request>>; <<req-ssr-e2e-failed-sent-as-shape,Failed shape>>; <<req-ssr-e2e-failed-no-ustatus-payload,no UStatus payload>>; <<req-ssr-e2e-failed-completed-by-status,completed by commstatus>>; <<req-ssr-e2e-failed-no-ustatus-decoded,no UStatus decoded>>; <<req-ssr-e2e-failed-no-value-built,no Failed value built>>
+
+| Header-only Zero-Copy slots
+| Control and Failed responses shorten a held Zero-Copy slot to `H` when supported (binding zeroes every surrendered byte before send), or, when shortening to `H` is unavailable, request a fresh transmit slot of `H` bytes and record length `H`; a binding with fixed larger slots still grants its fixed size, and the element initializes the bytes beyond `H` that stay in its grant.
+| <<req-ssr-e2e-header-only-written,Shorten Control to H>>; <<req-ssr-e2e-header-only-failed-written,shorten Failed to H>>; <<req-ssr-e2e-header-only-surrendered-zeroed,zero surrendered bytes>>; <<req-ssr-e2e-header-only-fresh-loan,fresh H-byte slot>>
+
+| Single response wire per method
+| Every protected RPC method provides exactly one response wire so no response encoding bypasses E2E verification.
+| <<req-ssr-e2e-one-response-wire,One response wire>>; <<req-ssr-e2e-at-most-one-response-wire,at most one response wire>>
+|===
+
+[[sec-scope-rpc-native-shapes]]
+=== RPC protected-native response shapes, error detail, and request/topic layout
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-shape-value-extent,[req&#126;ssr-e2e-native-response-shape-value-extent&#126;1]>>~
+
+[[req-ssr-e2e-native-response-shape-value-extent]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-shape-value-extent~1",oft-title="On an RPC route under the native protection composition, a Value response has outer extent E",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* give every protected native Value response (on success) on the method's one response wire the outer extent E specified in the Value row of the closed three-shape reference table below (where the shared CRC prefix is method-header bytes `[0,40)`, excluding the stored CRC at `[40,48)` without feeding zero placeholders):
+
+_Symbols:_ H is the method-header extent, 48 octets on an RPC route; I is H rounded up to a multiple of the inner type's alignment; E = I + N is a Value frame's outer extent, N being the inner type's size (xref:../e2e-native-profile-v1.adoc#tbl-np-closed-shape[the closed native shape table of profile 1] gives the same rows with their numerical domains).
+Result is octet 29, Status octets 30–31 and the refusal-kind byte octet 32.
+
+This item binds only the Value row. The Control and Failed rows are bound by their own items, <<req-ssr-e2e-native-response-shape-control-extent,Protected-native Control responses have outer extent H>> and <<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>, which refer to this table.
+
+.Closed three-shape reference table (shape reference; this item binds the Value row)
+[cols="2,4,2,2,3,3,3,4",options="header"]
+|===
+| Shape | When | Outer extent | Value | Result | Status | Refusal-kind byte (offset 32) | CRC input
+
+| Value
+| Success
+| E
+| At I
+| 0 (`+normal+`)
+| 0 (`+Ok+`)
+| 0
+| Method-header prefix `[0,40)`, then the value's ordered meaningful spans
+
+| Control
+| A refusal answer of the E2E wire (<<server-refusal-answers.adoc#req-ssr-e2e-refusal-answer-encoded,E2E wire encodes refusal answers inside method headers>>)
+| H
+| None
+| 2 (final) or 3 (advisory)
+| 10 (`+Aborted+`)
+| The refusal's kind, 1 through 7
+| Method-header prefix `[0,40)` only
+
+| Failed
+| Every other response whose commstatus is not `+Ok+`, an application's own `+Aborted+` and the element's `+InvalidArgument+` answers included
+| H
+| None
+| 1, the error result that the header's record gives such a response
+| That commstatus, 1 through 16 (for example 10 for an application's `+Aborted+`, 3 for `+InvalidArgument+`)
+| 0
+| Method-header prefix `[0,40)` only
+|===
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nr1,NR1>>, <<case-nr2,NR2>>)
+
+*Non-normative illustration and reference notes.*
+
+* *The result of a Failed response* is the error result value that the header's record (xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-header-format[the E2E header has one documented format]) gives a response whose status is not `+Ok+` and that is not a refusal answer (result 1 in xref:../../../../../../up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-profile-v1[E2E wire uses one header and CRC record]); the composition adds no result value.
+An application's `+Aborted+` is a Failed response (result 1, refusal-kind byte 0) and a refusal answer is a Control (result 2 or 3, defined nonzero refusal kind), so a client tells them apart by the result.
+* *A value of size zero.* Where N is 0 and I is H, a Value and a header-only response have the same extent, and the shape selector gives the branch: a verified `+normal+` with `+Ok+` is a present value of size zero, a Control or a Failed response is no value, and an absent outer payload has no E2E header and is refused under the <<refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-response,unprotected RPC response rules>>.
+* *Echo and state are unchanged.* Every answer echoes its request's tag; the wire classes final and advisory. The element forwards the class unchanged, tries each refusal answer exactly once regardless of the response route's overflow policy, and counts answers the route cannot take (<<server-refusal-answers.adoc#req-ssr-e2e-final-advisory-class,E2E wire classes undeliverable tag refusals as final>>, <<server-refusal-answers.adoc#req-ssr-e2e-advisory-class-otherwise,E2E wire classes non-final refusals as advisory>>, <<server-refusal-answers.adoc#req-ssr-e2e-class-unchanged,element forwards the E2E wire's refusal class unchanged>>, <<server-refusal-answers.adoc#req-ssr-e2e-answer-tried-once,element attempts refusal answers regardless of overflow policy>>, <<server-refusal-answers.adoc#req-ssr-e2e-answer-tried-at-most-once,element attempts each refusal answer at most once>>, and <<server-refusal-answers.adoc#req-ssr-e2e-answer-untaken-counted,element counts untaken refusal answers on response routes>>).
+
+*Rationale.*
+_Three shapes._
+A refusal answer, an `+InvalidArgument+` answer and a failed response carry no application value, and one extent for every response would force an author to make one up, refuse a shorter answer or add a second response wire.
+Three shapes of the one response wire, with one closed table, keep every answer protected and every value checked.
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-shape-control-extent,[req&#126;ssr-e2e-native-response-shape-control-extent&#126;1]>>~
+
+[[req-ssr-e2e-native-response-shape-control-extent]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-shape-control-extent~1",oft-title="On an RPC route under the native protection composition, a Control response has outer extent H",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* give every protected native Control response (a refusal answer of the E2E wire, as <<server-refusal-answers.adoc#req-ssr-e2e-refusal-answer-encoded,E2E wire encodes refusal answers inside method headers>> encodes it) on the method's one response wire the outer extent H specified in the Control row of the closed three-shape reference table of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nr3,NR3>>, <<case-nr4,NR4>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-shape-failed-extent,[req&#126;ssr-e2e-native-response-shape-failed-extent&#126;1]>>~
+
+[[req-ssr-e2e-native-response-shape-failed-extent]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-shape-failed-extent~1",oft-title="On an RPC route under the native protection composition, a Failed response has outer extent H",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* give every protected native Failed response (every other response whose commstatus is not `+Ok+`, an application's own `+Aborted+` and the element's `+InvalidArgument+` answers included) on the method's one response wire the outer extent H specified in the Failed row of the closed three-shape reference table of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nr5,NR5>>, <<case-nr6,NR6>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-value-placement,[req&#126;ssr-e2e-native-response-value-placement&#126;1]>>~
+
+[[req-ssr-e2e-native-response-value-placement]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-value-placement~1",oft-title="On an RPC route under the native protection composition, each response shape places its value according to the closed shape table",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* place the value according to the Value column of the closed table of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>> (at I for a Value response; none for a Control or Failed response).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs1,NRS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-result-field,[req&#126;ssr-e2e-native-response-result-field&#126;1]>>~
+
+[[req-ssr-e2e-native-response-result-field]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-result-field~1",oft-title="On an RPC route under the native protection composition, each response shape sets its result field according to the closed shape table",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* set the result field of each protected native response according to the Result column of the closed table of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>> (`+normal+` for Value; 2 for final or 3 for advisory Control; the error result value given by xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-header-format[the E2E header has one documented format] for Failed, adding no new result value).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs1,NRS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-status-field,[req&#126;ssr-e2e-native-response-status-field&#126;1]>>~
+
+[[req-ssr-e2e-native-response-status-field]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-status-field~1",oft-title="On an RPC route under the native protection composition, each response shape sets its status field according to the closed shape table",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* set the status field of each protected native response according to the Status column of the closed table of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>> (`+Ok+` for Value; `+Aborted+` for Control; the response's non-`+Ok+` commstatus for Failed).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs1,NRS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-refusal-kind-byte,[req&#126;ssr-e2e-native-response-refusal-kind-byte&#126;1]>>~
+
+[[req-ssr-e2e-native-response-refusal-kind-byte]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-refusal-kind-byte~1",oft-title="On an RPC route under the native protection composition, each response shape sets its refusal-kind byte according to the closed shape table",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* set the refusal-kind byte (offset 32) of each protected native response according to the closed table of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>> (0 for Value or Failed; the refusal's defined nonzero kind for Control).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs1,NRS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-crc-input,[req&#126;ssr-e2e-native-response-crc-input&#126;1]>>~
+
+[[req-ssr-e2e-native-response-crc-input]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-crc-input~1",oft-title="On an RPC route under the native protection composition, each response shape computes its CRC over the spans in the closed shape table",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* compute the CRC of each protected native response over the CRC input spans specified in the closed table of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>> (the method-header prefix `[0,40)` excluding the stored CRC at `[40,48)` without feeding zero placeholders, followed by the value's ordered meaningful spans for Value; the method-header prefix `[0,40)` only for Control or Failed).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs1,NRS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-encoding-id,[req&#126;ssr-e2e-native-response-encoding-id&#126;1]>>~
+
+[[req-ssr-e2e-native-response-encoding-id]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-encoding-id~1",oft-title="On an RPC route under the native protection composition, every response shape carries the composition's encoding identifier",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* give every response frame of the three shapes of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>, <<req-ssr-e2e-native-response-shape-control-extent,Protected-native Control responses have outer extent H>> and <<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>> the composition's encoding identifier.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs1,NRS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-checked-before-effect,[req&#126;ssr-e2e-native-response-checked-before-effect&#126;2]>>~
+
+[[req-ssr-e2e-native-response-checked-before-effect]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-checked-before-effect~2",oft-title="On an RPC route under the native protection composition, the E2E wire checks each response shape before accepting a value or refusal answer or completing a call",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* complete the shape check for each response of the three shapes of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>, <<req-ssr-e2e-native-response-shape-control-extent,Protected-native Control responses have outer extent H>> and <<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>> before that response yields any accepted value, delivers any accepted refusal answer, or completes any call.
+Applicable refusal reporting and refusal accounting for a refused response remain permitted and unaffected; full client acceptance requires every condition of the complete client acceptance predicate (<<rpc-method-headers.adoc#req-ssr-e2e-client-acceptance,E2E client accepts responses meeting all acceptance conditions>>, <<rpc-method-headers.adoc#req-ssr-e2e-client-refuses-other,E2E client refuses responses failing any acceptance condition>> and xref:../../../up-l2/api/rpc-response-checks.adoc#req-ssr-rpc-check-at-arrival[responses complete calls only after wire acceptance]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs2,NRS2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-corrupt-rejected,[req&#126;ssr-e2e-native-response-corrupt-rejected&#126;1]>>~
+
+[[req-ssr-e2e-native-response-corrupt-rejected]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-corrupt-rejected~1",oft-title="On an RPC route under the native protection composition, every response combination outside the closed shape table for the selected branch is treated as corrupt",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* treat as corrupt every response whose result, status and refusal-kind byte (offset 32) form no row of the closed table of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>> for the branch that the shape selector gives—among them: a result of 2 or 3 with a status other than `+Aborted+`; a Failed response's error result with `+Ok+`; a refusal-kind byte (offset 32) other than 0 outside a Control; a kind that the header's record does not define; and a Value's result and status on the header-only branch, or another shape's on the value branch.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs2,NRS2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-response-reserved-zero,[req&#126;ssr-e2e-native-response-reserved-zero&#126;1]>>~
+
+[[req-ssr-e2e-native-response-reserved-zero]]
+[.specitem,oft-sid="req~ssr-e2e-native-response-reserved-zero~1",oft-title="On an RPC route under the native protection composition, any nonzero byte in offsets 33 through 39 is treated as corrupt",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* treat as corrupt any response carrying a nonzero byte in the seven reserved bytes (offsets 33 through 39).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs2,NRS2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-no-made-up-value,[req&#126;ssr-e2e-native-no-made-up-value&#126;1]>>~
+
+[[req-ssr-e2e-native-no-made-up-value]]
+[.specitem,oft-sid="req~ssr-e2e-native-no-made-up-value~1",oft-title="On an RPC route under the native protection composition, no value is made up for a response that carries no value",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST NOT* make up a value for a response that carries no value (a Control or a Failed response under <<req-ssr-e2e-native-response-shape-control-extent,Protected-native Control responses have outer extent H>> and <<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs3,NRS3>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-no-extra-wire,[req&#126;ssr-e2e-native-no-extra-wire&#126;1]>>~
+
+[[req-ssr-e2e-native-no-extra-wire]]
+[.specitem,oft-sid="req~ssr-e2e-native-no-extra-wire~1",oft-title="On an RPC route under the native protection composition, no second response wire is added for a response that carries no value",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST NOT* add another wire for a response that carries no value (a Control or a Failed response under <<req-ssr-e2e-native-response-shape-control-extent,Protected-native Control responses have outer extent H>> and <<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs3,NRS3>>)
+
+==== Error detail and request/topic Value layout
+
+[.rule-id]
+~<<req-ssr-e2e-native-detail-in-value,[req&#126;ssr-e2e-native-detail-in-value&#126;1]>>~
+
+[[req-ssr-e2e-native-detail-in-value]]
+[.specitem,oft-sid="req~ssr-e2e-native-detail-in-value~1",oft-title="Under the native protection composition, a service that wants typed outcome detail carries it as fields of the response value",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*Detail inside the value is a Value.*
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), a service that wants typed outcome detail on that composition *MUST* carry it as fields of the response value (a Value under <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>, not a Failed response).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the service
+Verification:: test (<<case-nrs3,NRS3>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-detail-answers-ok,[req&#126;ssr-e2e-native-detail-answers-ok&#126;1]>>~
+
+[[req-ssr-e2e-native-detail-answers-ok]]
+[.specitem,oft-sid="req~ssr-e2e-native-detail-answers-ok~1",oft-title="Under the native protection composition, a service carrying typed outcome detail in the value answers Ok",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*Detail inside the value is a Value.*
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), a service that carries typed outcome detail as fields of the response value under <<req-ssr-e2e-native-detail-in-value,protected-native services place typed detail inside response values>> *MUST* answer `+Ok+` (a Value under <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>, not a Failed response).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the service
+Verification:: test (<<case-nrs3,NRS3>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-detail-non-ok-serialized,[req&#126;ssr-e2e-native-detail-non-ok-serialized&#126;1]>>~
+
+[[req-ssr-e2e-native-detail-non-ok-serialized]]
+[.specitem,oft-sid="req~ssr-e2e-native-detail-non-ok-serialized~1",oft-title="A service needing a non-Ok response with typed outcome detail selects a serialized inner wire",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*Detail inside the value is a Value.*
+On an RPC route where a service needs a response other than `+Ok+` with typed outcome detail, a service *MUST* select a serialized inner wire rather than the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition").
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the service
+Verification:: test (<<case-nrs3,NRS3>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-request-topic-value-only,[req&#126;ssr-e2e-native-request-topic-value-only&#126;1]>>~
+
+[[req-ssr-e2e-native-request-topic-value-only]]
+[.specitem,oft-sid="req~ssr-e2e-native-request-topic-value-only~1",oft-title="Under the native protection composition, requests and topics use the Value shape only",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a request or topic route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* use only the Value shape's layout and coverage properties from <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>> (outer extent E, value placed at offset I, and CRC covering that route's non-CRC header prefix followed by the value's ordered meaningful spans), using each route's own header layout and constants—the 32-byte topic header with non-CRC prefix `[0,24)` and no RPC fields on topics, and the 48-byte method header with non-CRC prefix `[0,40)` and request-specific field constants on requests (xref:../../../../../../up-l1/wires/e2e-profile-v1/common-header-and-crc.adoc#req-wire-e2e-common-profile-v1[E2E wire uses one header and CRC record]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-nrs5,NRS5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-empty-request-zero-size,[req&#126;ssr-e2e-native-empty-request-zero-size&#126;1]>>~
+
+[[req-ssr-e2e-native-empty-request-zero-size]]
+[.specitem,oft-sid="req~ssr-e2e-native-empty-request-zero-size~1",oft-title="Under the native protection composition, a method with no request value uses a type of size zero",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a request route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), a service method with no request value *MUST* use a type of size zero for its Value-shape request under <<req-ssr-e2e-native-request-topic-value-only,protected-native requests and topics use Value shape>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the service method
+Verification:: test (<<case-nrs5,NRS5>>)
+
+=== Failed-response UStatus specialization
+
+[.rule-id]
+~<<req-ssr-e2e-failed-sent-as-shape,[req&#126;ssr-e2e-failed-sent-as-shape&#126;1]>>~
+
+[[req-ssr-e2e-failed-sent-as-shape]]
+[.specitem,oft-sid="req~ssr-e2e-failed-sent-as-shape~1",oft-title="On an RPC route under the native protection composition, the element sends a failed response as a Failed shape",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element, as service provider, *MUST* send a failed response as a Failed shape (<<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, on an RPC route that selects the native protection composition, for sending a failed response as a Failed shape
+Verification:: test (<<case-nr8,NR8>>)
+
+*Rationale.*
+The error-model rules that the composition specializes are recommendations, so the specialization takes away no duty.
+
+[.rule-id]
+~<<req-ssr-e2e-failed-no-ustatus-payload,[req&#126;ssr-e2e-failed-no-ustatus-payload&#126;1]>>~
+
+[[req-ssr-e2e-failed-no-ustatus-payload]]
+[.specitem,oft-sid="req~ssr-e2e-failed-no-ustatus-payload~1",oft-title="On an RPC route under the native protection composition, a failed response carries no UStatus payload",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), for each failed response that the element, as service provider, sends, the element *MUST* ensure that the response carries no UStatus payload.
+For the element as service provider on such a route, and for the payload of a failed response there only, this item replaces the recommendation of `+dsn~service-error-model-error-status-payload~1+` of xref:../../../../../../basics/error_model.adoc[uProtocol Error Model (UStatus)], that a service provider populate the response's payload with a UStatus.
+The duty of `+dsn~service-error-model-error-response~2+` stays: a failed execution sets the most closely matching commstatus other than `+Ok+`. The conditional code-equality duty of `+dsn~service-error-model-error-status-code~1+` also stays.
+Other compositions keep their detail behaviour.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, on an RPC route that selects the native protection composition, for ensuring that a sent failed response carries no UStatus payload
+Verification:: test (<<case-nr9,NR9>>)
+
+[.rule-id]
+~<<req-ssr-e2e-failed-completed-by-status,[req&#126;ssr-e2e-failed-completed-by-status&#126;2]>>~
+
+[[req-ssr-e2e-failed-completed-by-status]]
+[.specitem,oft-sid="req~ssr-e2e-failed-completed-by-status~2",oft-title="On an RPC route under the native protection composition, a client completes a live call with the commstatus of an accepted Failed response",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), for a timely, correlated Failed response (<<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>) accepted by both the E2E wire (<<rpc-method-headers.adoc#req-ssr-e2e-client-acceptance,E2E client accepts responses meeting all acceptance conditions>>) and the element (xref:../../../up-l2/api/rpc-response-checks.adoc#req-ssr-rpc-check-at-arrival[responses complete calls only after wire acceptance]) for a live call, the element, at a client, *MUST* complete that call with the Failed response's commstatus.
+A shape-valid Failed response that fails any wire or element acceptance condition (such as a wrong echoed counter, wrong echoed Source ID or incarnation, identity mismatch, or disagreement with outer `commstatus`) is refused under <<rpc-method-headers.adoc#req-ssr-e2e-client-refuses-other,E2E client refuses responses failing any acceptance condition>> and completes no call.
+For the element as service consumer on such a route, and for the payload of a failed response there only, this item replaces the recommendation of `+dsn~service-error-model-failed-rpc-status~2+` of xref:../../../../../../basics/error_model.adoc[uProtocol Error Model (UStatus)], that a service consumer try to extract a UStatus from it.
+The duty of `+dsn~service-error-model-failed-rpc~3+` stays: a consumer treats such a response as a failed call. The conditional recommendation of `+dsn~service-error-model-failed-rpc-status-available~2+` of xref:../../../../../../basics/error_model.adoc[uProtocol Error Model (UStatus)] also stays (making an extracted UStatus available to application code when one is extracted).
+Other compositions keep their detail behaviour.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, on an RPC route that selects the native protection composition, for completing a call with a Failed response's commstatus with no UStatus decoded
+Verification:: test (<<case-nr10,NR10>>)
+
+*Rationale.*
+The error-model rules that the composition specializes are recommendations, so the specialization takes away no duty.
+
+[.rule-id]
+~<<req-ssr-e2e-failed-no-ustatus-decoded,[req&#126;ssr-e2e-failed-no-ustatus-decoded&#126;1]>>~
+
+[[req-ssr-e2e-failed-no-ustatus-decoded]]
+[.specitem,oft-sid="req~ssr-e2e-failed-no-ustatus-decoded~1",oft-title="On an RPC route under the native protection composition, a client decodes no UStatus from a Failed response",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element, at a client, *MUST* decode no UStatus from the protected header of a Failed response (<<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>).
+For the element as service consumer on such a route, and for the payload of a failed response there only, this item replaces the recommendation of `+dsn~service-error-model-failed-rpc-status~2+` of xref:../../../../../../basics/error_model.adoc[uProtocol Error Model (UStatus)], that a service consumer try to extract a UStatus from it.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, on an RPC route that selects the native protection composition, for completing a call with a Failed response's commstatus with no UStatus decoded
+Verification:: test (<<case-nr11,NR11>>)
+
+[.rule-id]
+~<<req-ssr-e2e-failed-no-value-built,[req&#126;ssr-e2e-failed-no-value-built&#126;1]>>~
+
+[[req-ssr-e2e-failed-no-value-built]]
+[.specitem,oft-sid="req~ssr-e2e-failed-no-value-built~1",oft-title="On an RPC route under the native protection composition, a client builds no value for a Failed response",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element, at a client, *MUST* build no value for a Failed response (<<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, on an RPC route that selects the native protection composition
+Verification:: test (<<case-nrs3,NRS3>>)
+
+=== Header-only Zero-Copy slots and single response wire
+
+[.rule-id]
+~<<req-ssr-e2e-header-only-written,[req&#126;ssr-e2e-header-only-written&#126;1]>>~
+
+[[req-ssr-e2e-header-only-written]]
+[.specitem,oft-sid="req~ssr-e2e-header-only-written~1",oft-title="On a Zero-Copy binding, the element shortens the held slot of a Control response to H where it can",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), where a response has one of the three shapes of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>, <<req-ssr-e2e-native-response-shape-control-extent,Protected-native Control responses have outer extent H>> and <<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>, on a Zero-Copy binding whose held slot can be shortened to H (with H among its declared supported resulting extents), the element *MUST* shorten the payload of a Control response to H.
+
+*Writing a header-only response.* On a Zero-Copy binding, the element invokes the slot-sizing rules in xref:../../../../../../up-l1/bindings/zerocopy.adoc#sec-zc-slot-sizing[Zero-Copy slot sizing], excluding xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-loan-shrink-preserves-recorded-length[physical shortening below an already-recorded present payload length] and xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-zerocopy-fixed-slot-present-length[fixed-size slot recorded present payload length] (that is, xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-loan-sizing[Zero-Copy binding declares shortenable or fixed transmit slots] through xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-loan-shrink-supported-succeeds[supported-extent shortening succeeds] and xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-loan-shortened-recorded[shortened payload extent is recorded physically] through xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-producer-exact-loan-length[fixed-size slots are requested at exact payload length]; each requirement keeps its own actor, whether the binding or the Language Library).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, on an RPC route that selects the native protection composition, for writing a header-only response at length H
+Verification:: test (<<case-nr12,NR12>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-only-failed-written,[req&#126;ssr-e2e-header-only-failed-written&#126;1]>>~
+
+[[req-ssr-e2e-header-only-failed-written]]
+[.specitem,oft-sid="req~ssr-e2e-header-only-failed-written~1",oft-title="On a Zero-Copy binding, the element shortens the held slot of a Failed response to H where it can",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), on a Zero-Copy binding whose held slot can be shortened to H (with H among its declared supported resulting extents), the element *MUST* shorten the payload of a Failed response to H.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, as for <<req-ssr-e2e-header-only-written,Header-only response at length H>>
+Verification:: test (<<case-nr12,NR12>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-only-surrendered-zeroed,[req&#126;ssr-e2e-header-only-surrendered-zeroed&#126;1]>>~
+
+[[req-ssr-e2e-header-only-surrendered-zeroed]]
+[.specitem,oft-sid="req~ssr-e2e-header-only-surrendered-zeroed~1",oft-title="When a header-only response's held slot is shortened to H, the Zero-Copy binding zeroes every surrendered byte before sending",oft-needs="impl,utest",oft-tags="SafetyBinding,SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), when the element shortens the held slot of a Control or Failed response to H (<<req-ssr-e2e-header-only-written,Zero-Copy shortens Control response slots to H>> or <<req-ssr-e2e-header-only-failed-written,Zero-Copy shortens Failed response slots to H>>), the Zero-Copy binding *MUST* zero every surrendered byte before sending.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Zero-Copy binding
+Verification:: test (<<case-nr12,NR12>>)
+
+[.rule-id]
+~<<req-ssr-e2e-header-only-fresh-loan,[req&#126;ssr-e2e-header-only-fresh-loan&#126;1]>>~
+
+[[req-ssr-e2e-header-only-fresh-loan]]
+[.specitem,oft-sid="req~ssr-e2e-header-only-fresh-loan~1",oft-title="On a Zero-Copy binding, the element requests a fresh slot of H bytes for a Control or a Failed response where the held slot cannot be shortened to H",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On an RPC route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), on a Zero-Copy binding where shortening the held slot to H is unavailable, the element *MUST* ask for a fresh transmit slot with a requested length of exactly H for a Control or a Failed response.
+
+Shortening is unavailable where the binding declares fixed-size slots or declares shortenable slots whose supported resulting extents exclude H.
+The request asks for H bytes and the element records payload length H; it is no promise that the granted slot's physical extent is H.
+A binding with fixed 64-byte slots still grants 64 bytes for `H = 48`, and the element then initializes the 16 bytes beyond H that stay in its writable grant (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-extent-initialized[producer establishes initialization of its writable extent]; see also <<native-protection-and-sets.adoc#req-ssr-e2e-native-gap-initialized,initialization beyond P in the retained grant>>).
+The response shapes that this item serves are those of <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>, <<req-ssr-e2e-native-response-shape-control-extent,Protected-native Control responses have outer extent H>> and <<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, as for <<req-ssr-e2e-header-only-written,Header-only response at length H>>
+Verification:: test (<<case-nr13,NR13>>)
+
+[.rule-id]
+~<<req-ssr-e2e-one-response-wire,[req&#126;ssr-e2e-one-response-wire&#126;1]>>~
+
+[[req-ssr-e2e-one-response-wire]]
+[.specitem,oft-sid="req~ssr-e2e-one-response-wire~1",oft-title="On an RPC route that selects the E2E wire, the element provides a response wire for each method",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*One response wire per method.*
+On an RPC route that selects the E2E wire, the element *MUST* provide a response wire for each method.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for one response wire per method
+Verification:: test (<<case-nr14,NR14>>)
+
+*Rationale.*
+The protection rests on one response wire per method: a response under a second wire's encoding would reach that wire and escape the E2E wire's check.
+
+[.rule-id]
+~<<req-ssr-e2e-at-most-one-response-wire,[req&#126;ssr-e2e-at-most-one-response-wire&#126;1]>>~
+
+[[req-ssr-e2e-at-most-one-response-wire]]
+[.specitem,oft-sid="req~ssr-e2e-at-most-one-response-wire~1",oft-title="On an RPC route that selects the E2E wire, the element provides at most one response wire per method",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*One response wire per method.*
+On an RPC route that selects the E2E wire, the element *MUST* provide at most one response wire per method.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for one response wire per method
+Verification:: test (<<case-nrs5,NRS5>>)
+
+[[sec-e2e-native-response-shapes-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-nr1]]NR1
+| test
+| Under the native protection composition, answer one call with a 16-byte success value and another with an advisory refusal followed by the real response. Expect each Value response to have outer extent `E`.
+| <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>
+
+| [[case-nr2]]NR2
+| test
+| For a type of size zero with `I` equal to `H`, answer a call with success. Expect a response of extent `H`, taken on the value branch and accepted as a present value of size zero.
+| <<req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>
+
+| [[case-nr3]]NR3
+| test
+| Under the native protection composition, use two calls with distinct call tags. For call 1, send a final refusal answer; for call 2, send an advisory refusal answer and then the real Value response. Expect each answer as a Control of extent `H` carrying result 2 (call 1) or 3 (call 2) and a defined nonzero refusal kind, distinct from an application's `+Aborted+` Failed response. Expect call 1 to complete on its verified final answer, and call 2 to stay open after its advisory answer and complete with the Value response.
+| <<req-ssr-e2e-native-response-shape-control-extent,Protected-native Control responses have outer extent H>>
+
+| [[case-nr4]]NR4
+| test
+| For a type of size zero with `I` equal to `H`, send a refusal answer. Expect extent `H`, the header-only branch, no layout check and no value.
+| <<req-ssr-e2e-native-response-shape-control-extent,Protected-native Control responses have outer extent H>>
+
+| [[case-nr5]]NR5
+| test
+| Under the native protection composition, answer one call with a non-`+Ok+` commstatus and fail another handler with `+Aborted+`. Expect Failed responses of extent `H` with no value read; the `+Aborted+` response carries the record's error result and a refusal-kind byte of 0 at offset 32, distinct from a Control refusal answer.
+| <<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>
+
+| [[case-nr6]]NR6
+| test
+| For a type of size zero with `I` equal to `H`, answer a call with a failed response. Expect extent `H`, the header-only branch, no layout check and no value.
+| <<req-ssr-e2e-native-response-shape-failed-extent,Protected-native Failed responses have outer extent H>>
+
+| [[case-nr8]]NR8
+| test
+| Send a failed RPC response under the native protection composition: verify it is transmitted in the header-only `Failed` shape at outer extent `H`.
+| <<req-ssr-e2e-failed-sent-as-shape,Protected-native RPC sends failed responses as Failed shapes>>
+
+| [[case-nr9]]NR9
+| test
+| Inspect the transmitted wire bytes of a native-protected `Failed` response: confirm zero `UStatus` payload bytes follow the `H`-byte header.
+| <<req-ssr-e2e-failed-no-ustatus-payload,Protected-native RPC failed responses carry no UStatus payload>>
+
+| [[case-nr10]]NR10
+| test
+| Deliver a timely, correlated native-protected `Failed` response accepted by both the E2E wire and the element for a live call to the RPC client: confirm the call completes with the response's exact non-`Ok` commstatus. As negative controls on a live call, deliver (a) a shape-valid, valid-CRC `Failed` response carrying a wrong echoed counter and (b) a shape-valid, valid-CRC `Failed` response whose protected header status disagrees with its outer `commstatus`: confirm the E2E wire refuses each (`wrong call` and `status mismatch` respectively) and the live call stays open until an accepted response completes it.
+| <<req-ssr-e2e-failed-completed-by-status,Protected-native RPC client completes Failed responses with commstatus>>
+
+| [[case-nr11]]NR11
+| test
+| Deliver a native-protected `Failed` response to the RPC client: confirm no `UStatus` decoding path is invoked on the header or payload.
+| <<req-ssr-e2e-failed-no-ustatus-decoded,Protected-native RPC client decodes no Failed UStatus>>
+
+| [[case-nr12]]NR12
+| test
+a|
+* *Eligible shortening:* On a Zero-Copy binding that declares `H` among its supported resulting extents, hold a live, unconsumed transmit slot with no recorded present payload length above `H` and write both a `Control` response and a `Failed` response: confirm the binding's physical shortening of the held slot to `H` succeeds (the slot's physical payload extent becomes `H`), the held slot is shortened in place without moving storage, and every surrendered byte beyond `H` is zeroed before send.
+* *Ineligible control:* On the same binding, first record a present payload length above `H` on the held slot and then request shortening to `H`: confirm the shortening does not take effect, leaving the physical extent and the recorded length unchanged (xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-loan-shrink-preserves-recorded-length[shortening below recorded present length has no effect]), so this case evidences no eligible shortening to `H`.
+| xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-loan-shrink-supported-succeeds[Lawful shortening to a supported extent succeeds], <<req-ssr-e2e-header-only-written,Zero-Copy shortens Control response slots to H>>, <<req-ssr-e2e-header-only-failed-written,Zero-Copy shortens Failed response slots to H>>, <<req-ssr-e2e-header-only-surrendered-zeroed,Shortened header-only slots zero surrendered bytes before send>>
+
+| [[case-nr13]]NR13
+| test
+a|
+* Write `Control` and `Failed` responses on two unshortenable Zero-Copy bindings—one with fixed-size slots and one whose declared shortenable extents exclude `H`: confirm the element requests a fresh transmit slot of `H` bytes and records payload length `H` in both cases.
+* *Fixed 64-byte grant:* On the fixed-slot binding with 64-byte slots and `H = 48`, confirm the granted physical extent stays `64`, the recorded payload length is `48`, and the element initializes bytes `[48,64)` before the send. Compare <<case-nr12,NR12>>, where an actual shortening surrenders those bytes to the binding.
+| <<req-ssr-e2e-header-only-fresh-loan,Zero-Copy requests fresh H-byte slots when unshortenable>>
+
+| [[case-nr14]]NR14
+| test
+| Verify each protected RPC method exposes one response wire. Start from a correlated response that passes every earlier check (metadata admission, declared-sender membership and TTL) and change only its payload encoding to another identifier; expect it to reach no wire and to be refused and counted once as `+unprotected+` (per <<refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-response,unprotected RPC response refusal rules>>). As a control, a response with the other encoding that an earlier check refuses (for example an expired TTL) is counted under that earlier cause, not as `+unprotected+`.
+| <<req-ssr-e2e-one-response-wire,E2E RPC provides one response wire per method>>
+
+| [[case-nrs1]]NRS1
+| test
+| For each row of the closed Value, Control and Failed shape table, produce a native-composition response and compare field by field: value placement at I (or none), result, status, refusal-kind byte at offset 32 and CRC input spans match the row, and every frame carries the composition's encoding identifier.
+| <<req-ssr-e2e-native-response-value-placement,Protected-native response shapes place values per closed table>>, <<req-ssr-e2e-native-response-result-field,Protected-native response shapes set result per closed table>>, <<req-ssr-e2e-native-response-status-field,Protected-native response shapes set status per closed table>>, <<req-ssr-e2e-native-response-refusal-kind-byte,Protected-native response shapes set refusal-kind per closed table>>, <<req-ssr-e2e-native-response-crc-input,Protected-native response shapes hash closed-table CRC spans>>, <<req-ssr-e2e-native-response-encoding-id,Protected-native response shapes carry the composition encoding ID>>
+
+| [[case-nrs2]]NRS2
+| test
+a|
+* *Setup:* Keep prior admission, echoes and outer commstatus valid, and pass the applicable native prechecks (stable access, admitted extent). Use a type with `E > H`, so that the branch is forced by `P` alone: `P = H` selects the header-only branch and `P = E` the value branch.
+* *Mutations:* For each isolated invalid `(result, status, refusal-kind)` triple (a Value tuple at `P = H`, a Control or Failed tuple at `P = E`, nonzero refusal-kind outside Control, undefined refusal-kind, Failed error result with `Ok`, and result 2 or 3 with non-`Aborted`) and for each single nonzero byte at offsets 33 through 39, recompute a valid CRC-64/XZ over the spans of the selected branch (header prefix `[0,40)`, plus the value's meaningful spans on the value branch) before feeding the frame to the E2E wire.
+* *Observation boundary:* Observe the client's integrated receive path for one live call: the E2E wire's verdict, the value or refusal answer passed to the caller, and the pending-call table.
+* *Expect:* Each CRC-valid invalid frame is refused as `corrupt` by the shape or reserved-byte check before any effect; no value and no refusal answer is accepted from it, and it completes no call. Check the applicable refusal reporting for the corrupt frame separately. Then deliver a valid response for the same live call and expect it to complete the call.
+* *Equal extents, separately:* With a zero-sized type where `E = H`, a Value pair selects the value branch by construction, so test this case with an undefined refusal kind on a Control pair and with a nonzero reserved byte on a Value pair, each with a recomputed CRC; expect `corrupt`.
+* *CRC control:* Include a bad-CRC control with an otherwise valid response tuple to verify the CRC path independently.
+| <<req-ssr-e2e-native-response-checked-before-effect,Protected-native E2E checks response shapes before acting>>, <<req-ssr-e2e-native-response-corrupt-rejected,Protected-native responses outside closed shape table are corrupt>>, <<req-ssr-e2e-native-response-reserved-zero,Protected-native RPC treats nonzero offsets 33-39 as corrupt>>
+
+| [[case-nrs3]]NRS3
+| test
+| Answer calls with Control and Failed responses: the client receives no value and builds none, and the frame passes through no other wire. A service with typed outcome detail on the native composition carries it as Value fields with status Ok; a service needing a non-Ok status with detail uses a serialized inner wire, which carries both.
+| <<req-ssr-e2e-native-no-made-up-value,Protected-native RPC fabricates no value for empty responses>>, <<req-ssr-e2e-native-no-extra-wire,Protected-native RPC adds no second empty-response wire>>, <<req-ssr-e2e-failed-no-value-built,Protected-native RPC client builds no Failed response value>>, <<req-ssr-e2e-native-detail-in-value,Protected-native services place typed detail inside response values>>, <<req-ssr-e2e-native-detail-answers-ok,Protected-native services carrying typed detail answer Ok>>, <<req-ssr-e2e-native-detail-non-ok-serialized,Non-Ok responses with typed detail require serialized wires>>
+
+| [[case-nrs5]]NRS5
+| test
+| On request and topic routes with the native composition, every frame produced is Value-shaped, and a request for a method with no request value is a Value of a zero-size type; each RPC method has at most one response wire.
+| <<req-ssr-e2e-native-request-topic-value-only,Protected-native requests and topics use Value shape>>, <<req-ssr-e2e-native-empty-request-zero-size,Protected-native empty requests use a zero-sized type>>, <<req-ssr-e2e-at-most-one-response-wire,E2E RPC provides at most one response wire>>
+|===

@@ -1,0 +1,993 @@
+= SOME/IP: Inbound admission
+:toc: preamble
+:toclevels: 3
+:sectnums:
+:plantuml-server-url: http://www.plantuml.com/plantuml
+:github-plantuml-url: https://github.com/plantuml/plantuml-server/raw/master/dist
+
+// SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+At the documented framing and demultiplexing boundary, the translator diverts SD candidates by Message ID (`0xFFFF`, `0x8100`) and consumes complete TCP magic cookies matching the direction of travel.
+Other units enter the application pipeline in order. The first applicable refusal ends handling.
+The translator checks framing (IN1), Protocol Version (IN2), then Message Type and any reassembly (IN3). The joint table (IN4) routes a complete `REQUEST` to the ordered checks of IN5.
+Only refusals at steps 5 and 6 generate a reply during admission. The translator offers it once to SOME/IP delivery. An indeterminate failure leaves delivery uncertain.
+A service contract can declare an expiry code for an unanswered request. As the symmetric counterpart to IN3 inbound reassembly, <<sec-someip-outbound-segmentation,outbound segmentation>> at the end of this chapter specifies outbound segmentation below the joint tables where the stack supports segmentation—and the unsegmented limit refusal (`UCode.OutOfRange`, row 4 of <<caller-results-and-notifications.adoc#someip-result-table,caller result rules>>) where it does not.
+
+Part of xref:README.adoc[SOME/IP].
+
+[[someip-inbound]]
+== Inbound admission
+
+=== Pipeline stages (IN1–IN4)
+
+[.rule-id]
+~<<dsn-up-transport-someip-inbound-admission,[dsn&#126;up-transport-someip-inbound-admission&#126;1]>>~
+
+[#dsn-up-transport-someip-inbound-admission]
+[.specitem,oft-sid="dsn~up-transport-someip-inbound-admission~1",oft-title="Inbound units pass the pipeline in order",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+For every unit that arrives at one of its endpoints and that <<someip-control-units,control-unit handling>> does not take out, the translator *MUST* evaluate the five ordered stages IN1 (Framing), IN2 (Protocol Version), IN3 (Type and reassembly), IN4 (Joint table), and IN5 (The `REQUEST` list) in strict precedence order (mapped informatively in the <<someip-pipeline,inbound pipeline stage map>>).
+Stage continuation—advancing on pass, waiting on incomplete/pending units, and ending at the first terminal refusal or dispatch—is stated in <<dsn-up-transport-someip-inbound-admission-stop-first,inbound admission stops at the first cause>>.
+That the translator answers for every stage is stated in <<service-translation-send.adoc#req-up-transport-someip-stack-delegation-accountable,translator stays accountable for its stack>> and <<dsn-up-transport-someip-stage-performer-documented,documentation names who performs each stage>>.
+Which admission events are counted is defined by the register in <<caller-results-and-notifications.adoc#someip-count-register,counted events register>> (<<caller-results-and-notifications.adoc#dsn-up-transport-someip-counted-events,SOME/IP counted events>>, <<caller-results-and-notifications.adoc#dsn-up-transport-someip-counted-events-at-most-once,each counted event counted at most once>>): every listed refusal is counted once, whereas `REQUEST` steps 5 and 6 generate a reply with no refusal count (adding one _generated reply offer failed_ count only if that reply's delivery offer fails).
+The normative duties for the stages are held by the named items of the <<someip-inbound,inbound admission section>>, among them <<dsn-up-transport-someip-in3-reassembly-pass-complete,stage IN3 passes only complete messages>>, <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-request-no-return-refusal-named,REQUEST_NO_RETURN refusal is named>>, <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-request-no-return-nothing-sent,refused REQUEST_NO_RETURN sends nothing>>, <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-notification-undeclared-nothing-sent,refused undeclared NOTIFICATION sends nothing>>, <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-notification-nonzero-nothing-sent,refused nonzero NOTIFICATION sends nothing>>, <<dsn-up-transport-someip-send-only-at-in5,send happens only at stage IN5>>, <<dsn-up-transport-someip-no-unvalidated-reply,no reply before validation>> and <<dsn-up-transport-someip-request-silent-steps-no-reply,step 1 refusal sends no reply>>.
+--
+
+The table below summarizes the inbound pipeline stages governed by the normative stage items in this section.
+
+.Map: inbound pipeline stages (IN1–IN5)
+[[someip-pipeline]]
+[cols="2,5,7,2",options="header"]
+|===
+| Stage | What is checked | Where it fails | Wire reply offered
+
+| IN1 Framing
+| The unit has a complete header and a Length that fits it
+| Once the 8-byte header prefix holding the Length field is available, a Length below 8 is checked first and ignored (<<dsn-up-transport-someip-in1-short-length-ignored,stage IN1 ignores a Length below 8>>). Otherwise, an incomplete unit that can still become complete at the framing boundary of its transport (such as a partial read on an open TCP stream) is withheld until it becomes complete or can no longer do so (<<dsn-up-transport-someip-in1-incomplete-withheld,stage IN1 withholds an incomplete unit>>), and an incomplete unit that cannot become complete there (such as a truncated unit at a UDP datagram boundary or TCP stream closure) is discarded (<<dsn-up-transport-someip-in1-uncompletable-discarded,stage IN1 discards an uncompletable unit>>).
+| None
+
+| IN2 Protocol Version
+| The field is `0x01`
+| Refused (<<dsn-up-transport-someip-in2-protocol-version-refused,stage IN2 refuses a wrong Protocol Version>>)
+| None
+
+| IN3 Type and reassembly
+| The Message Type is one that the joint table <<message-type-and-status.adoc#umessagetype-inbound,inbound message-type mapping>> lists. An ordinary complete unsegmented message advances to IN4 unchanged. For segmented input where the stack supports segmentation, segments are reassembled below the joint tables (paired with <<sec-someip-outbound-segmentation,outbound segmentation>>), and only a correctly reassembled message is passed on, with its original type (<<dsn-up-transport-someip-in3-reassembly-below-tables,stage IN3 reassembles below the tables>>, <<dsn-up-transport-someip-in3-reassembly-pass-complete,stage IN3 passes only complete messages>> and <<dsn-up-transport-someip-in3-reassembly-original-type,stage IN3 keeps the original Message Type>>).
+| A reserved acknowledgement type, or any other value that the table does not list, is refused by name (<<dsn-up-transport-someip-in3-unlisted-type-refused,stage IN3 refuses an unlisted Message Type>> and <<dsn-up-transport-someip-in3-unlisted-type-refusal-named,stage IN3 names an unlisted-type refusal>>). A segment on a stack without segmentation is refused by name (<<dsn-up-transport-someip-in3-segment-unsupported-refused,stage IN3 refuses an unsupported segment>> and <<dsn-up-transport-someip-in3-segment-unsupported-named,stage IN3 names an unsupported segment>>). A reassembly that ends in failure gives the table nothing. A reassembly that is still pending is no failure: it gives the table nothing yet, and no segment is discarded for that reason (<<dsn-up-transport-someip-in3-pending-segment-not-discarded,stage IN3 keeps pending segments>>).
+| None
+
+| IN4 Joint table
+| The complete message is judged by its type (<<dsn-up-transport-someip-in4-joint-table-dispatch,stage IN4 dispatches to the joint tables>>). A `REQUEST` goes on to IN5. A `REQUEST_NO_RETURN` is refused by name. A `NOTIFICATION` is mapped as its declared event, or refused. A `RESPONSE` or an `ERROR` goes to the <<forward-entry-lifecycle.adoc#someip-forward,forward answer decision (rows FW12, FW6, FW5)>> using <<entry-lifecycle-rules.adoc#someip-entry-eligibility,shared entry eligibility>> (<<dsn-up-transport-someip-in4-response-forward,stage IN4 forwards each RESPONSE>> and <<dsn-up-transport-someip-in4-error-forward,stage IN4 forwards each ERROR>>).
+| As the joint table states. A refused event or one-way request gets no answer, because the profile lets a receiver answer a `REQUEST` only.
+| None
+
+| IN5 The `REQUEST` list
+| The steps of the <<someip-request-list,REQUEST list>>
+| As each step states (steps 5 and 6 add no refusal count; a failed reply offer adds one _generated reply offer failed_ count)
+| One offer of a generated `RESPONSE` (`0x80`) reply at steps 5 and 6, and nowhere else (a failed offer is counted once and not retried)
+|===
+
+[.rule-id]
+~<<dsn-up-transport-someip-inbound-admission-stop-first,[dsn&#126;up-transport-someip-inbound-admission-stop-first&#126;1]>>~
+
+[#dsn-up-transport-someip-inbound-admission-stop-first]
+[.specitem,oft-sid="dsn~up-transport-someip-inbound-admission-stop-first~1",oft-title="Inbound admission stops at the first cause",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+For every unit that arrives at one of its endpoints and that the <<someip-control-units,control unit map>> does not take out, the translator *MUST* advance a passing unit to the next stage of the <<someip-pipeline,inbound pipeline stage map>>, hold an incomplete unit or pending segment without advancing, and end handling at the first terminal refusal or terminal dispatch.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in1-short-length-ignored,[dsn&#126;up-transport-someip-in1-short-length-ignored&#126;2]>>~
+
+[#dsn-up-transport-someip-in1-short-length-ignored]
+[.specitem,oft-sid="dsn~up-transport-someip-in1-short-length-ignored~2",oft-title="Stage IN1 ignores a Length below 8",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN1 Framing).*
+At stage IN1 of the <<someip-pipeline,inbound pipeline stage map>>, once the SOME/IP Length field is present, the translator *MUST* ignore any inbound unit whose SOME/IP Length field is below 8 (applying this short-Length check before withholding or uncompletable-unit discard).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in1-incomplete-withheld,[dsn&#126;up-transport-someip-in1-incomplete-withheld&#126;2]>>~
+
+[#dsn-up-transport-someip-in1-incomplete-withheld]
+[.specitem,oft-sid="dsn~up-transport-someip-in1-incomplete-withheld~2",oft-title="Stage IN1 withholds an incomplete unit",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN1 Framing).*
+At stage IN1 of the <<someip-pipeline,inbound pipeline stage map>>, for an incomplete inbound unit whose SOME/IP Length field is not already ignored as below 8 (<<dsn-up-transport-someip-in1-short-length-ignored,stage IN1 ignores a Length below 8>>) and that can still become complete at the framing boundary of its transport (for example, a partial read on an open TCP stream whose remaining bytes can still arrive), the translator *MUST* withhold that unit until it becomes complete or can no longer become complete there (at which point <<dsn-up-transport-someip-in1-uncompletable-discarded,stage IN1 discards an uncompletable unit>> applies).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in1-uncompletable-discarded,[dsn&#126;up-transport-someip-in1-uncompletable-discarded&#126;2]>>~
+
+[#dsn-up-transport-someip-in1-uncompletable-discarded]
+[.specitem,oft-sid="dsn~up-transport-someip-in1-uncompletable-discarded~2",oft-title="Stage IN1 discards an uncompletable unit",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN1 Framing).*
+At stage IN1 of the <<someip-pipeline,inbound pipeline stage map>>, for an incomplete inbound unit whose SOME/IP Length field is not already ignored as below 8 (<<dsn-up-transport-someip-in1-short-length-ignored,stage IN1 ignores a Length below 8>>) and that cannot become complete at the framing boundary of its transport (for example, a truncated unit at a final framing boundary such as a UDP datagram end or TCP stream closure), the translator *MUST* discard that unit.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in2-protocol-version-refused,[dsn&#126;up-transport-someip-in2-protocol-version-refused&#126;1]>>~
+
+[#dsn-up-transport-someip-in2-protocol-version-refused]
+[.specitem,oft-sid="dsn~up-transport-someip-in2-protocol-version-refused~1",oft-title="Stage IN2 refuses a wrong Protocol Version",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN2 Protocol Version).*
+At stage IN2 of the <<someip-pipeline,inbound pipeline stage map>>, the translator *MUST* refuse any inbound unit whose Protocol Version field is not `0x01`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in3-unlisted-type-refused,[dsn&#126;up-transport-someip-in3-unlisted-type-refused&#126;1]>>~
+
+[#dsn-up-transport-someip-in3-unlisted-type-refused]
+[.specitem,oft-sid="dsn~up-transport-someip-in3-unlisted-type-refused~1",oft-title="Stage IN3 refuses an unlisted Message Type",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN3 Type and reassembly).*
+At stage IN3 of the <<someip-pipeline,inbound pipeline stage map>>, the translator *MUST* refuse any inbound unit whose Message Type is a reserved acknowledgement type or any other value not listed in <<message-type-and-status.adoc#umessagetype-inbound,inbound message-type mapping>>.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in3-unlisted-type-refusal-named,[dsn&#126;up-transport-someip-in3-unlisted-type-refusal-named&#126;1]>>~
+
+[#dsn-up-transport-someip-in3-unlisted-type-refusal-named]
+[.specitem,oft-sid="dsn~up-transport-someip-in3-unlisted-type-refusal-named~1",oft-title="Stage IN3 names an unlisted-type refusal",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN3 Type and reassembly).*
+When the translator refuses an inbound unit at stage IN3 of the <<someip-pipeline,inbound pipeline stage map>> for a reserved acknowledgement type or other Message Type not listed in <<message-type-and-status.adoc#umessagetype-inbound,inbound message-type mapping>>, the translator *MUST* identify that refusal by name (<<caller-results-and-notifications.adoc#someip-counts,counted events>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in3-segment-unsupported-refused,[dsn&#126;up-transport-someip-in3-segment-unsupported-refused&#126;1]>>~
+
+[#dsn-up-transport-someip-in3-segment-unsupported-refused]
+[.specitem,oft-sid="dsn~up-transport-someip-in3-segment-unsupported-refused~1",oft-title="Stage IN3 refuses an unsupported segment",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN3 Type and reassembly).*
+At stage IN3 of the <<someip-pipeline,inbound pipeline stage map>>, on a stack without segmentation support, the translator *MUST* refuse any inbound segment type.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in3-segment-unsupported-named,[dsn&#126;up-transport-someip-in3-segment-unsupported-named&#126;1]>>~
+
+[#dsn-up-transport-someip-in3-segment-unsupported-named]
+[.specitem,oft-sid="dsn~up-transport-someip-in3-segment-unsupported-named~1",oft-title="Stage IN3 names an unsupported segment",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN3 Type and reassembly).*
+When the translator refuses an inbound segment type at stage IN3 of the <<someip-pipeline,inbound pipeline stage map>> on a stack without segmentation support, the translator *MUST* identify that refusal by name (<<caller-results-and-notifications.adoc#someip-counts,counted events>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in3-reassembly-below-tables,[dsn&#126;up-transport-someip-in3-reassembly-below-tables&#126;1]>>~
+
+[#dsn-up-transport-someip-in3-reassembly-below-tables]
+[.specitem,oft-sid="dsn~up-transport-someip-in3-reassembly-below-tables~1",oft-title="Stage IN3 reassembles below the tables",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN3 Type and reassembly).*
+At stage IN3 of the <<someip-pipeline,inbound pipeline stage map>>, where the stack supports segmentation and the translator performs inbound segment reassembly, the translator *MUST* perform that reassembly below the joint tables.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in3-reassembly-pass-complete,[dsn&#126;up-transport-someip-in3-reassembly-pass-complete&#126;1]>>~
+
+[#dsn-up-transport-someip-in3-reassembly-pass-complete]
+[.specitem,oft-sid="dsn~up-transport-someip-in3-reassembly-pass-complete~1",oft-title="Stage IN3 passes only complete messages",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN3 Type and reassembly).*
+At stage IN3 of the <<someip-pipeline,inbound pipeline stage map>>, where the stack supports segmentation, for segmented input the translator *MUST* pass on to stage IN4 only a correctly reassembled message (giving the joint tables nothing for a failed or pending reassembly; an ordinary complete unsegmented message advances to stage IN4 unchanged, and a pending segment waits at stage IN3).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in3-reassembly-original-type,[dsn&#126;up-transport-someip-in3-reassembly-original-type&#126;1]>>~
+
+[#dsn-up-transport-someip-in3-reassembly-original-type]
+[.specitem,oft-sid="dsn~up-transport-someip-in3-reassembly-original-type~1",oft-title="Stage IN3 keeps the original Message Type",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN3 Type and reassembly).*
+At stage IN3 of the <<someip-pipeline,inbound pipeline stage map>>, where the stack supports segmentation and the translator passes a correctly reassembled message to stage IN4, the translator *MUST* pass that message with its original Message Type.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in3-pending-segment-not-discarded,[dsn&#126;up-transport-someip-in3-pending-segment-not-discarded&#126;1]>>~
+
+[#dsn-up-transport-someip-in3-pending-segment-not-discarded]
+[.specitem,oft-sid="dsn~up-transport-someip-in3-pending-segment-not-discarded~1",oft-title="Stage IN3 keeps pending segments",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN3 Type and reassembly).*
+At stage IN3 of the <<someip-pipeline,inbound pipeline stage map>>, where segment reassembly is still pending, the translator *MUST NOT* discard any segment solely because reassembly is not yet complete.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in4-joint-table-dispatch,[dsn&#126;up-transport-someip-in4-joint-table-dispatch&#126;1]>>~
+
+[#dsn-up-transport-someip-in4-joint-table-dispatch]
+[.specitem,oft-sid="dsn~up-transport-someip-in4-joint-table-dispatch~1",oft-title="Stage IN4 dispatches to the joint tables",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN4 Joint table).*
+At stage IN4 of the <<someip-pipeline,inbound pipeline stage map>>, the translator *MUST* forward each complete inbound `REQUEST` (including one carrying a nonzero Return Code, which stage IN5 step 1 refuses and counts once under <<dsn-up-transport-someip-request-step1-returncode,step 1 refuses a nonzero Return Code>> and <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-request-nonzero-refused,inbound REQUEST with nonzero code refused>>) to stage IN5.
+The other Message Types are dispatched as <<message-type-and-status.adoc#umessagetype-inbound,inbound message-type mapping>> states, by the items that hold its rows: a `REQUEST_NO_RETURN` is refused as <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-request-no-return-refused,Inbound REQUEST_NO_RETURN refused>> states; a `NOTIFICATION` is handled as its declared event or refused as <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-notification-declared-mapped,declared inbound NOTIFICATION is mapped>>, <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-notification-undeclared-refused,undeclared inbound NOTIFICATION refused>> and <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-notification-nonzero-refused,inbound NOTIFICATION with nonzero code refused>> state; reserved acknowledgement types and unlisted Message Types are already terminated and counted once at stage IN3 (never creating a second refusal at IN4; <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-reserved-type-refused,Inbound reserved Message Type refused>>); and a `RESPONSE` or an `ERROR` is forwarded to the <<forward-entry-lifecycle.adoc#someip-forward,forward answer decision (rows FW12, FW6, and FW5)>> using <<entry-lifecycle-rules.adoc#someip-entry-eligibility,shared entry eligibility>> as <<dsn-up-transport-someip-in4-response-forward,stage IN4 forwards each RESPONSE>> and <<dsn-up-transport-someip-in4-error-forward,stage IN4 forwards each ERROR>> state.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in4-response-forward,[dsn&#126;up-transport-someip-in4-response-forward&#126;1]>>~
+
+[#dsn-up-transport-someip-in4-response-forward]
+[.specitem,oft-sid="dsn~up-transport-someip-in4-response-forward~1",oft-title="Stage IN4 forwards each RESPONSE",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN4 Joint table).*
+At stage IN4 of the <<someip-pipeline,inbound pipeline stage map>>, the translator *MUST* forward each complete inbound `RESPONSE` to the <<forward-entry-lifecycle.adoc#someip-forward,forward answer decision (rows FW12, FW6, and FW5)>> (with shared matchability in <<entry-lifecycle-rules.adoc#someip-entry-eligibility,shared entry eligibility>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-in4-error-forward,[dsn&#126;up-transport-someip-in4-error-forward&#126;1]>>~
+
+[#dsn-up-transport-someip-in4-error-forward]
+[.specitem,oft-sid="dsn~up-transport-someip-in4-error-forward~1",oft-title="Stage IN4 forwards each ERROR",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The pipeline (IN4 Joint table).*
+At stage IN4 of the <<someip-pipeline,inbound pipeline stage map>>, the translator *MUST* forward each complete inbound `ERROR` to the <<forward-entry-lifecycle.adoc#someip-forward,forward answer decision (rows FW12, FW6, and FW5)>> (with shared matchability in <<entry-lifecycle-rules.adoc#someip-entry-eligibility,shared entry eligibility>>).
+--
+
+=== Control units (SOME/IP-SD and TCP magic cookies)
+
+[.rule-id]
+~<<dsn-up-transport-someip-control-units,[dsn&#126;up-transport-someip-control-units&#126;1]>>~
+
+[#dsn-up-transport-someip-control-units]
+[.specitem,oft-sid="dsn~up-transport-someip-control-units~1",oft-title="SOME/IP-SD and magic-cookie control units",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+The pipeline of the <<someip-pipeline,inbound pipeline stage map>> is for application traffic: the RPC and event messages that arrive at the translator's endpoints.
+Two kinds of control unit do not enter it (mapped informatively in the <<someip-control-units,control unit map>>).
+The translator *MUST* take every SOME/IP-SD candidate — recognized by its SD Message ID pair alone (Service ID `0xFFFF` with Method ID `0x8100`) — out of the application pipeline at the framing and demultiplexing boundary that its released documentation names, for the SD path to validate.
+A near-cookie with Message Type `0x01` that passes stages IN1–IN3 and reaches the joint table at stage IN4 is a `REQUEST_NO_RETURN`. The translator refuses it by name under <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-request-no-return-refused,inbound REQUEST_NO_RETURN refused>> and <<message-type-and-status.adoc#dsn-up-transport-someip-inbound-request-no-return-refusal-named,REQUEST_NO_RETURN refusal is named>> (if it fails an earlier stage—such as a wrong Protocol Version at stage IN2—that earlier stage stops and counts it first).
+This chapter adds no duty to send cookies or to resynchronize by them.
+The normative duties for both control paths are stated by this item together with <<dsn-up-transport-someip-sd-path-validation,SD path checks the SOME/IP header>>, <<dsn-up-transport-someip-sd-path-check-length,SD path checks the SD length>>, <<dsn-up-transport-someip-sd-path-check-arrays,SD path checks entry and option arrays>>, <<dsn-up-transport-someip-sd-path-check-entries,SD path checks each entry>>, <<dsn-up-transport-someip-sd-path-check-order,SD path checks in stock order>>, <<dsn-up-transport-someip-sd-unadmitted-no-mapping,unadmitted SD candidate reaches no mapping>>, <<dsn-up-transport-someip-sd-unadmitted-error-handling,unadmitted SD candidate gets stock error handling>>, <<dsn-up-transport-someip-sd-unadmitted-no-pipeline-return,unadmitted SD candidate stays out of the pipeline>>, <<dsn-up-transport-someip-tcp-magic-cookie-removed,TCP magic cookies are removed at framing>>, <<dsn-up-transport-someip-tcp-magic-cookie-not-counted,Consumed TCP magic cookie is not counted>>, <<dsn-up-transport-someip-reserved-id-stays-in-pipeline,reserved identifier stays in the pipeline>> and <<dsn-up-transport-someip-udp-cookie-bytes-in-pipeline,UDP magic cookie bytes pass the pipeline>>.
+--
+
+The table below summarizes how the translator recognizes and handles SOME/IP-SD candidates and TCP magic cookies outside the application pipeline.
+
+.Map: control units
+[[someip-control-units]]
+[cols="2,6,6,3",options="header"]
+|===
+| Control unit | How it is recognized | What happens to it | Counted
+
+| A SOME/IP-SD message
+| By the SD Message ID: Service ID `0xFFFF` with Method ID `0x8100`. That makes a unit a candidate for the SD path and nothing more.
+| The stack's SOME/IP-SD handling takes it and applies the profile's checks for SD: the SOME/IP header first (`+dsn~up-transport-someip-sd-path-validation~1+`, `+dsn~up-transport-someip-sd-path-check-order~1+`), followed by the remaining stock profile checks—SD length (`+dsn~up-transport-someip-sd-path-check-length~1+`), the arrays of entries and options (`+dsn~up-transport-someip-sd-path-check-arrays~1+`), and each entry (`+dsn~up-transport-someip-sd-path-check-entries~1+`)—with relative order among those remaining checks governed by the stock SOME/IP-SD profile. A candidate that the path does not admit is handled as the profile's SD error handling states (`+dsn~up-transport-someip-sd-unadmitted-error-handling~1+`): it reaches no mapping (`+dsn~up-transport-someip-sd-unadmitted-no-mapping~1+`), and it does not come back into the pipeline as an application event (`+dsn~up-transport-someip-sd-unadmitted-no-pipeline-return~1+`).
+| _Declined subscription_, for an admitted `SubscribeEventGroupNack` (<<caller-results-and-notifications.adoc#someip-counts,counted events>>). The translation count register (<<caller-results-and-notifications.adoc#someip-count-register,counted events register>>) adds no count for the SD path's other refusals and does not declare them uncounted.
+
+| A TCP magic cookie
+| By every field of the cookie for the direction in which it arrives, on a TCP connection: Service ID `0xFFFF`, Length 8, Client ID `0xDEAD`, Session ID `0xBEEF`, Protocol Version `0x01`, Interface Version `0x01` and Return Code `0x00`, with Method ID `0x0000` and Message Type `0x01` from a client to a server, or Method ID `0x8000` and Message Type `0x02` from a server to a client.
+| Framing consumes it (`+dsn~up-transport-someip-tcp-magic-cookie-removed~1+` and `+dsn~up-transport-someip-tcp-magic-cookie-consumed~1+`). It serves resynchronization and is no application message.
+| Nothing: it is no refusal (`+dsn~up-transport-someip-tcp-magic-cookie-not-counted~1+`).
+|===
+
+[.rule-id]
+~<<dsn-up-transport-someip-sd-path-validation,[dsn&#126;up-transport-someip-sd-path-validation&#126;1]>>~
+
+[#dsn-up-transport-someip-sd-path-validation]
+[.specitem,oft-sid="dsn~up-transport-someip-sd-path-validation~1",oft-title="SD path checks the SOME/IP header",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+For every SOME/IP-SD candidate taken out under <<dsn-up-transport-someip-control-units,SOME/IP-SD and magic-cookie control units>>, the translator *MUST* apply (through its stack's SOME/IP-SD handling) the stock profile's SOME/IP header check for SD (the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sd-path-check-length,[dsn&#126;up-transport-someip-sd-path-check-length&#126;1]>>~
+
+[#dsn-up-transport-someip-sd-path-check-length]
+[.specitem,oft-sid="dsn~up-transport-someip-sd-path-check-length~1",oft-title="SD path checks the SD length",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+For every SOME/IP-SD candidate taken out under <<dsn-up-transport-someip-control-units,SOME/IP-SD and magic-cookie control units>>, the translator *MUST* apply (through its stack's SOME/IP-SD handling) the stock profile's SD length check (the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sd-path-check-arrays,[dsn&#126;up-transport-someip-sd-path-check-arrays&#126;1]>>~
+
+[#dsn-up-transport-someip-sd-path-check-arrays]
+[.specitem,oft-sid="dsn~up-transport-someip-sd-path-check-arrays~1",oft-title="SD path checks entry and option arrays",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+For every SOME/IP-SD candidate taken out under <<dsn-up-transport-someip-control-units,SOME/IP-SD and magic-cookie control units>>, the translator *MUST* apply (through its stack's SOME/IP-SD handling) the stock profile's checks on the SD arrays of entries and options (the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sd-path-check-entries,[dsn&#126;up-transport-someip-sd-path-check-entries&#126;1]>>~
+
+[#dsn-up-transport-someip-sd-path-check-entries]
+[.specitem,oft-sid="dsn~up-transport-someip-sd-path-check-entries~1",oft-title="SD path checks each entry",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+For every SOME/IP-SD candidate taken out under <<dsn-up-transport-someip-control-units,SOME/IP-SD and magic-cookie control units>>, the translator *MUST* apply (through its stack's SOME/IP-SD handling) the stock profile's per-entry checks on each SD entry (the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sd-path-check-order,[dsn&#126;up-transport-someip-sd-path-check-order&#126;1]>>~
+
+[#dsn-up-transport-someip-sd-path-check-order]
+[.specitem,oft-sid="dsn~up-transport-someip-sd-path-check-order~1",oft-title="SD path checks in stock order",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+For every SOME/IP-SD candidate taken out under <<dsn-up-transport-someip-control-units,SOME/IP-SD and magic-cookie control units>>, the translator *MUST* perform (through its stack's SOME/IP-SD handling) the SOME/IP header check before the remaining stock profile SD checks (SD length, entry-and-option arrays, and per-entry checks, whose relative order follows the stock SOME/IP-SD profile; the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sd-unadmitted-no-mapping,[dsn&#126;up-transport-someip-sd-unadmitted-no-mapping&#126;1]>>~
+
+[#dsn-up-transport-someip-sd-unadmitted-no-mapping]
+[.specitem,oft-sid="dsn~up-transport-someip-sd-unadmitted-no-mapping~1",oft-title="Unadmitted SD candidate reaches no mapping",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+For a SOME/IP-SD candidate that the SD path does not admit, the translator *MUST NOT* let it reach any mapping (the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sd-unadmitted-error-handling,[dsn&#126;up-transport-someip-sd-unadmitted-error-handling&#126;1]>>~
+
+[#dsn-up-transport-someip-sd-unadmitted-error-handling]
+[.specitem,oft-sid="dsn~up-transport-someip-sd-unadmitted-error-handling~1",oft-title="Unadmitted SD candidate gets stock error handling",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+For a SOME/IP-SD candidate that the SD path does not admit, the translator *MUST* handle it as the stock profile's SD error handling states (the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sd-unadmitted-no-pipeline-return,[dsn&#126;up-transport-someip-sd-unadmitted-no-pipeline-return&#126;1]>>~
+
+[#dsn-up-transport-someip-sd-unadmitted-no-pipeline-return]
+[.specitem,oft-sid="dsn~up-transport-someip-sd-unadmitted-no-pipeline-return~1",oft-title="Unadmitted SD candidate stays out of the pipeline",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+For a SOME/IP-SD candidate that the SD path does not admit, the translator *MUST NOT* let it come back into the application pipeline (the <<someip-pipeline,inbound pipeline stage map>>) as an application event.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-tcp-magic-cookie-removed,[dsn&#126;up-transport-someip-tcp-magic-cookie-removed&#126;1]>>~
+
+[#dsn-up-transport-someip-tcp-magic-cookie-removed]
+[.specitem,oft-sid="dsn~up-transport-someip-tcp-magic-cookie-removed~1",oft-title="TCP magic cookies are removed at framing",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+On a TCP connection, the translator *MUST* remove, at the framing and demultiplexing boundary that its released documentation names, every complete TCP magic cookie in its complete form for the direction in which it arrives (Service ID `0xFFFF`, Length 8, Client ID `0xDEAD`, Session ID `0xBEEF`, Protocol Version `0x01`, Interface Version `0x01`, Return Code `0x00`, with Method ID `0x0000` and Message Type `0x01` from client to server, or Method ID `0x8000` and Message Type `0x02` from server to client; the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-tcp-magic-cookie-consumed,[dsn&#126;up-transport-someip-tcp-magic-cookie-consumed&#126;1]>>~
+
+[#dsn-up-transport-someip-tcp-magic-cookie-consumed]
+[.specitem,oft-sid="dsn~up-transport-someip-tcp-magic-cookie-consumed~1",oft-title="TCP magic cookie consumed",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+On a TCP connection, the translator *MUST* consume, at the framing and demultiplexing boundary that its released documentation names, every complete TCP magic cookie in its complete form for the direction in which it arrives (Service ID `0xFFFF`, Length 8, Client ID `0xDEAD`, Session ID `0xBEEF`, Protocol Version `0x01`, Interface Version `0x01`, Return Code `0x00`, with Method ID `0x0000` and Message Type `0x01` from client to server, or Method ID `0x8000` and Message Type `0x02` from server to client; the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-tcp-magic-cookie-not-counted,[dsn&#126;up-transport-someip-tcp-magic-cookie-not-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-tcp-magic-cookie-not-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-tcp-magic-cookie-not-counted~1",oft-title="Consumed TCP magic cookie is not counted",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+The translator *MUST NOT* count a consumed TCP magic cookie as a refusal in <<caller-results-and-notifications.adoc#someip-count-register,counted events register>> (the <<someip-control-units,control unit map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-reserved-id-stays-in-pipeline,[dsn&#126;up-transport-someip-reserved-id-stays-in-pipeline&#126;1]>>~
+
+[#dsn-up-transport-someip-reserved-id-stays-in-pipeline]
+[.specitem,oft-sid="dsn~up-transport-someip-reserved-id-stays-in-pipeline~1",oft-title="Reserved identifier stays in the pipeline",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+For any arriving unit carrying a reserved identifier (including Service ID `0xFFFF`) that is neither a SOME/IP-SD candidate (Service ID `0xFFFF` with Method ID `0x8100`) nor a complete TCP magic cookie for the direction in which it arrives on a TCP connection, the translator *MUST* pass it through the stages of the <<someip-pipeline,inbound pipeline stage map>> like any other unit (a reserved identifier alone takes no unit out of the pipeline and exempts none from validation or from its count).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-udp-cookie-bytes-in-pipeline,[dsn&#126;up-transport-someip-udp-cookie-bytes-in-pipeline&#126;1]>>~
+
+[#dsn-up-transport-someip-udp-cookie-bytes-in-pipeline]
+[.specitem,oft-sid="dsn~up-transport-someip-udp-cookie-bytes-in-pipeline~1",oft-title="UDP magic cookie bytes pass the pipeline",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Two control paths.*
+The translator *MUST* pass a magic cookie's bytes arriving over UDP through the stages of the <<someip-pipeline,inbound pipeline stage map>> like any other unit.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-no-unvalidated-reply,[dsn&#126;up-transport-someip-no-unvalidated-reply&#126;1]>>~
+
+[#dsn-up-transport-someip-no-unvalidated-reply]
+[.specitem,oft-sid="dsn~up-transport-someip-no-unvalidated-reply~1",oft-title="No reply before validation",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+Every unit that arrives at one of the translator's endpoints and that the <<someip-control-units,control unit map>> does not take out passes the stages of the <<someip-pipeline,inbound pipeline stage map>>, advancing on pass, holding incomplete units or pending segments, and ending handling at the first terminal refusal or terminal dispatch (<<dsn-up-transport-someip-inbound-admission,Inbound units pass the pipeline in order>>, <<dsn-up-transport-someip-inbound-admission-stop-first,inbound admission stops at the first cause>>).
+The translator *MUST* build no reply from a header that has not passed stages IN1 to IN3.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-send-only-at-in5,[dsn&#126;up-transport-someip-send-only-at-in5&#126;1]>>~
+
+[#dsn-up-transport-someip-send-only-at-in5]
+[.specitem,oft-sid="dsn~up-transport-someip-send-only-at-in5~1",oft-title="Send happens only at stage IN5",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+Every unit that arrives at one of the translator's endpoints and that the <<someip-control-units,control unit map>> does not take out passes the stages of the <<someip-pipeline,inbound pipeline stage map>>, advancing on pass, holding incomplete units or pending segments, and ending handling at the first terminal refusal or terminal dispatch (<<dsn-up-transport-someip-inbound-admission,Inbound units pass the pipeline in order>>, <<dsn-up-transport-someip-inbound-admission-stop-first,inbound admission stops at the first cause>>).
+The translator *MUST* offer no wire reply at any stage but IN5.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-stage-performer-documented,[dsn&#126;up-transport-someip-stage-performer-documented&#126;1]>>~
+
+[#dsn-up-transport-someip-stage-performer-documented]
+[.specitem,oft-sid="dsn~up-transport-someip-stage-performer-documented~1",oft-title="Documentation names who performs each stage",oft-needs="uman",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* state in its released documentation whether its own code or its stack performs each stage of the <<someip-pipeline,inbound pipeline stage map>>.
+--
+
+=== Inbound REQUEST checks (IN5)
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-list,[dsn&#126;up-transport-someip-request-list&#126;2]>>~
+
+[#dsn-up-transport-someip-request-list]
+[.specitem,oft-sid="dsn~up-transport-someip-request-list~2",oft-title="Request list",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list.*
+For a `REQUEST` that has passed stages IN1 to IN4, the translator *MUST* evaluate the steps of the <<someip-request-list,REQUEST list>> in order.
+Ending handling at the first cause that applies is stated in <<dsn-up-transport-someip-request-list-stop-first,REQUEST list stops at the first cause>>.
+
+.The REQUEST list
+[[someip-request-list]]
+[cols="1,8,6",options="header"]
+|===
+| Step | Cause | Outcome
+
+| 1
+| A Return Code other than `0x00`
+| Refused (<<dsn-up-transport-someip-request-step1-returncode,step 1 refuses a nonzero Return Code>>); nothing is sent (<<dsn-up-transport-someip-request-silent-steps-no-reply,step 1 refusal sends no reply>>)
+
+| 2
+| Session ID `0x0000`
+| Refused (<<dsn-up-transport-someip-request-step2-session-zero,step 2 refuses Session ID 0x0000>>); nothing is sent (<<dsn-up-transport-someip-request-step2-no-reply,step 2 refusal sends no reply>>)
+
+| 3
+| A Method ID outside `0x0001` to `0x7FFE`: an event identifier, or one of the reserved values `0x0000` and `0x7FFF`
+| Refused (<<dsn-up-transport-someip-request-step3-method-range,step 3 refuses an out-of-range Method ID>>, <<dsn-up-transport-someip-request-step3-event-no-reconstruct,step 3 event identifier reconstructs nothing>> and <<dsn-up-transport-someip-request-step3-event-no-call,step 3 event identifier calls nothing>>); nothing is sent (<<dsn-up-transport-someip-request-step3-no-reply,step 3 refusal sends no reply>>). An event is never reconstructed or called as a method.
+
+| 4
+| A Service ID that the contract does not declare at that endpoint
+| Refused (<<dsn-up-transport-someip-request-step4-undeclared-service,step 4 refuses an undeclared Service ID>>); nothing is sent (<<dsn-up-transport-someip-request-step4-no-reply,step 4 refusal sends no reply>>). Step 4 never generates `E_UNKNOWN_SERVICE`. In an outbound application response, `NotFound` maps to `E_UNKNOWN_SERVICE` only when the contract declares no interface-specific code for it.
+
+| 5
+| An Interface Version that is none of the major versions that the contract declares for that Service ID at that endpoint
+| The generated reply, with `E_WRONG_INTERFACE_VERSION` `0x08` (<<dsn-up-transport-someip-request-step5-wrong-version,step 5 refuses a wrong Interface Version>>). No refusal count is recorded; if offering the reply fails, one _generated reply offer failed_ event is counted (<<caller-results-and-notifications.adoc#someip-count-register,counted events register>>).
+
+| 6
+| A Method ID that the contract does not declare for that service at the received Interface Version
+| The generated reply, with `E_UNKNOWN_METHOD` `0x03` (<<dsn-up-transport-someip-request-step6-unknown-method,step 6 refuses an unknown Method ID>>). A method that only another declared version has is not borrowed (<<dsn-up-transport-someip-request-step6-no-version-borrow,step 6 borrows no other version's method>>). No refusal count is recorded; if offering the reply fails, one _generated reply offer failed_ event is counted (<<caller-results-and-notifications.adoc#someip-count-register,counted events register>>).
+
+| 7
+| Judged in the order of <<dsn-up-transport-someip-request-step7-order,step 7 judges its causes in order>> and <<dsn-up-transport-someip-request-step7-pre-reconstruction,step 7 decides causes 1–4 before reconstruction>>: *pre-reconstruction causes 1–4*—(1) no entry in the client identity agreement, (2) a body that the request slot does not admit, (3) a second request under a live received key (<<uuids.adoc#uuid-mapping,UUID mapping>>, "Requests that the translator receives", row RV12), (4) a full correlation cache. *Reconstruction edge:* once causes 1–4 pass, the translator reconstructs the `RpcRequest` with the request-slot payload and offers it to uProtocol delivery. *Post-reconstruction cause 5:* refusal of that delivery offer before exposure, provided no answer claimed the entry first (<<reverse-entry-lifecycle.adoc#someip-reverse,row RV3>>; otherwise <<reverse-entry-lifecycle.adoc#someip-reverse,row RV13>> preserves state with no count).
+| For each of these refusals the translator sends nothing (<<dsn-up-transport-someip-request-step7-no-identity-no-reply,step 7 missing client identity sends no reply>>, <<dsn-up-transport-someip-request-step7-body-not-admitted-no-reply,step 7 inadmissible body sends no reply>>, <<uuids.adoc#dsn-up-transport-someip-received-key-repeat-nothing-sent,repeated key sends nothing>>, <<entry-lifecycle-rules.adoc#dsn-up-transport-someip-full-cache-stock-request-no-send,full cache sends nothing for stock request>> and <<reverse-entry-lifecycle.adoc#dsn-up-transport-someip-rv3-nothing-sent,row RV3 sends nothing>>), and the stock client's timeout applies
+|===
+
+Steps 1 to 4 send nothing, so their order decides only which count a compound case gets.
+Steps 2 and 3 stand before every generated reply, so a request without a usable session (for example, Session ID `0x0000` together with an undeclared Interface Version), or one addressed to an event or to a reserved identifier, stops silently at step 2 or 3 with no reply, before step 5 or 6 can run.
+That step 4 generates no `E_UNKNOWN_SERVICE` is stated in <<dsn-up-transport-someip-request-step4-no-reply,step 4 refusal sends no reply>>, and that step 6 borrows no method that only another declared Interface Version has is stated in <<dsn-up-transport-someip-request-step6-no-version-borrow,step 6 borrows no other version's method>>.
+Single-version service contracts are permitted as <<dsn-up-transport-someip-request-single-version-permitted,Single declared major version is permitted>> states.
+Step 7 splits cleanly at the reconstruction edge (<<dsn-up-transport-someip-request-step7-order,step 7 judges its causes in order>>): causes 1 to 4 run in exact order before any reconstruction (stopping at the first failure with zero reconstruction and its single count—_repeated request_ for cause 3, _request refused_ with its cause for causes 1, 2, or 4); passing cause 4 triggers reconstruction of the `RpcRequest` and its uProtocol delivery offer; and cause 5 (<<reverse-entry-lifecycle.adoc#someip-reverse,row RV3>>) is strictly a post-reconstruction outcome of that offer when refused before exposure with no prior claim (if an answer claimed the entry first, including after RV8 reopening, row RV13 preserves the entry's state and adds no count).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-list-stop-first,[dsn&#126;up-transport-someip-request-list-stop-first&#126;1]>>~
+
+[#dsn-up-transport-someip-request-list-stop-first]
+[.specitem,oft-sid="dsn~up-transport-someip-request-list-stop-first~1",oft-title="REQUEST list stops at the first cause",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list.*
+For a `REQUEST` that has passed stages IN1 to IN4, the translator *MUST* end handling at the first cause of the <<someip-request-list,REQUEST list>> that applies.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step1-returncode,[dsn&#126;up-transport-someip-request-step1-returncode&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step1-returncode]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step1-returncode~1",oft-title="Step 1 refuses a nonzero Return Code",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 1).*
+At step 1 of the <<someip-request-list,REQUEST list>>, the translator *MUST* refuse a `REQUEST` whose Return Code is other than `0x00`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step2-session-zero,[dsn&#126;up-transport-someip-request-step2-session-zero&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step2-session-zero]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step2-session-zero~1",oft-title="Step 2 refuses Session ID 0x0000",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 2).*
+At step 2 of the <<someip-request-list,REQUEST list>>, the translator *MUST* refuse a `REQUEST` whose Session ID is `0x0000`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step3-method-range,[dsn&#126;up-transport-someip-request-step3-method-range&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step3-method-range]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step3-method-range~1",oft-title="Step 3 refuses an out-of-range Method ID",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 3).*
+At step 3 of the <<someip-request-list,REQUEST list>>, when a `REQUEST` carries a Method ID outside `0x0001` to `0x7FFE` (an event identifier, or reserved value `0x0000` or `0x7FFF`), the translator *MUST* refuse it.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step3-event-no-reconstruct,[dsn&#126;up-transport-someip-request-step3-event-no-reconstruct&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step3-event-no-reconstruct]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step3-event-no-reconstruct~1",oft-title="Step 3 event identifier reconstructs nothing",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 3).*
+At step 3 of the <<someip-request-list,REQUEST list>>, when a `REQUEST` carries an event identifier (outside `0x0001` to `0x7FFE`), the translator *MUST NOT* reconstruct that event as a method.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step3-event-no-call,[dsn&#126;up-transport-someip-request-step3-event-no-call&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step3-event-no-call]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step3-event-no-call~1",oft-title="Step 3 event identifier calls nothing",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 3).*
+At step 3 of the <<someip-request-list,REQUEST list>>, when a `REQUEST` carries an event identifier (outside `0x0001` to `0x7FFE`), the translator *MUST NOT* call that event as a method.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step4-undeclared-service,[dsn&#126;up-transport-someip-request-step4-undeclared-service&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step4-undeclared-service]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step4-undeclared-service~1",oft-title="Step 4 refuses an undeclared Service ID",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 4).*
+At step 4 of the <<someip-request-list,REQUEST list>>, the translator *MUST* refuse a `REQUEST` whose Service ID is not declared by the service contract at that endpoint.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step5-wrong-version,[dsn&#126;up-transport-someip-request-step5-wrong-version&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step5-wrong-version]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step5-wrong-version~1",oft-title="Step 5 refuses a wrong Interface Version",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 5).*
+At step 5 of the <<someip-request-list,REQUEST list>>, when a `REQUEST` carries an Interface Version that is none of the major versions declared by the service contract for that Service ID at that endpoint, the translator *MUST* offer the generated `RESPONSE` (`0x80`) reply (the <<someip-generated,generated reply table>>) once to SOME/IP delivery with `E_WRONG_INTERFACE_VERSION` (`0x08`) (a failed offer is counted once as _generated reply offer failed_ and never retried, per <<dsn-up-transport-someip-generated-reply-once,generated reply is offered at least once>>, <<dsn-up-transport-someip-generated-reply-failed-counted,failed generated-reply offer is counted>>, and <<dsn-up-transport-someip-generated-reply-not-again,generated reply is offered only once>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step6-unknown-method,[dsn&#126;up-transport-someip-request-step6-unknown-method&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step6-unknown-method]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step6-unknown-method~1",oft-title="Step 6 refuses an unknown Method ID",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 6).*
+At step 6 of the <<someip-request-list,REQUEST list>>, when a `REQUEST` carries a Method ID not declared by the service contract for that service at the received Interface Version, the translator *MUST* offer the generated `RESPONSE` (`0x80`) reply (the <<someip-generated,generated reply table>>) once to SOME/IP delivery with `E_UNKNOWN_METHOD` (`0x03`) (a failed offer is counted once as _generated reply offer failed_ and never retried, per <<dsn-up-transport-someip-generated-reply-once,generated reply is offered at least once>>, <<dsn-up-transport-someip-generated-reply-failed-counted,failed generated-reply offer is counted>>, and <<dsn-up-transport-someip-generated-reply-not-again,generated reply is offered only once>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step6-no-version-borrow,[dsn&#126;up-transport-someip-request-step6-no-version-borrow&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step6-no-version-borrow]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step6-no-version-borrow~1",oft-title="Step 6 borrows no other version's method",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 6).*
+At step 6 of the <<someip-request-list,REQUEST list>>, for a `REQUEST` that carries a Method ID not declared by the service contract for that service at the received Interface Version, the translator *MUST NOT* borrow a method from another declared version.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step7-order,[dsn&#126;up-transport-someip-request-step7-order&#126;2]>>~
+
+[#dsn-up-transport-someip-request-step7-order]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step7-order~2",oft-title="Step 7 judges its causes in order",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 7).*
+At step 7 of the <<someip-request-list,REQUEST list>>, the translator *MUST* judge pre-reconstruction refusal causes 1–4 in exact listed order—(1) no client identity entry, (2) body not admitted by the request slot, (3) live received-key repeat (<<reverse-entry-lifecycle.adoc#someip-reverse,row RV12>>), and (4) full correlation cache—stopping at the first failing cause with zero reconstruction; only after causes 1–4 pass does the translator reconstruct the `RpcRequest` and offer it to uProtocol delivery, where a subsequent uProtocol delivery refusal before exposure is a further cause (<<reverse-entry-lifecycle.adoc#someip-reverse,row RV3>>, counted once as _request not delivered_ with no wire reply) provided no answer claimed the entry first (otherwise <<reverse-entry-lifecycle.adoc#someip-reverse,row RV13>> preserves the entry's state—including after row RV8 reopening—and adds no count).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step7-pre-reconstruction,[dsn&#126;up-transport-someip-request-step7-pre-reconstruction&#126;2]>>~
+
+[#dsn-up-transport-someip-request-step7-pre-reconstruction]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step7-pre-reconstruction~2",oft-title="Step 7 decides causes 1–4 before reconstruction",oft-needs="impl,utest",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 7).*
+At step 7 of the <<someip-request-list,REQUEST list>>, the translator *MUST* reconstruct the uProtocol `RpcRequest` only after pre-reconstruction checks 1–4 succeed in order—each check running only if its predecessors pass, and stopping at the first failing cause with zero reconstruction (<<dsn-up-transport-someip-request-step7-order,step 7 judges its causes in order>>):
+
+. client identity entry present;
+. body admitted by the request slot;
+. not a live received-key repeat (<<reverse-entry-lifecycle.adoc#someip-reverse,row RV12>>);
+. correlation cache not full.
+
+Any subsequent refusal of the uProtocol delivery offer before exposure is a distinct post-reconstruction delivery outcome (<<reverse-entry-lifecycle.adoc#someip-reverse,row RV3>>, or <<reverse-entry-lifecycle.adoc#someip-reverse,row RV13>> if an answer claimed the entry first), not a pre-reconstruction check.
+--
+
+*Step 7 reconstruction boundary trace:* an inbound `REQUEST` failing any of causes 1–4 produces `0` reconstructions and `1` refusal count (`_repeated request_` for cause 3, `_request refused_` with its cause for 1, 2, or 4). Once causes 1–4 pass, the translator produces `1` reconstructed `RpcRequest` and offers it: if delivery refuses before exposure with no prior claim, RV3 withdraws the entry and records `1` `_request not delivered_` count; if an early answer already claimed the entry (even if RV8 subsequently reopened it), RV13 leaves entry state intact and records `0` counts.
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-silent-steps-no-reply,[dsn&#126;up-transport-someip-request-silent-steps-no-reply&#126;1]>>~
+
+[#dsn-up-transport-someip-request-silent-steps-no-reply]
+[.specitem,oft-sid="dsn~up-transport-someip-request-silent-steps-no-reply~1",oft-title="Step 1 refusal sends no reply",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list.*
+When the translator refuses a `REQUEST` at step 1 of the <<someip-request-list,REQUEST list>>, the translator *MUST NOT* send any SOME/IP reply.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step2-no-reply,[dsn&#126;up-transport-someip-request-step2-no-reply&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step2-no-reply]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step2-no-reply~1",oft-title="Step 2 refusal sends no reply",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 2).*
+When the translator refuses a `REQUEST` at step 2 of the <<someip-request-list,REQUEST list>>, the translator *MUST NOT* send any SOME/IP reply.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step3-no-reply,[dsn&#126;up-transport-someip-request-step3-no-reply&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step3-no-reply]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step3-no-reply~1",oft-title="Step 3 refusal sends no reply",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 3).*
+When the translator refuses a `REQUEST` at step 3 of the <<someip-request-list,REQUEST list>>, the translator *MUST NOT* send any SOME/IP reply.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step4-no-reply,[dsn&#126;up-transport-someip-request-step4-no-reply&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step4-no-reply]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step4-no-reply~1",oft-title="Step 4 refusal sends no reply",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 4).*
+When the translator refuses a `REQUEST` at step 4 of the <<someip-request-list,REQUEST list>>, the translator *MUST NOT* send any SOME/IP reply (including `E_UNKNOWN_SERVICE`).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step7-no-identity-no-reply,[dsn&#126;up-transport-someip-request-step7-no-identity-no-reply&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step7-no-identity-no-reply]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step7-no-identity-no-reply~1",oft-title="Step 7 missing client identity sends no reply",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 7).*
+When the translator refuses a `REQUEST` at step 7 of the <<someip-request-list,REQUEST list>> because the client identity agreement has no entry for its remote endpoint and Client ID, the translator *MUST NOT* send any SOME/IP reply.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-step7-body-not-admitted-no-reply,[dsn&#126;up-transport-someip-request-step7-body-not-admitted-no-reply&#126;1]>>~
+
+[#dsn-up-transport-someip-request-step7-body-not-admitted-no-reply]
+[.specitem,oft-sid="dsn~up-transport-someip-request-step7-body-not-admitted-no-reply~1",oft-title="Step 7 inadmissible body sends no reply",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 7).*
+When the translator refuses a `REQUEST` at step 7 of the <<someip-request-list,REQUEST list>> because the request slot does not admit its body, the translator *MUST NOT* send any SOME/IP reply.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-request-single-version-permitted,[dsn&#126;up-transport-someip-request-single-version-permitted&#126;1]>>~
+
+[#dsn-up-transport-someip-request-single-version-permitted]
+[.specitem,oft-sid="dsn~up-transport-someip-request-single-version-permitted~1",oft-title="Single declared major version is permitted",oft-needs="impl,utest,uman",oft-covers="req~up-transport-someip-call-allocation~4",oft-tags="SomeIpTranslator"]
+--
+*The `REQUEST` list (step 5).*
+For step 5 of the <<someip-request-list,REQUEST list>>, the translator *MAY* serve a service contract whose set of declared major versions for a service has only one member (nothing here requires a translator to serve two versions of one service at once).
+--
+
+=== Generated replies
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-form,[dsn&#126;up-transport-someip-generated-reply-form&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-form]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-form~1",oft-title="Generated reply form",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+A generated reply is not a mapped application response: no uProtocol message stands behind it, and the method's failure representation does not apply to it.
+The translator *MUST* give every generated reply Message Type `RESPONSE` `0x80`, on every method, also on one that declares a modelled error (the complete field summary is given in the <<someip-generated,generated reply table>>, whose remaining fields are stated by <<dsn-up-transport-someip-generated-reply-return-code,generated reply carries its cause's code>>, <<dsn-up-transport-someip-generated-reply-no-payload,generated reply carries no payload>>, <<dsn-up-transport-someip-generated-reply-length-8,generated reply has Length 8>>, <<dsn-up-transport-someip-generated-reply-protocol-version,generated reply has Protocol Version 0x01>>, <<dsn-up-transport-someip-generated-reply-message-id,generated reply copies the Message ID>>, <<dsn-up-transport-someip-generated-reply-request-id,generated reply copies the RequestID>> and <<dsn-up-transport-someip-generated-reply-interface-version,generated reply echoes the Interface Version>>; cache handling is stated by <<dsn-up-transport-someip-generated-reply-no-cache-entry,generated reply creates no cache entry>>).
+
+.The generated reply
+[[someip-generated]]
+[cols="3,7",options="header"]
+|===
+| Field | Value
+
+| Message Type | `RESPONSE` `0x80`, on every method, also on one that declares a modelled error
+| Return Code | As its cause states: step 5 or step 6 of the `REQUEST` list, or the declared expiry code of <<dsn-up-transport-someip-expiry-code-refused,expiry code outside the permitted set refused>>
+| Payload | None; Length 8
+| Protocol Version | `0x01`
+| Message ID, RequestID, Interface Version | Copied from the `REQUEST` as received. A wrong Interface Version is echoed, not corrected.
+|===
+
+The form stays `RESPONSE` whichever type a stack would choose for the same cause; a stack that generates such replies itself, below the translator's code and in another type, does not change this form.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-return-code,[dsn&#126;up-transport-someip-generated-reply-return-code&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-return-code]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-return-code~1",oft-title="Generated reply carries its cause's code",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* give every generated reply the Return Code that its cause states: step 5 or step 6 of the `REQUEST` list, or the declared expiry code of <<dsn-up-transport-someip-expiry-code-refused,expiry code outside the permitted set refused>>.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-no-payload,[dsn&#126;up-transport-someip-generated-reply-no-payload&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-no-payload]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-no-payload~1",oft-title="Generated reply carries no payload",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* give every generated reply no payload.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-length-8,[dsn&#126;up-transport-someip-generated-reply-length-8&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-length-8]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-length-8~1",oft-title="Generated reply has Length 8",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* give every generated reply Length 8.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-protocol-version,[dsn&#126;up-transport-someip-generated-reply-protocol-version&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-protocol-version]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-protocol-version~1",oft-title="Generated reply has Protocol Version 0x01",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* give every generated reply Protocol Version `0x01`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-message-id,[dsn&#126;up-transport-someip-generated-reply-message-id&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-message-id]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-message-id~1",oft-title="Generated reply copies the Message ID",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* copy every generated reply's Message ID from the `REQUEST` as received.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-request-id,[dsn&#126;up-transport-someip-generated-reply-request-id&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-request-id]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-request-id~1",oft-title="Generated reply copies the RequestID",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* copy every generated reply's RequestID from the `REQUEST` as received.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-interface-version,[dsn&#126;up-transport-someip-generated-reply-interface-version&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-interface-version]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-interface-version~1",oft-title="Generated reply echoes the Interface Version",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* copy every generated reply's Interface Version from the `REQUEST` as received, echoing a wrong Interface Version rather than correcting it.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-no-cache-entry,[dsn&#126;up-transport-someip-generated-reply-no-cache-entry&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-no-cache-entry]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-no-cache-entry~1",oft-title="Generated reply creates no cache entry",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+For a generated reply, the translator *MUST NOT* create a cache entry.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-once,[dsn&#126;up-transport-someip-generated-reply-once&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-once]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-once~1",oft-title="Generated reply is offered at least once",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* offer a generated reply to SOME/IP delivery at least once.
+An accepted offer is not counted (<<caller-results-and-notifications.adoc#dsn-up-transport-someip-accepted-offer-not-counted,accepted offer is not counted>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-failed-counted,[dsn&#126;up-transport-someip-generated-reply-failed-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-failed-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-failed-counted~1",oft-title="Failed generated-reply offer is counted",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+Where an offer of a generated reply to SOME/IP delivery fails, as a refusal before exposure or indeterminately (<<service-translation-delivery.adoc#someip-hand-over,transfer outcomes>>), the translator *MUST* count it at least once as _generated reply offer failed_ (<<caller-results-and-notifications.adoc#someip-counts,counted events>>); after an indeterminate failure the reply may be on the wire, and the count does not say otherwise.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-failed-counted-at-most-once,[dsn&#126;up-transport-someip-generated-reply-failed-counted-at-most-once&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-failed-counted-at-most-once]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-failed-counted-at-most-once~1",oft-title="Failed generated-reply offer counted at most once",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+Where an offer of a generated reply to SOME/IP delivery fails, as a refusal before exposure or indeterminately (<<service-translation-delivery.adoc#someip-hand-over,transfer outcomes>>), the translator *MUST* count it at most once as _generated reply offer failed_ (<<caller-results-and-notifications.adoc#someip-counts,counted events>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-generated-reply-not-again,[dsn&#126;up-transport-someip-generated-reply-not-again&#126;1]>>~
+
+[#dsn-up-transport-someip-generated-reply-not-again]
+[.specitem,oft-sid="dsn~up-transport-someip-generated-reply-not-again~1",oft-title="Generated reply is offered only once",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST NOT* offer a generated reply to SOME/IP delivery again once it has offered that reply.
+--
+
+=== Optional expiry reply
+
+[.rule-id]
+~<<dsn-up-transport-someip-expiry-code-refused,[dsn&#126;up-transport-someip-expiry-code-refused&#126;1]>>~
+
+[#dsn-up-transport-someip-expiry-code-refused]
+[.specitem,oft-sid="dsn~up-transport-someip-expiry-code-refused~1",oft-title="Expiry code outside the permitted set refused",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*The optional expiry reply.*
+The permitted set of expiry codes for a method is an interface-specific code (`0x20` to `0x3F`) or `E_NOT_OK` (`0x01`), and never `0x00`, a code that the profile keeps off the wire (such as `E_TIMEOUT` `0x06`), or a reserved or unassigned code (<<stock-profile-and-identifiers.adoc#someip-return-codes,stock return codes>>).
+A contract's declaration of an expiry code from that set is permitted as <<dsn-up-transport-someip-expiry-code-declaration-permitted,Expiry code declaration permitted>> states.
+The translator *MUST* refuse at setup a contract that declares an expiry code outside that permitted set.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-expiry-code-declaration-permitted,[dsn&#126;up-transport-someip-expiry-code-declaration-permitted&#126;1]>>~
+
+[#dsn-up-transport-someip-expiry-code-declaration-permitted]
+[.specitem,oft-sid="dsn~up-transport-someip-expiry-code-declaration-permitted~1",oft-title="Expiry code declaration permitted",oft-needs="uman",oft-tags="SomeIpServiceContract"]
+--
+*The optional expiry reply.*
+The author of a service contract *MAY* declare, for a method, an expiry code from the permitted set that <<dsn-up-transport-someip-expiry-code-refused,Expiry code outside the permitted set refused>> states.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-expiry-code-refusal-named,[dsn&#126;up-transport-someip-expiry-code-refusal-named&#126;1]>>~
+
+[#dsn-up-transport-someip-expiry-code-refusal-named]
+[.specitem,oft-sid="dsn~up-transport-someip-expiry-code-refusal-named~1",oft-title="Expiry code refusal named",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*The optional expiry reply.*
+The permitted set of expiry codes is stated in <<dsn-up-transport-someip-expiry-code-refused,expiry code outside the permitted set refused>>, and the declaration of an expiry code from that set in <<dsn-up-transport-someip-expiry-code-declaration-permitted,expiry code declaration permitted>>.
+When the translator refuses at setup a contract that declares an expiry code outside that permitted set (<<dsn-up-transport-someip-expiry-code-refused,expiry code outside the permitted set refused>>), the translator *MUST* name the contract in that refusal.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-expiry-default-silence,[dsn&#126;up-transport-someip-expiry-default-silence&#126;1]>>~
+
+[#dsn-up-transport-someip-expiry-default-silence]
+[.specitem,oft-sid="dsn~up-transport-someip-expiry-default-silence~1",oft-title="No expiry code means silence",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*The optional expiry reply.*
+When a stock client's request gets no uProtocol answer within the supplied TTL and no expiry code is declared for the method, the translator *MUST NOT* send a reply: the stock client's own response timeout ends its call, and that indication is local to the client.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-expiry-no-e-timeout,[dsn&#126;up-transport-someip-expiry-no-e-timeout&#126;1]>>~
+
+[#dsn-up-transport-someip-expiry-no-e-timeout]
+[.specitem,oft-sid="dsn~up-transport-someip-expiry-no-e-timeout~1",oft-title="Translator never sends E_TIMEOUT",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*The optional expiry reply.*
+The translator *MUST NOT* send `E_TIMEOUT`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-expiry-body-refused,[dsn&#126;up-transport-someip-expiry-body-refused&#126;1]>>~
+
+[#dsn-up-transport-someip-expiry-body-refused]
+[.specitem,oft-sid="dsn~up-transport-someip-expiry-body-refused~1",oft-title="Expiry code with a body refused",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*The optional expiry reply.*
+The declaration of an expiry code is complete with that code, because the reply is a generated reply in the form of the <<someip-generated,generated reply table>>, with its fields copied from the entry; no body source exists for a modelled error at expiry, so none can be declared, and the translator *MUST* refuse at setup a contract that declares an expiry body.
+RV11 of <<reverse-entry-lifecycle.adoc#someip-reverse,reverse entry lifecycle>> applies to an answer after release if it passes rows 1 and 2 of <<caller-results-and-notifications.adoc#someip-result-table,send-call results table>> and selects no matchable entry. Row 3 then returns `UCode.NotFound` and the translator counts the refusal.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-expiry-body-refusal-named,[dsn&#126;up-transport-someip-expiry-body-refusal-named&#126;1]>>~
+
+[#dsn-up-transport-someip-expiry-body-refusal-named]
+[.specitem,oft-sid="dsn~up-transport-someip-expiry-body-refusal-named~1",oft-title="Expiry body refusal named",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*The optional expiry reply.*
+When refusing at setup a contract that declares an expiry body under <<dsn-up-transport-someip-expiry-body-refused,expiry code with a body refused>>, the translator *MUST* refuse it by name.
+--
+
+[[sec-someip-outbound-segmentation]]
+=== Outbound segmentation
+
+Outbound segmentation sits here as the symmetric counterpart to <<someip-pipeline,stage IN3>> inbound reassembly: both operate below the joint tables.
+Where the SOME/IP stack does not support segmentation, an outbound message exceeding the transport's unsegmented limit fails at row 4 (`UCode.OutOfRange`) of <<caller-results-and-notifications.adoc#someip-result-table,caller result rules>> (<<dsn-up-transport-someip-unsegmented-limit-refused,unsegmented limit refused>>).
+
+[.rule-id]
+~<<dsn-up-transport-someip-outbound-segmentation,[dsn&#126;up-transport-someip-outbound-segmentation&#126;1]>>~
+
+[#dsn-up-transport-someip-outbound-segmentation]
+[.specitem,oft-sid="dsn~up-transport-someip-outbound-segmentation~1",oft-title="Outbound segmentation",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*Segmentation on the way out.*
+Where the translator's SOME/IP stack supports segmentation and the translator performs outbound segmentation on a message, the translator *MUST* perform that outbound segmentation below the joint tables (like the reassembly of stage IN3 of the <<someip-pipeline,inbound pipeline stage map>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-segment-header-message-id,[dsn&#126;up-transport-someip-segment-header-message-id&#126;1]>>~
+
+[#dsn-up-transport-someip-segment-header-message-id]
+[.specitem,oft-sid="dsn~up-transport-someip-segment-header-message-id~1",oft-title="Segment header message ID",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Segmentation on the way out.*
+When segmenting an outbound SOME/IP message, the translator *MUST* ensure every segment carries the original message's Message ID.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-segment-header-request-id,[dsn&#126;up-transport-someip-segment-header-request-id&#126;1]>>~
+
+[#dsn-up-transport-someip-segment-header-request-id]
+[.specitem,oft-sid="dsn~up-transport-someip-segment-header-request-id~1",oft-title="Segment header request ID",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Segmentation on the way out.*
+When segmenting an outbound SOME/IP message, the translator *MUST* ensure every segment carries the original message's RequestID (including the original's Session ID supplied by the stack below the tables).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-segment-header-protocol-version,[dsn&#126;up-transport-someip-segment-header-protocol-version&#126;1]>>~
+
+[#dsn-up-transport-someip-segment-header-protocol-version]
+[.specitem,oft-sid="dsn~up-transport-someip-segment-header-protocol-version~1",oft-title="Segment header protocol version",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Segmentation on the way out.*
+When segmenting an outbound SOME/IP message, the translator *MUST* ensure every segment carries the original message's Protocol Version.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-segment-header-interface-version,[dsn&#126;up-transport-someip-segment-header-interface-version&#126;1]>>~
+
+[#dsn-up-transport-someip-segment-header-interface-version]
+[.specitem,oft-sid="dsn~up-transport-someip-segment-header-interface-version~1",oft-title="Segment header interface version",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Segmentation on the way out.*
+When segmenting an outbound SOME/IP message, the translator *MUST* ensure every segment carries the original message's Interface Version.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-segment-header-return-code,[dsn&#126;up-transport-someip-segment-header-return-code&#126;1]>>~
+
+[#dsn-up-transport-someip-segment-header-return-code]
+[.specitem,oft-sid="dsn~up-transport-someip-segment-header-return-code~1",oft-title="Segment header return code",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Segmentation on the way out.*
+When segmenting an outbound SOME/IP message, the translator *MUST* ensure every segment carries the original message's Return Code.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-segmented-active-session,[dsn&#126;up-transport-someip-segmented-active-session&#126;1]>>~
+
+[#dsn-up-transport-someip-segmented-active-session]
+[.specitem,oft-sid="dsn~up-transport-someip-segmented-active-session~1",oft-title="Segmented active session",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Segmentation on the way out.*
+For every segmented outbound original message, including an event, the translator *MUST* apply active session handling (with the Session ID supplied by the stack below the tables).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-no-segmentation-declared,[dsn&#126;up-transport-someip-no-segmentation-declared&#126;1]>>~
+
+[#dsn-up-transport-someip-no-segmentation-declared]
+[.specitem,oft-sid="dsn~up-transport-someip-no-segmentation-declared~1",oft-title="No segmentation declared",oft-needs="uman",oft-tags="SomeIpTranslator"]
+--
+*Segmentation on the way out.*
+Where its SOME/IP stack does not support segmentation, the translator *MUST* state so in its declaration.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-unsegmented-limit-refused,[dsn&#126;up-transport-someip-unsegmented-limit-refused&#126;1]>>~
+
+[#dsn-up-transport-someip-unsegmented-limit-refused]
+[.specitem,oft-sid="dsn~up-transport-someip-unsegmented-limit-refused~1",oft-title="Unsegmented limit refused",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+*Segmentation on the way out.*
+Where its SOME/IP stack does not support segmentation, for an outbound `send`-shaped call that passes rows 1–3 of <<caller-results-and-notifications.adoc#someip-result-table,caller result rules>> and reaches row 4 (for example, an oversized `RpcResponse` with no matching reverse entry still fails earlier at row 3 with `UCode.NotFound`; generated wire replies are always Length 8 and separate from `send` calls), the translator *MUST* refuse with `UCode.OutOfRange` (row 4 of <<caller-results-and-notifications.adoc#someip-results,caller result rules>>) any outbound message that exceeds the unsegmented limit of its declared transport.
+--

@@ -1,0 +1,1079 @@
+= iceoryx2 sample layout: transmit slots, views and receive scopes
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+On transmit, the iceoryx2 binding fixes metadata length, payload offset, and alignment and sets the initial physical payload extent (`P_init`) at slot creation, exposes only the metadata and current physical payload extents (`P_phys`) for writing, and publishes only on the issued route after metadata recording and full initialization of all `L` slot bytes.
+Physical shortening surrenders bytes without changing `L` or the payload offset, zeroing physically relinquished bytes. The transmitted header records the final logical length; before the first consuming operation, logically recording a shorter length (`setPayloadLength(n)`) or clearing the payload (`clearPayload()`) updates the transmitted header length without shrinking `P_phys` or transferring element initialization responsibility for trailing spare bytes; unsent slots over which the binding still holds write authority wipe recorded metadata tokens to `0x00` before returning storage to iceoryx2; and neither sent nor received frames are ever written afterwards.
+On receive, each sample stays retained and charged against both route and receiver aggregate `H` budgets until actual completion, and returning the sample ends every payload and metadata view derived from it.
+
+Part of xref:README.adoc[iceoryx2 binding requirements].
+
+[[sec-iox2-slot-lifetime-and-extents]]
+== Transmit slot lifetime, initialized extents and view bounds
+
+.Transmit-slot, initialization, wiping and received-view invariants
+[cols="2,4,3",options="header"]
+|===
+| Stage | Binding invariants | Rules
+
+| Transmit-slot creation & stability
+| Expose only metadata and current physical payload extents (`P_phys`); fix metadata length, payload offset, and alignment at acquisition and set the initial physical payload extent `P_init` (which later may only shrink physically via element physical shortening, distinct from logical `setPayloadLength(n)` / `clearPayload()`, leaving payload offset and `L` fixed); write the header inside the binding; never move or grow extents or shrink metadata.
+| <<req-ssr-binding-iceoryx2-frame-lifetime,metadata/payload extents>>; <<req-ssr-binding-iceoryx2-loan-payload-extent-writable,current writable payload extent>>; <<req-ssr-binding-iceoryx2-loan-nothing-else-writable,no extra bytes>>; <<req-ssr-binding-iceoryx2-layout-fixed-at-loan,meta len fixed>>; <<req-ssr-binding-iceoryx2-payload-offset-fixed-at-loan,offset fixed>>; <<req-ssr-binding-iceoryx2-payload-length-fixed-at-loan,initial payload len>>; <<req-ssr-binding-iceoryx2-alignment-fixed-at-loan,alignment fixed>>; <<req-ssr-binding-iceoryx2-header-written,header written>>; <<req-ssr-binding-iceoryx2-extents-stable,extents stable>>; <<req-ssr-binding-iceoryx2-extents-not-grown,no growth>>; <<req-ssr-binding-iceoryx2-metadata-extent-not-shrunk,no meta shrink>>; <<req-ssr-binding-iceoryx2-payload-shrink,element shrink only>>; <<req-ssr-binding-iceoryx2-new-length-written,header records logical length>>
+
+| Metadata record, publication & `L`-byte initialization
+| Accept metadata record only when matching exact extent, and if a token exists, its recorded range lies inside the metadata record; publish only on issued route after metadata record, element initialization of its assigned extents (metadata plus current physical payload extent `[payload_offset, payload_offset + P_phys)`, including padding and any logical-only spare bytes), and binding initialization of its complement (gap and final tail = physically surrendered bytes + original tail); required-initialized and delivered-initialized extents cover all `L` bytes and never shrink when payload shortens.
+| <<req-ssr-binding-iceoryx2-metadata-record-exact,exact extent>>; <<req-ssr-binding-iceoryx2-metadata-record-token-inside,token inside if present>>; <<req-ssr-binding-iceoryx2-publish-own-route,own route>>; <<req-ssr-binding-iceoryx2-publish-when-initialized,after record>>; <<req-ssr-binding-iceoryx2-publish-when-element-extents-initialized,element init>>; <<req-ssr-binding-iceoryx2-publish-when-complement-initialized,binding init>>; <<req-ssr-binding-iceoryx2-required-extent-all,all L bytes>>; <<req-ssr-binding-iceoryx2-required-extent-not-shortened-header,header no shorten L>>; <<req-ssr-binding-iceoryx2-required-extent-not-shortened-write-extent,write no shorten L>>; <<req-ssr-binding-iceoryx2-delivered-extent-all,delivered L bytes>>; <<req-ssr-binding-iceoryx2-delivered-extent-basis,iceoryx2 basis>>
+
+| Received-sample custody & exact view lifetimes
+| Retain received sample for the lease lifetime; charge against both route budget and receiver aggregate `H` under an evidenced whole-owner custody build; expose exact payload and metadata views bounded by the sample's return lifetime.
+| <<req-ssr-binding-iceoryx2-sample-kept,sample retained>>; <<req-ssr-binding-iceoryx2-sample-charged,route budget>>; <<req-ssr-binding-iceoryx2-sample-charged-aggregate,aggregate H>>; <<req-ssr-binding-iceoryx2-custody-build,custody build>>; <<req-ssr-binding-iceoryx2-view-exact,payload view>>; <<req-ssr-binding-iceoryx2-metadata-view-exact,metadata view>>; <<req-ssr-binding-iceoryx2-view-lifetime,view lifetime>>
+
+| Wiping, zeroing & post-transfer immutability
+| Wipe unsent transmit-slot tokens to `0x00` before returning storage to iceoryx2 while the binding still holds write authority (a submitted send that then reports failure has already surrendered write authority and is neither wiped nor written); zero physically relinquished bytes when payload shrinks physically (and zero any unused post-`payload_len` wire tail at publication handoff after element initialization); write nothing to a sent frame after submission or to any received frame.
+| <<req-ssr-binding-iceoryx2-frame-wipe,token wiped>>; <<req-ssr-binding-iceoryx2-shortened-zeroed,relinquished zeroed>>; <<req-ssr-binding-iceoryx2-sent-untouched,sent untouched>>; <<req-ssr-binding-iceoryx2-received-untouched,received untouched>>
+|===
+
+.Concrete byte offsets for protected responses and an unprotected absence control
+====
+*The route.* A protected native RPC route declares a payload alignment of `16` bytes, a metadata limit of `60` bytes and a payload limit of `64` bytes, so its largest frame is `60 + 64 + (16 - 1) = 139` bytes.
+Its largest payload is `64` bytes (a `48`-byte protected native method header plus a `16`-byte application payload), and a Control message that carries only its header needs `48` bytes of payload.
+
+*Two address spaces.* Offsets below are measured from one of two separate origins, and each is labelled:
+
+* _user header_: the `40`-byte header that the binding writes (bytes `UH 0..40`). It is not part of the byte region, and it is not counted in `L`.
+* _byte region_: the `16`-aligned region that holds the frame's metadata and payload, `L = 136` bytes long (bytes `BR 0..136`, within the largest frame of `139`).
+
+*The transmit slot as created.* The byte region holds, in order:
+
+[cols="2,2,1,3",options="header"]
+|===
+| Part | Bytes (byte region) | Length | Written by
+
+| Metadata
+| `BR 0..60`
+| `60`
+| the element (`metadata_len = 60`)
+
+| Alignment gap
+| `BR 60..64`
+| `4`
+| the binding, `0x00`
+
+| Payload (initial)
+| `BR 64..128`
+| `64`
+| the element (`payload_offset = 64`, initial physical capacity `P_init = 64` at grant)
+
+| Tail
+| `BR 128..136`
+| `8`
+| the binding, `0x00`
+|===
+
+*Three distinct lengths on every transmit slot.*
+Three quantities stay distinct across creation, shortening, and publication (importing xref:../../../../../../up-l1/bindings/zerocopy.adoc#def-binding-zerocopy-payload-extent-vs-length[physical payload extent vs. recorded payload length] and xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-initialized-extent[range-assignment partition]):
+
+* *Byte-region length `L`*: total element count of the iceoryx2 byte sequence (`BR 0..136`, `L = 136`), fixed for the slot's life.
+* *Physical payload extent `P_phys` (`writable_region.len()`)*: backing payload capacity currently assigned to the element to write (`BR 64..128`, `P_init = 64` at grant). Only lawful element-directed physical shortening shrinks `P_phys` and moves surrendered bytes into the binding's complement.
+* *Logical recorded payload length `n`*: before the first consuming operation, the published payload length recorded by `setPayloadLength(n)` (`+0 <= n <= P_phys+`) or cleared by `clearPayload()` (`n = 0`), written into header `UH 24..32` (`payload_len`). Recording `n < P_phys` or calling `clearPayload()` never shrinks `P_phys` and never transfers `[payload_offset + n, payload_offset + P_phys)` into the binding's complement. Later setter refusals or clear attempts preserve the recorded state.
+
+*Three publication examples with the same initial layout on separate grants.*
+For protected Control or Failed responses the recorded length is exactly `48`. A protected Value uses its declared complete extent. A cleared grant is only an intermediate state on the protected route.
+
+. *Physical shortening (`64 -> 48` on a shortenable transmit slot):* Only where the declared reductions include `48`, the element starts with an absent grant, physically shortens the payload extent from `P_phys = 64` to `P_phys = 48` (`BR 64..112`), initializes the header and records `n = 48`.
+  `payload_offset = 64`, `metadata_len = 60`, `payload_align = 16` and `L = 136` do not change. `writable_region` narrows to `BR 64..112` (`48` bytes). The `16` physically surrendered bytes `BR 112..128` move into the binding's complement, nesting with the original tail `BR 128..136` to form the final binding tail `BR 112..136`; the binding zeroes `BR 112..128` and `BR 128..136` (`0x00`) and writes `payload_len = 48` into `UH 24..32` (<<req-ssr-binding-iceoryx2-shortened-zeroed,relinquished zeroed>>; <<req-ssr-binding-iceoryx2-new-length-written,header records logical length>>). For the initialization audit over `L = 136`, the element initializes `BR 0..60` (metadata) and `BR 64..112` (current physical payload extent, including struct padding), and the binding initializes `UH 0..40`, `BR 60..64` (gap), and `BR 112..136` (final tail = surrendered `BR 112..128` + original tail `BR 128..136`).
+. *Logical shortening without physical shrink (`setPayloadLength(48)` on `P_phys = 64`):* When reduction to `48` is unavailable, request a fresh `48`-byte slot. An exact grant has no spare payload bytes. On a fresh grant with the illustrated larger capacity, `writable_region` stays `BR 64..128` (`P_phys = 64`), `L` stays `136`, and the transmitted header carries `payload_len = 48` (`UH 24..32`). Because `setPayloadLength(48)` does not physically surrender bytes (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-initialized-extent[range-assignment partition]), the `16` spare bytes `BR 112..128` remain inside the element-owned physical payload extent `BR 64..128`, so the *element* retains pre-publish initialization responsibility for all of `BR 64..128`, while the binding's complement remains `BR 60..64` (gap) and `BR 128..136` (original tail). At publication handoff—after the element's initialized-extent fact holds over `BR 64..128` and write authority returns to the binding—the binding writes `payload_len = 48` into `UH 24..32` and zeroes the post-`payload_len` spare bytes `BR 112..128` together with `BR 128..136` so the transmitted wire tail `BR 112..136` is `0x00` (xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-zeroed-bytes[iceoryx2 zeroes reserved bytes, gap, and tail]).
+. *`clearPayload()` before consumption without physical shrink (on `P_phys = 64`):* Use a separate unprotected variable-length route that permits absence and the illustrated layout. Its `writable_region` stays `BR 64..128` (`P_phys = 64`), `L` stays `136`, metadata marks the payload absent, and the transmitted header carries `payload_len = 0` (`UH 24..32`). All `64` bytes `BR 64..128` remain element-owned for pre-publish initialization (zero bytes move to the binding's complement unless the element separately performs a lawful physical shrink to `0`); at publication handoff, after the element's initialized-extent fact holds over `BR 64..128`, the binding writes `payload_len = 0` and zeroes `BR 64..128` alongside `BR 128..136` so the transmitted wire tail `BR 64..136` is `0x00` and none of the previously written bytes leak (matching xref:../../../../../../up-l1/bindings/iceoryx2.adoc#case-hp4[HP4]).
+
+*An unsent slot.* On a separate transmit slot that the element drops without publishing, after recording a token at `BR 48..56` inside the metadata `BR 0..60`, the binding overwrites `BR 48..56` with `0x00` before handing the storage back to iceoryx2 (<<req-ssr-binding-iceoryx2-frame-wipe,token wiped>>).
+====
+
+=== Transmit-slot extents and layout stability
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-frame-lifetime,[req&#126;ssr-binding-iceoryx2-frame-lifetime&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-frame-lifetime]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-frame-lifetime~1",oft-title="On iceoryx2, a transmit slot gives the element only the metadata's extent and, for a frame with a payload, the payload's extent to write",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a transmit slot—a sample that the iceoryx2 binding holds from a publisher, to be written, from the moment iceoryx2 issues it to the moment the binding publishes it or gives it back—the iceoryx2 binding *MUST* give the element the metadata's extent to write.
+When the layout of a transmit slot is fixed, who writes its header, and how its extents may change, is stated in <<req-ssr-binding-iceoryx2-layout-fixed-at-loan,Binding fixes metadata length at transmit slot creation>>, <<req-ssr-binding-iceoryx2-payload-offset-fixed-at-loan,Binding fixes payload offset at transmit slot creation>>, <<req-ssr-binding-iceoryx2-payload-length-fixed-at-loan,Binding sets initial payload length at slot creation>> and <<req-ssr-binding-iceoryx2-alignment-fixed-at-loan,Binding fixes alignment when creating transmit slot>>, <<req-ssr-binding-iceoryx2-header-written,Binding writes each transmit slot header itself>>, <<req-ssr-binding-iceoryx2-extents-stable,Held transmit slot extents never move>>, <<req-ssr-binding-iceoryx2-extents-not-grown,Held transmit slot extents never grow>>, <<req-ssr-binding-iceoryx2-metadata-extent-not-shrunk,Held transmit slot metadata extent never shrinks>>, <<req-ssr-binding-iceoryx2-payload-shrink,Transmit slot payload shrinks only when element shortens>> and <<req-ssr-binding-iceoryx2-new-length-written,header records logical length>>.
+
+*Release in runtime mode.*
+In runtime mode a service, a port and the node that holds them are process-lifetime infrastructure of the binding, which stay attached for the life of the process (xref:../../runtime/runtime-retention.adoc#req-ssr-binding-infrastructure-kept[each binding keeps permanent infrastructure allocated for life], xref:../../runtime/runtime-retention.adoc#req-ssr-binding-infrastructure-attached[each binding keeps permanent infrastructure attached for life], xref:../../runtime/runtime-retention.adoc#req-ssr-binding-local-connection-retirement-permitted[binding retires local connections only under Class 2] and xref:../../runtime/runtime-retention.adoc#req-ssr-binding-local-connection-release-permitted[binding releases retired connections only under Class 2]), so no transmit slot, sample or view outlives the storage that it lies in and no final `+Sample+` field drop destroys shared infrastructure.
+Separately charged finite-lifetime local connection and view retirement on a subscriber receiver is governed strictly by:
+
+* <<sec-scope-iceoryx2-local-connection-retirement,iceoryx2 local connection and view retirement>>
+
+Returning a last sample does not by itself imply connection destruction, and neither a final `+Sample+` drop nor a final lease decrement destroys a connection core.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sl1,SL1>>, <<case-sl2,SL2>>)
+
+*Rationale.*
+A writer that could write the header could change where a reader finds the frame, and a view that outlived its sample would read storage that iceoryx2 may issue for another frame.
+Charging a sample from before it is taken to after it is given back keeps what a route holds within its budget at every moment.
+
+_All L elements._
+The profile's services carry a byte sequence, and its L elements are the sample's payload for iceoryx2, whatever payload length the header gives.
+So the publish path needs each of them initialized and a reader is given each of them; the element initializes what it is given, padding included, and the binding the rest.
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-loan-payload-extent-writable,[req&#126;ssr-binding-iceoryx2-loan-payload-extent-writable&#126;2]>>~
+
+[[req-ssr-binding-iceoryx2-loan-payload-extent-writable]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-loan-payload-extent-writable~2",oft-title="The element can write the current physical payload extent of a held iceoryx2 transmit slot",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+While the element holds a transmit slot, the iceoryx2 binding *MUST* give it the full currently assigned physical payload extent `[payload_offset, payload_offset + P_phys)` to write, regardless of logical presence or recorded length (xref:../../../../../../up-l1/bindings/zerocopy.adoc#def-binding-zerocopy-payload-extent-vs-length[physical payload extent vs. recorded payload length]); an empty extent (`P_phys = 0`) grants zero bytes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sl1,SL1>>, <<case-sl2,SL2>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-loan-nothing-else-writable,[req&#126;ssr-binding-iceoryx2-loan-nothing-else-writable&#126;2]>>~
+
+[[req-ssr-binding-iceoryx2-loan-nothing-else-writable]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-loan-nothing-else-writable~2",oft-title="The iceoryx2 binding exposes no other bytes of a transmit slot to the element to write",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+While the element holds a transmit slot, the iceoryx2 binding *MUST NOT* give it write access outside the assigned metadata extent and the current physical payload extent `[payload_offset, payload_offset + P_phys)`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sl1,SL1>>, <<case-sl2,SL2>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2-slots.adoc#req-binding-iceoryx2-write-boundary[Writable iceoryx2 slot regions]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-layout-fixed-at-loan,[req&#126;ssr-binding-iceoryx2-layout-fixed-at-loan&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-layout-fixed-at-loan]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-layout-fixed-at-loan~1",oft-title="On iceoryx2, the binding fixes the metadata's length when it creates a transmit slot",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+The iceoryx2 binding *MUST* fix the metadata's length when it creates a transmit slot.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl1,SL1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-payload-offset-fixed-at-loan,[req&#126;ssr-binding-iceoryx2-payload-offset-fixed-at-loan&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-payload-offset-fixed-at-loan]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-payload-offset-fixed-at-loan~1",oft-title="On iceoryx2, the binding fixes the payload's offset when it creates a transmit slot",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+The iceoryx2 binding *MUST* fix the payload's offset when it creates a transmit slot.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl3,SL3>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-payload-length-fixed-at-loan,[req&#126;ssr-binding-iceoryx2-payload-length-fixed-at-loan&#126;2]>>~
+
+[[req-ssr-binding-iceoryx2-payload-length-fixed-at-loan]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-payload-length-fixed-at-loan~2",oft-title="On iceoryx2, the binding sets the transmit slot's initial physical payload extent when it creates the slot, keeping physical extent, logical recorded length, and L distinct",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+The iceoryx2 binding *MUST* set the transmit slot's initial physical payload extent (`P_init`) when it creates a transmit slot.
+That initial physical payload extent `P_init` is the starting value of the slot's current physical payload extent `P_phys` (`writable_region.len()`), which can later shrink only through lawful element-directed physical shortening (<<req-ssr-binding-iceoryx2-payload-shrink,Transmit slot payload shrinks only when element shortens>>; <<req-ssr-binding-iceoryx2-new-length-written,header records logical length>>); the byte-region length `L`, the payload offset, and the no-growth guarantee stay fixed.
+Separately, a successful state change on a live grant before the first consuming operation via `setPayloadLength(n)` (`+0 <= n <= P_phys+`) or `clearPayload()` (`n = 0`) updates only the logical published payload length written into the header at publication (xref:../../../../../../up-l1/bindings/zerocopy.adoc#def-binding-zerocopy-payload-extent-vs-length[physical payload extent vs. recorded payload length]): it never shrinks `P_phys` (`writable_region.len()`) and never transfers `[payload_offset + n, payload_offset + P_phys)` from the element-owned extent into the binding's complement (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-initialized-extent[range-assignment partition]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl4,SL4>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-alignment-fixed-at-loan,[req&#126;ssr-binding-iceoryx2-alignment-fixed-at-loan&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-alignment-fixed-at-loan]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-alignment-fixed-at-loan~1",oft-title="On iceoryx2, the binding fixes the alignment when it creates a transmit slot",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+The iceoryx2 binding *MUST* fix the alignment when it creates a transmit slot.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-slx1,SLX1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-header-written,[req&#126;ssr-binding-iceoryx2-header-written&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-header-written]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-header-written~1",oft-title="On iceoryx2, the binding writes a transmit slot's header itself",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+The iceoryx2 binding *MUST* write a transmit slot's header itself.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl1,SL1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-extents-stable,[req&#126;ssr-binding-iceoryx2-extents-stable&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-extents-stable]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-extents-stable~1",oft-title="On iceoryx2, a held transmit slot's extents do not move",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+The iceoryx2 binding *MUST NOT* move the metadata's extent or the payload's extent that it gives the element to write of a transmit slot (<<req-ssr-binding-iceoryx2-frame-lifetime,Transmit slot exposes only metadata and payload extents>>) while the transmit slot is held.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sl6,SL6>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-extents-not-grown,[req&#126;ssr-binding-iceoryx2-extents-not-grown&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-extents-not-grown]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-extents-not-grown~1",oft-title="On iceoryx2, a held transmit slot's extents do not grow",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+The iceoryx2 binding *MUST NOT* grow the metadata's extent or the payload's extent that it gives the element to write of a transmit slot (<<req-ssr-binding-iceoryx2-frame-lifetime,Transmit slot exposes only metadata and payload extents>>) while the transmit slot is held.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sl7,SL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-metadata-extent-not-shrunk,[req&#126;ssr-binding-iceoryx2-metadata-extent-not-shrunk&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-metadata-extent-not-shrunk]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-metadata-extent-not-shrunk~1",oft-title="On iceoryx2, a held transmit slot's metadata extent does not shrink",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+The iceoryx2 binding *MUST NOT* shrink the metadata's extent that it gives the element to write of a transmit slot (<<req-ssr-binding-iceoryx2-frame-lifetime,Transmit slot exposes only metadata and payload extents>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sl8,SL8>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-payload-shrink,[req&#126;ssr-binding-iceoryx2-payload-shrink&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-payload-shrink]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-payload-shrink~1",oft-title="On iceoryx2, a transmit slot's payload extent may shrink, and only when the element shortens it",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+The payload's extent of a transmit slot that the iceoryx2 binding holds *MAY* shrink, and only when the element shortens it (shortenable transmit slots under xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-loan-shrink-permitted[shortenable payloads shrink only to supported extents]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl9,SL9>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-new-length-written,[req&#126;ssr-binding-iceoryx2-new-length-written&#126;3]>>~
+
+[[req-ssr-binding-iceoryx2-new-length-written]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-new-length-written~3",oft-title="On iceoryx2, when a transmit slot is published after physical shortening, recording a shorter logical length, or clearing the payload, the binding writes the final recorded logical length into the header",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Transmit.*
+When a transmit slot is published after lawful physical shortening, successfully recording a shorter logical length (`setPayloadLength(n)` before the first consuming operation), or successfully clearing the payload (`clearPayload()` before the first consuming operation), the iceoryx2 binding *MUST* write the final recorded logical length `n` into the transmitted header, with zero for absence; the current physical extent `P_phys` bounds `n` but does not set it (zeroing physically surrendered bytes under <<req-ssr-binding-iceoryx2-shortened-zeroed,Binding zeroes physically relinquished bytes when payload shrinks>>, while leaving any non-surrendered spare bytes `[payload_offset + n, payload_offset + P_phys)` element-owned for pre-publish initialization and zeroing them into the wire tail only at publication handoff after the element's initialized-extent fact holds).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl4,SL4>>, <<case-sl9,SL9>>)
+
+=== Metadata records, publication and initialization extents
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-metadata-record-exact,[req&#126;ssr-binding-iceoryx2-metadata-record-exact&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-metadata-record-exact]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-metadata-record-exact~1",oft-title="On iceoryx2, the binding accepts the element's record of the metadata only where it covers exactly the metadata's extent",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Publishing.*
+The iceoryx2 binding *MUST* accept the element's record of the metadata that it wrote only where that record covers exactly the metadata's extent.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl10,SL10>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-metadata-record-token-inside,[req&#126;ssr-binding-iceoryx2-metadata-record-token-inside&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-metadata-record-token-inside]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-metadata-record-token-inside~1",oft-title="On iceoryx2, where a frame has a token, the binding accepts the element's metadata record only when the token lies inside it",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Publishing.*
+The iceoryx2 binding *MUST* accept the element's record of the metadata that it wrote only with the token inside that record, where there is a token (<<req-ssr-binding-iceoryx2-frame-wipe,Unsent transmit slot token wiped before return>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl11,SL11>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-publish-own-route,[req&#126;ssr-binding-iceoryx2-publish-own-route&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-publish-own-route]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-publish-own-route~1",oft-title="On iceoryx2, a transmit slot is published only on the route that it was issued for",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Publishing.*
+The iceoryx2 binding *MUST* publish a transmit slot only on the route that it was issued for.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl12,SL12>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-publish-when-initialized,[req&#126;ssr-binding-iceoryx2-publish-when-initialized&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-publish-when-initialized]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-publish-when-initialized~1",oft-title="On iceoryx2, a transmit slot is published only once its metadata record is made",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Publishing.*
+The iceoryx2 binding *MUST* publish a transmit slot only once the element's record of the metadata that <<req-ssr-binding-iceoryx2-metadata-record-exact,Metadata record accepted only when matching exact extent>> and <<req-ssr-binding-iceoryx2-metadata-record-token-inside,Metadata record keeps any token inside metadata extent>> accept is made.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl13,SL13>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-publish-when-element-extents-initialized,[req&#126;ssr-binding-iceoryx2-publish-when-element-extents-initialized&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-publish-when-element-extents-initialized]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-publish-when-element-extents-initialized~1",oft-title="On iceoryx2, a transmit slot is published only once each byte of its metadata's and payload's extents is established as initialized by the element",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Publishing.*
+The iceoryx2 binding *MUST* publish a transmit slot only once the element's fact (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-initialized-extent[binding awaits the Language Library's initialized-extent fact], xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-extent-initialized[Language Library initializes every owned-extent byte], xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-fields-by-in-place-write[Value fields are established by one in-place write], xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-wire-bytes-by-wire[wire-written owned-extent bytes are established by that wire] and xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-other-bytes-by-own-code[other owned-extent bytes are established by controlled code]) holds for each byte of the metadata's and the payload's extents of the transmit slot's byte region.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl14,SL14>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-publish-when-complement-initialized,[req&#126;ssr-binding-iceoryx2-publish-when-complement-initialized&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-publish-when-complement-initialized]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-publish-when-complement-initialized~1",oft-title="On iceoryx2, a transmit slot is published only once every other byte of its byte region is established as initialized by the binding",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Publishing.*
+The iceoryx2 binding *MUST* publish a transmit slot only once its own fact (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-initialized-extent[binding awaits the Language Library's initialized-extent fact], xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-handoff-waits-binding-fact[binding awaits its own initialized-extent fact before consuming] and xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-complement-initialized[binding establishes initialization of its complement bytes]) holds for each byte of the transmit slot's byte region other than the metadata's and the payload's extents.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl15,SL15>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-required-extent-all,[req&#126;ssr-binding-iceoryx2-required-extent-all&#126;2]>>~
+
+[[req-ssr-binding-iceoryx2-required-extent-all]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-required-extent-all~2",oft-title="On iceoryx2, a transmit slot's required-initialized extent is all L elements of its byte region, partitioned into disjoint element-owned and binding-complement intervals regardless of header payload length",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The byte region of a transmit slot is its L elements, L being the element count of the byte-sequence transmit slot.
+The iceoryx2 binding *MUST* declare all L elements as the required-initialized extent of its publish path, whatever payload length the header gives (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-required-extent-declared[a binding declares each consuming path's required-initialized extent], xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-required-extent-in-capability[capability declares required-initialized extents per consuming path] and xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-required-extent-truthful[binding declares required-initialized extents truthfully]).
+The header, its reserved bytes included, is the binding's, which writes each of its fields (xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-unsigned[iceoryx2 header fields are unsigned integers], xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-byte-order[iceoryx2 header fields use native byte order], xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-field-places[iceoryx2 header version sits at byte 0], xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-reserved-place[iceoryx2 header reserved bytes sit at 1-7], xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-metadata-length-place[iceoryx2 metadata length sits at bytes 8-15], xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-payload-offset-place[iceoryx2 payload offset sits at bytes 16-23], xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-payload-length-place[iceoryx2 payload length sits at bytes 24-31] and xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-payload-alignment-place[iceoryx2 payload alignment sits at bytes 32-39], xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-version-value[iceoryx2 header version field is 00] and xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-header-reserved-zero[iceoryx2 header reserved bytes are zeroed]), and for an initialization audit the `L` bytes of the byte region partition into four strictly disjoint intervals:
+
+* *metadata extent* (`[0, metadata_len)`): element-owned; the element initializes every byte and records that exact extent;
+* *alignment gap* (`[metadata_len, payload_offset)`): binding's complement, written `00` (xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-zeroed-bytes[iceoryx2 zeroes reserved bytes, gap, and tail]);
+* *current physical payload extent* (`[payload_offset, payload_offset + P_phys)`): element-owned; the element initializes every byte—including internal struct padding and any trailing spare bytes `[payload_offset + n, payload_offset + P_phys)` left when `setPayloadLength(n)` (`n < P_phys`) or `clearPayload()` (`n = 0`) sets that state before consumption without physical shortening (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-extent-initialized[Language Library initializes every owned-extent byte]);
+* *final binding tail* (`[payload_offset + P_phys, L)`): binding's complement, written `00`, comprising two disjoint sub-intervals:
+** *physically surrendered bytes* (`[payload_offset + P_phys, payload_offset + P_init)`, empty when no physical shortening occurred): moved from element to binding only by lawful physical shortening, zeroed by the binding (<<req-ssr-binding-iceoryx2-shortened-zeroed,Binding zeroes physically relinquished bytes when payload shrinks>>);
+** *original tail* (`[payload_offset + P_init, L)`): binding's complement from slot creation, written `00` (xref:../../../../../../up-l1/bindings/iceoryx2.adoc#dsn-up-transport-iceoryx2-zeroed-bytes[iceoryx2 zeroes reserved bytes, gap, and tail]).
+
+(At publication handoff, once the element's initialized-extent fact holds over `[payload_offset, payload_offset + P_phys)`, any post-`payload_len` spare bytes `[payload_offset + n, payload_offset + P_phys)` are additionally zeroed by the binding before submission so the transmitted wire tail `[payload_offset + n, L)` is all `00` without ever relieving the element of its pre-publish initialization duty.)
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sl16,SL16>>, <<case-sl17,SL17>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2-slots.adoc#req-binding-iceoryx2-publish-initialized[Full sample initialization for publication]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-required-extent-not-shortened-header,[req&#126;ssr-binding-iceoryx2-required-extent-not-shortened-header&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-required-extent-not-shortened-header]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-required-extent-not-shortened-header~1",oft-title="On iceoryx2, writing a shorter payload length into the header does not shorten L",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a transmit slot whose byte region has L elements (<<req-ssr-binding-iceoryx2-required-extent-all,Transmit slot required-initialized extent covers all L bytes>>), the iceoryx2 binding *MUST NOT* shorten L by writing a shorter payload length into the header.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl18,SL18>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-required-extent-not-shortened-write-extent,[req&#126;ssr-binding-iceoryx2-required-extent-not-shortened-write-extent&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-required-extent-not-shortened-write-extent]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-required-extent-not-shortened-write-extent~1",oft-title="On iceoryx2, giving a shorter extent to write does not shorten L",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+For a transmit slot whose byte region has L elements (<<req-ssr-binding-iceoryx2-required-extent-all,Transmit slot required-initialized extent covers all L bytes>>), the iceoryx2 binding *MUST NOT* shorten L by giving a shorter extent to write.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-slx1,SLX1>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2-slots.adoc#req-binding-iceoryx2-shortening-region[Stable sample size after shortening]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-delivered-extent-all,[req&#126;ssr-binding-iceoryx2-delivered-extent-all&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-delivered-extent-all]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-delivered-extent-all~1",oft-title="On iceoryx2, a received sample's delivered-initialized extent is all L elements of its byte region",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* declare all L elements of a received sample, L as <<req-ssr-binding-iceoryx2-required-extent-all,Transmit slot required-initialized extent covers all L bytes>> defines it, as the delivered-initialized extent of its receive path (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-delivered-extent-declared[a binding declares each receive path's delivered-initialized extent], xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-delivered-extent-in-capability[binding capability declares delivered-initialized extents] and xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-delivered-extent-truthful[binding declares delivered-initialized extents truthfully]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sl20,SL20>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2-slots.adoc#req-binding-iceoryx2-receive-initialized[Full sample initialization on receipt]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-delivered-extent-basis,[req&#126;ssr-binding-iceoryx2-delivered-extent-basis&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-delivered-extent-basis]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-delivered-extent-basis~1",oft-title="On iceoryx2, the basis of a received sample's declared delivered-initialized extent is iceoryx2's receive contract",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The basis of the delivered-initialized extent that the iceoryx2 binding declares for its receive path *MUST* be iceoryx2's receive contract for the profile's service type (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-delivered-extent-basis-named[binding names the basis of delivered-initialized extents]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sl21,SL21>>)
+
+=== Received-sample custody and view lifetimes
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-sample-kept,[req&#126;ssr-binding-iceoryx2-sample-kept&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-sample-kept]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-sample-kept~1",oft-title="On iceoryx2, the binding keeps a received sample for as long as the element's lease of the frame lasts",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Receive.*
+The iceoryx2 binding *MUST* keep a received sample for as long as the element's lease of the frame lasts.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sl22,SL22>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-sample-charged,[req&#126;ssr-binding-iceoryx2-sample-charged&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-sample-charged]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-sample-charged~1",oft-title="On iceoryx2, every received sample is charged against its route's retained budget from before it is taken until its return completes",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Receive.*
+A receive route's _retained budget_ is the number of received frames that the route can hold at once, as its declaration states; on a route of the Streamer it is the retained budget of the route's declared budget (xref:../../../../../../up-l2/streamer/egress-metadata-and-invariants.adoc#req-up-streamer-containment[Streamer holds each route to its declared budget]).
+The iceoryx2 binding *MUST* charge every received sample—in-progress acquisitions, physically or metadata-refused samples awaiting return, held samples, forgotten samples, pending returns, returns in service and prepublication `+FAULT_PENDING+` cells included—against the route's retained budget from before taking the sample from iceoryx2 until actual successful return completes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl23,SL23>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2-slots.adoc#req-binding-iceoryx2-route-budget[Route sample charges through physical return]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-sample-charged-aggregate,[req&#126;ssr-binding-iceoryx2-sample-charged-aggregate&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-sample-charged-aggregate]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-sample-charged-aggregate~1",oft-title="On iceoryx2, every received sample is charged against its receiver's aggregate budget from before it is taken until its return completes",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Receive.*
+The iceoryx2 binding *MUST* charge every received sample—in-progress acquisitions, physically or metadata-refused samples awaiting return, held samples, forgotten samples, pending returns, returns in service and prepublication `+FAULT_PENDING+` cells included—against the subscriber receiver's aggregate budget `H` (<<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-expired-buffer,retired capacity covers twice the receiver budget>> and <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-aggregate-budget,Shared receiver routes share aggregate retained budget>>) from before taking the sample from iceoryx2 until actual successful return completes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl24,SL24>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2-slots.adoc#req-binding-iceoryx2-receiver-budget[Shared acquisition charges through physical return]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-custody-build,[req&#126;ssr-binding-iceoryx2-custody-build&#126;2]>>~
+
+[[req-ssr-binding-iceoryx2-custody-build]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-custody-build~2",oft-title="To claim the iceoryx2 profile, the binding selects a build whose evidence establishes whole-owner custody and actual successful sample return",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Receive — universal custody and completion guarantee.*
+The capacity variables `A`, `E`, `S`, `Q` and `H` are as defined in <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-expired-buffer,receive-budget capacity definitions>>.
+To claim conformance under the profile of <<profile-identity.adoc#req-ssr-binding-iceoryx2-profile,iceoryx2 binding follows one release-specific profile>>, the iceoryx2 binding *MUST* select a build whose exact build, compatible sender/receiver, and design evidence establishes whole-owner custody and actual successful independently executable sample return satisfying every mandatory outcome of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-build-establishes-outcomes,Profile build establishes mandatory budget and return outcomes>>—either by establishing the selected per-cell realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>> or by establishing an admissible alternative realization with equally complete evidence of whole-owner custody, actual successful independent return, and its own equivalent declared actual-completion point and safe-reuse boundary without imposing the selected realization's `+DONE+` cell state on all builds.
+
+*Non-qualifying mechanisms (applies to every realization).*
+Transfer into a pending return representation is not physical return, and a Rust `+Drop+` implementation returning or writing a log message does not by itself establish successful return: neither a copied raw offset or pointer, a reused numeric storage key, a last-owner `+Arc+` teardown, a stolen or restarted continuation nor an isolated replacement of stock `+Sample::drop+` satisfies this ownership and completion contract. Stock iceoryx2 0.9.3 does not provide this independent-return mechanism; conformance requires exact build and design evidence.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sl25,SL25>>)
+
+[NOTE]
+====
+*Selected concrete realization (linked to <<req-ssr-binding-iceoryx2-custody-build,custody build>>).*
+Where the build chooses the selected concrete realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>, its evidence establishes the full per-cell transition chain: direct acquisition into one of the `H` setup-reserved fixed typed owner cells holding the whole transferable `+Sample+` and its non-`+Clone+` exact-incarnation typed return lease; in-cell completion strictly by its permanently bound return context `R[c]` under the endpoint's temporal producer capability `P[s]`; releasing `P[s] = FREE` before inerting and the final `Release` decrement of `n`; retaining the armed `+Sample+`, lease and charges in `+FAULT_PENDING+` on any commit-unconfirmed failure; and restoring sample credit once upon `Release`-published `+DONE+` with `Acquire`-ordered `+DONE -> FREE -> RESERVED+` cell reuse.
+
+*Admissible alternative realization proof conditions (linked to <<req-ssr-binding-iceoryx2-custody-build,custody build>>).*
+Where the build chooses an admissible alternative realization instead, its equally complete exact-build and design evidence establishes whole-owner custody, actual successful independently executable return progress requiring no later application call, and every mandatory outcome of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-build-establishes-outcomes,Profile build establishes mandatory budget and return outcomes>>, while keeping whole-owner custody, physical queue publication, producer-capability release, endpoint quiescence (`n = 0`), and the alternative's own equivalent declared actual-completion point and safe-reuse boundary strictly distinct—without imposing the selected protocol's `+DONE+` cell state (matching <<case-sl23,SL23>> and <<case-sl24,SL24>>).
+====
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-view-exact,[req&#126;ssr-binding-iceoryx2-view-exact&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-view-exact]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-view-exact~1",oft-title="On iceoryx2, a view covers exactly the payload's extent",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Receive.*
+On the iceoryx2 binding, a view of a received frame's payload *MUST* cover exactly the payload's extent.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl26,SL26>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-metadata-view-exact,[req&#126;ssr-binding-iceoryx2-metadata-view-exact&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-metadata-view-exact]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-metadata-view-exact~1",oft-title="On iceoryx2, the binding's view of the metadata covers exactly the metadata's extent",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Receive.*
+On the iceoryx2 binding, the binding's view of a received frame's metadata *MUST* cover exactly the metadata's extent.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl27,SL27>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2-slots.adoc#req-binding-iceoryx2-metadata-view[Validated iceoryx2 metadata extent]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-view-lifetime,[req&#126;ssr-binding-iceoryx2-view-lifetime&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-view-lifetime]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-view-lifetime~1",oft-title="On iceoryx2, no view outlives the sample that holds it, and giving the sample back ends every view of it, payload and metadata views alike",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*Receive.*
+On the iceoryx2 binding, a view *MUST NOT* outlive the sample that holds it, and giving the sample back ends every view of it (covering the items listed below):
+
+* <<sec-scope-iceoryx2-sample-view-lifetime-rules,iceoryx2 sample and view lifetime rules>>
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: compile-fail, review (<<case-sl28,SL28>>, <<case-sl22,SL22>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2-slots.adoc#req-binding-iceoryx2-return-access-cutoff[Sample access cutoff before reuse]
+
+=== Token wiping, zeroing and post-transfer immutability
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-frame-wipe,[req&#126;ssr-binding-iceoryx2-frame-wipe&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-frame-wipe]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-frame-wipe~1",oft-title="On iceoryx2, the token of a transmit slot that is not sent is wiped before the transmit slot goes back to iceoryx2",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+When a transmit slot ends without being published, the iceoryx2 binding *MUST* zero the bytes of its token, where the element has recorded them, before it gives the transmit slot back to iceoryx2.
+
+*The token.*
+A frame's token is the token of the message header that its metadata carries, where the message has one.
+
+*A transmit slot that is not sent.*
+A transmit slot ends without being published when it ends while the binding still holds write authority over it, as on an abort or a drop before submission. The binding loses write authority when it hands the frame to iceoryx2 to send; a submitted send that then reports failure is therefore not such an end, and the binding writes nothing into that frame (<<req-ssr-binding-iceoryx2-sent-untouched,Binding writes nothing to frame after send submission>>).
+What the binding zeroes when a payload is shortened, and that it writes nothing into a sent or a received frame, is stated in <<req-ssr-binding-iceoryx2-shortened-zeroed,Binding zeroes relinquished bytes when payload shrinks>>, <<req-ssr-binding-iceoryx2-sent-untouched,Binding writes nothing to frame after send submission>> and <<req-ssr-binding-iceoryx2-received-untouched,Binding writes nothing into any received frame>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-sl29,SL29>>, <<case-sl30,SL30>>)
+
+*Rationale.*
+A transmit slot that is not sent is the binding's alone, so it can clear the token before iceoryx2 reissues that storage.
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-shortened-zeroed,[req&#126;ssr-binding-iceoryx2-shortened-zeroed&#126;2]>>~
+
+[[req-ssr-binding-iceoryx2-shortened-zeroed]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-shortened-zeroed~2",oft-title="On iceoryx2, when the element physically shortens a payload, the binding zeroes the physically surrendered bytes",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A payload that is physically shortened.*
+When the element physically shortens a transmit slot's payload extent from `P_init` to `P_short`, the iceoryx2 binding *MUST* zero the physically surrendered bytes `[payload_offset + P_short, payload_offset + P_init)`.
+(Calling `setPayloadLength(n)` or `clearPayload()` without physical shortening does not transfer `[payload_offset + n, payload_offset + P_phys)` into the binding's complement for pre-publish initialization; at publication handoff, after the element's initialized-extent fact holds over `[payload_offset, payload_offset + P_phys)`, the binding zeroes those post-`payload_len` spare bytes alongside the binding tail so the transmitted wire tail `[payload_offset + n, L)` is all `00`.)
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-sl31,SL31>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-sent-untouched,[req&#126;ssr-binding-iceoryx2-sent-untouched&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-sent-untouched]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-sent-untouched~1",oft-title="On iceoryx2, the binding writes nothing into a frame once it has handed it to iceoryx2 to send",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A frame that is sent.*
+The iceoryx2 binding *MUST NOT* write into a frame once it has handed it to iceoryx2 to send, whether the send succeeds or fails.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sl32,SL32>>)
+
+*Rationale.*
+Once a frame is handed to iceoryx2 its storage is no longer the binding's: receivers may hold it, in memory that iceoryx2 maps read-only for them (source: the code of iceoryx2, release 0.9.3, https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/details/data_segment.rs#L229-L274[`+iceoryx2/src/port/details/data_segment.rs+`, lines 229 to 274], where a receiver opens its view of a publisher's data segment for reading only), and iceoryx2's publisher interface tells the binding nothing when the last of them gives it back: a send reports only how many receivers it reached, and the publisher takes returned samples back internally (source: the code of iceoryx2, release 0.9.3, https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/sample_mut.rs#L306-L338[`+iceoryx2/src/sample_mut.rs+`, lines 306 to 338], where an allocated transmit sample is sent; https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/publisher.rs#L578-L900[`+iceoryx2/src/port/publisher.rs+`, lines 578 to 900], the publisher's interface; https://github.com/eclipse-iceoryx/iceoryx2/blob/6ef7c55176a8487ae7ca53c2e0649d5df9a1b3b4/iceoryx2/src/port/details/sender.rs#L491-L519[`+iceoryx2/src/port/details/sender.rs+`, lines 491 to 519], where returned samples are taken back).
+Writing into it could change what a receiver reads.
+So a sent frame's bytes, its token among them, stay in the service's shared memory, where a process that may open the service can read them, and xref:../../../../../elements/up-rust/assumptions-of-use/transport-access-and-qualified-parts.adoc#aou-seooc-peer-access[only authorized processes reach the transport] is what limits who that is.
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-received-untouched,[req&#126;ssr-binding-iceoryx2-received-untouched&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-received-untouched]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-received-untouched~1",oft-title="On iceoryx2, the binding writes nothing into a received frame",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+*A received frame.*
+The iceoryx2 binding *MUST NOT* write into a received frame.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-sl33,SL33>>)
+
+[[sec-iox2-slot-lifetime-and-extents-verification]]
+=== Verification cases
+
+*Shared fixtures for transmit-slot and receive-view checks:*
+
+* *Fixture SL-Transmit:* Acquire transmit slots across zero-capacity, present, nonzero never-set, and cleared states (including initial absence), comparing writable extent bounds and alignment against the header written by the binding (pairing absent publication with <<sample-layout-metadata.adoc#case-pm3,PM3>>).
+* *Fixture SL-Shorten:* For a protected native Control or Failed response use a fresh absent grant. Reduce physical capacity from `64` to `48` only if supported, otherwise request a fresh `48`-byte grant, possibly larger in physical capacity. Initialize the whole current physical extent and record exactly `48` via `setPayloadLength(48)` with matching metadata before consumption. Never publish a shorter or absent protected response.
+** Independently test physical shortening on an unprotected variable-length route permitting the selected lengths and absence, or in an explicitly identified binding-only fixture. Choose a supported reduction of an absent grant from `P_init` to `P_short` at fixed offset and fixed byte-region length `L`. On separate grants initialize the current extent and record `n = P_short`, a permitted present `n < P_short` and cleared absence via `clearPayload()` with `n = 0`, each with matching metadata. Choose positive reduced capacity where available. If only reduction to zero is supported, test present-empty and cleared absence there and test spare bytes separately on a positive grant. Record unsupported reductions. Check ownership before handoff and the header, received view and zeroed tail after handoff.
+* *Fixture SL-Init:* On an unprotected profile route using a native type with struct padding, test publication timing across metadata/payload/padding initialization (element) and gap/relinquished/tail initialization (binding).
+* *Fixture SL-Receive:* Receive valid samples, compare payload and metadata views against header offsets/lengths, and saturate both single-route retained budget and shared-receiver aggregate `H` across all tenure states. The refused tenure is reached by also feeding physically invalid frames whose refusal returns are held pending, and the `+FAULT_PENDING+` tenure by injecting a prepublication failure into one return.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-sl1]]SL1
+| test
+a|
+* *Stimulus:* Run Fixture SL-Transmit (acquiring transmit slots across zero-capacity, present, nonzero never-set, and cleared states, including initial absence, and inspecting writable slices and written header fields; pair absent publication with <<sample-layout-metadata.adoc#case-pm3,PM3>>).
+* *Expected observation:* While held, writable extents expose the exact union of the assigned metadata extent and the current physical payload extent `[payload_offset, payload_offset + P_phys)` regardless of logical presence or recorded length (zero bytes when `P_phys = 0`), strictly excluding the header, alignment gap, any physically surrendered span, and tail; metadata length is fixed at slot creation; and the binding itself writes the transmit-slot header.
+a|
+* <<req-ssr-binding-iceoryx2-frame-lifetime,Transmit slot exposes only metadata and payload extents>>
+* <<req-ssr-binding-iceoryx2-loan-payload-extent-writable,current writable payload extent>>
+* <<req-ssr-binding-iceoryx2-loan-nothing-else-writable,Binding exposes no extra writable transmit-slot bytes>>
+* <<req-ssr-binding-iceoryx2-layout-fixed-at-loan,Binding fixes metadata length at transmit slot creation>>
+* <<req-ssr-binding-iceoryx2-header-written,Binding writes each transmit slot header itself>>
+
+| [[case-sl2]]SL2
+| review
+a|
+* *Artifact:* Every transmit-slot and extent-granting function plus runtime resource-lifecycle paths in the iceoryx2 binding.
+* *Accept when:* While held, writable extents cover strictly the assigned metadata extent and current physical payload extent `[payload_offset, payload_offset + P_phys)` (zero payload bytes when `P_phys = 0`, excluding header, gap, surrendered span, and tail), every extent terminates cleanly on publish or slot end, and no service, port, or node is released in runtime mode.
+a|
+* <<req-ssr-binding-iceoryx2-frame-lifetime,Transmit slot exposes only metadata and payload extents>>
+* <<req-ssr-binding-iceoryx2-loan-payload-extent-writable,current writable payload extent>>
+* <<req-ssr-binding-iceoryx2-loan-nothing-else-writable,Binding exposes no extra writable transmit-slot bytes>>
+
+| [[case-sl3]]SL3
+| test
+a|
+* *Stimulus:* Run Fixture SL-Transmit across payloadful frames (both non-empty and present empty payloads) and payloadless frames, inspecting the written header and any exposed writable payload view.
+* *Expected observation:* For every frame with a present payload (including a present empty payload), payload offset is fixed at transmit-slot creation and matches the header's payload offset. For a payloadless frame, the written header carries the fixed payload offset and no writable payload view is exposed.
+a|
+* <<req-ssr-binding-iceoryx2-payload-offset-fixed-at-loan,Binding fixes payload offset at transmit slot creation>>
+
+| [[case-sl4]]SL4
+| test
+a|
+* *Stimulus:* Run Fixture SL-Transmit and Fixture SL-Shorten across five cases, measuring physical payload extent `P_phys` (`writable_region.len()`), logical recorded length `n` (header `payload_len`), byte-region length `L`, initialization ownership, and published wire tail separately:
+** (a) full-capacity present payload (e.g., `P_init = 64`, `setPayloadLength(64)`) and, separately, present empty payload on a route permitting it (`P_init = 0`, `setPayloadLength(0)`);
+** (b) the protected header control and the separate supported reductions in Fixture SL-Shorten, using only its unprotected or binding-only fixture for shorter lengths and absence;
+** (c) logical shortening on a separate grant supporting that length and capacity without physical shrink (`setPayloadLength(48)` on a `64`-byte physical extent);
+** (d) `clearPayload()` before the first consuming operation on the unprotected absence-permitting grant on a `64`-byte physical extent without physical shrink (after writing non-zero bytes into the `64`-byte extent);
+** (e) payloadless slot (`P_init = 0`).
+* *Expected observation:*
+** In (a), initial physical payload extent `P_init` is set at slot creation (`writable_region.len() == P_init`), `L` and payload offset stay fixed, and header `payload_len == P_init`.
+** In (b), physical shortening narrows `writable_region.len()` from `P_init` to the supported `P_short`, moves surrendered bytes `[payload_offset + P_short, payload_offset + P_init)` into the binding's complement where the binding zeroes them alongside the original tail, keeps element initialization responsibility through `payload_offset + P_short`, writes the final recorded logical length `n` into the header (not automatically `P_short`, so header and received view length equal `n` — `48` for a protected header, the selected present length in the independent fixture, or no view for cleared absence), zeroes the wire tail `[payload_offset + n, L)` after publication handoff, and leaves `L` and payload offset unchanged.
+** In (c), `writable_region.len()` stays `64` (not shrunk), header writes logical `payload_len = 48`, trailing spare bytes `[payload_offset + 48, payload_offset + 64)` remain element-owned for pre-publish initialization under `common.adoc`, and at publication handoff the binding zeroes `[payload_offset + 48, L)` into the transmitted wire tail while leaving `L` and payload offset unchanged.
+** In (d), `writable_region.len()` stays `64`, metadata marks the payload absent, header writes `payload_len = 0`, all `64` bytes remain element-owned for pre-publish initialization, and at publication handoff the binding zeroes `[payload_offset, L)` so zero stale bytes appear in the transmitted wire tail while `L` stays unchanged.
+** In (e), header `payload_len` is `0` and no writable payload view is exposed.
+a|
+* <<req-ssr-binding-iceoryx2-payload-length-fixed-at-loan,Binding sets initial payload extent at slot creation>>
+* <<req-ssr-binding-iceoryx2-new-length-written,header records logical length>>
+
+| [[case-sl6]]SL6
+| review
+a|
+* *Artifact:* The binding's transmit-slot handle type and storage backing.
+* *Accept when:* Neither metadata nor payload extent addresses can move while the transmit slot is held.
+a|
+* <<req-ssr-binding-iceoryx2-extents-stable,Held transmit slot extents never move>>
+
+| [[case-sl7]]SL7
+| review
+a|
+* *Artifact:* The binding's transmit-slot handle type and write/resize methods.
+* *Accept when:* Neither metadata nor payload extents can grow while the transmit slot is held.
+a|
+* <<req-ssr-binding-iceoryx2-extents-not-grown,Held transmit slot extents never grow>>
+
+| [[case-sl8]]SL8
+| review
+a|
+* *Artifact:* The binding's transmit-slot handle type and metadata methods.
+* *Accept when:* The metadata extent cannot shrink while the transmit slot is held.
+a|
+* <<req-ssr-binding-iceoryx2-metadata-extent-not-shrunk,Held transmit slot metadata extent never shrinks>>
+
+| [[case-sl9]]SL9
+| test
+a|
+* *Stimulus:* Where shortenable transmit slots are supported, run the independent unprotected or binding-only reductions of Fixture SL-Shorten (shorter present lengths only where supported) (requesting a supported physical reduction on an absent slot from `P_init` to `P_short`, initializing the current extent through `payload_offset + P_short`, and recording `n = P_short` via `setPayloadLength` before consumption, plus separately exercising a permitted `n < P_short` and a cleared absent state `n = 0` at `P_short`, and verifying no non-element path can shrink payload); where shortening is not supported, verify by inspection that no path can shrink a transmit slot's payload extent and record shortening as unsupported.
+* *Expected observation:* Where supported, payload shrinks solely through element shortening, surrendered bytes `[payload_offset + P_short, payload_offset + P_init)` are zeroed by the binding, element initialization covers through `payload_offset + P_short`, the binding writes the final recorded logical length `n` into the header (not automatically `P_short`, so header and received view length equal `n` or absent when cleared), wire zeroes cover `[payload_offset + n, L)` after handoff, payload offset and full `L` stay unchanged, and all `L` bytes are initialized before publish. Where unsupported, payload extent never shrinks.
+a|
+* <<req-ssr-binding-iceoryx2-payload-shrink,Transmit slot payload shrinks only when element shortens>>
+* <<req-ssr-binding-iceoryx2-new-length-written,header records logical length>>
+
+| [[case-sl10]]SL10
+| test
+a|
+* *Stimulus:* Submit a metadata record whose extent does not match the transmit slot's exact metadata extent.
+* *Expected observation:* The binding rejects the metadata record and refuses publication of the transmit slot.
+a|
+* <<req-ssr-binding-iceoryx2-metadata-record-exact,Metadata record accepted only when matching exact extent>>
+
+| [[case-sl11]]SL11
+| test
+a|
+* *Stimulus:* Submit three exact-extent metadata records: (a) a record whose recorded token lies outside the transmit slot's metadata extent; (b) a record whose recorded token lies strictly inside the metadata extent; (c) a record for a token-free frame carrying no token.
+* *Expected observation:* Case (a) is rejected and publication is refused; both case (b) and the token-free case (c) are accepted.
+a|
+* <<req-ssr-binding-iceoryx2-metadata-record-token-inside,Metadata record keeps any token inside metadata extent>>
+
+| [[case-sl12]]SL12
+| test
+a|
+* *Stimulus:* Attempt to publish a transmit slot issued on route `A` through route `B`.
+* *Expected observation:* Publication on the foreign route is refused.
+a|
+* <<req-ssr-binding-iceoryx2-publish-own-route,Transmit slot published only on issued route>>
+
+| [[case-sl13]]SL13
+| test
+a|
+* *Stimulus:* Attempt to publish a transmit slot before its metadata has been recorded.
+* *Expected observation:* Publication is refused.
+a|
+* <<req-ssr-binding-iceoryx2-publish-when-initialized,Transmit slot published only after metadata record>>
+
+| [[case-sl14]]SL14
+| test
+a|
+* *Stimulus:* Run Fixture SL-Init (native type with struct padding on an unprotected profile route).
+* *Expected observation:* Publication is refused until the element has initialized both metadata and payload extents, including padding bytes.
+a|
+* <<req-ssr-binding-iceoryx2-publish-when-element-extents-initialized,Transmit slot published after element initializes frame extents>>
+
+| [[case-sl15]]SL15
+| test
+a|
+* *Stimulus:* Run Fixture SL-Init.
+* *Expected observation:* Publication proceeds only after the binding has initialized the gap, any relinquished bytes, and the tail bytes.
+a|
+* <<req-ssr-binding-iceoryx2-publish-when-complement-initialized,Transmit slot published after binding initializes remaining bytes>>
+
+| [[case-sl16]]SL16
+| test
+a|
+* *Stimulus:* Run Fixture SL-Init and inspect the initialized-extent slice handed to iceoryx2 at publication.
+* *Expected observation:* The required-initialized extent covers all `L` elements of the transmit slot.
+a|
+* <<req-ssr-binding-iceoryx2-required-extent-all,Transmit slot required-initialized extent covers all L bytes>>
+
+| [[case-sl17]]SL17
+| review
+a|
+* *Artifact:* The binding's publish path and iceoryx2 `0.9.3` transmit-slot initialization contract for the profile's service type.
+* *Accept when:* The binding declares and enforces full initialization of all `L` elements before calling iceoryx2 publish.
+a|
+* <<req-ssr-binding-iceoryx2-required-extent-all,Transmit slot required-initialized extent covers all L bytes>>
+
+| [[case-sl18]]SL18
+| test
+a|
+* *Stimulus:* Where shortenable transmit slots are supported, run the independent unprotected or binding-only reductions of Fixture SL-Shorten (shorter present lengths only where supported) (writing the recorded logical length `n` — for `n = P_short`, a permitted `n < P_short`, and cleared `n = 0` — into the header) and inspect the publish-time initialized extent; otherwise verify by inspection that header payload length never reduces `L`.
+* *Expected observation:* Writing recorded header length `n` leaves required-initialized extent `L` and payload offset unchanged.
+a|
+* <<req-ssr-binding-iceoryx2-required-extent-not-shortened-header,Shorter header payload length never shortens L>>
+
+| [[case-sl20]]SL20
+| review
+a|
+* *Artifact:* The binding's receive path and initialized-extent declaration.
+* *Accept when:* The declared delivered-initialized extent on receive covers all `L` elements of the received sample.
+a|
+* <<req-ssr-binding-iceoryx2-delivered-extent-all,Received sample's initialized extent covers all L bytes>>
+
+| [[case-sl21]]SL21
+| review
+a|
+* *Artifact:* The binding's receive-path contract documentation and iceoryx2 `0.9.3` receive contract for the profile's service type.
+* *Accept when:* The delivered-initialized extent rests directly on iceoryx2's receive contract for the profile's service type.
+a|
+* <<req-ssr-binding-iceoryx2-delivered-extent-basis,Delivered-initialized extent rests on iceoryx2 receive contract>>
+
+| [[case-sl22]]SL22
+| review
+a|
+* *Artifact:* The binding's received-sample wrapper, view-borrowing methods, and drop/return lifecycle.
+* *Accept when:* The received sample stays retained throughout the frame lease's lifetime, and returning the sample ends every payload and metadata view derived from it.
+a|
+* <<req-ssr-binding-iceoryx2-sample-kept,Binding retains received sample while frame lease lasts>>
+* <<req-ssr-binding-iceoryx2-view-lifetime,Sample return ends all payload and metadata views>>
+
+| [[case-sl23]]SL23
+| test
+a|
+* *Stimulus:* Run Fixture SL-Receive until a route reaches its full route-specific retained budget `B_route` across active, refused, held, forgotten, pending, in-service, and `+FAULT_PENDING+` tenures. `B_route` is the retained budget of this one route, which may be less than the shared receiver budget `H`; it is a different quantity from the sizing variable `B >= H` of <<setup-envelope.adoc#req-ssr-binding-iceoryx2-completion-queue-bound,independent-return completion-queue capacity Kc at least N>>.
+* *Completion point:* In the selected per-cell realization, pause traffic authority `T` after a return context `Release`-publishes `+DONE+` and before `T` observes it. For an admissible alternative realization, use the actual-completion point that its evidence declares in the same way.
+* *Expected observation:* No further sample is taken from iceoryx2 for that route while its budget is full.
+* *Expected observation, selected per-cell realization:* The route's charge for the returned sample ends exactly once, at the `Release` store of `+DONE+`, and not again when `T` observes it. Checked separately: `T` observes `+DONE+` with `Acquire` before it moves the cell to `+FREE+` and makes a new reservation, and the next sample is taken only after that reservation.
+* *Expected observation, admissible alternative realization:* The route's charge for the returned sample ends exactly once, at the actual-completion point that the alternative's evidence declares, and not again later. Checked separately: the next sample is taken only after the alternative's declared safe-reuse barrier for the returned storage has been passed.
+a|
+* <<req-ssr-binding-iceoryx2-sample-charged,Received sample charged against route retained budget>>
+
+| [[case-sl24]]SL24
+| test
+a|
+* *Stimulus:* Run Fixture SL-Receive across routes sharing a subscriber receiver until the receiver's aggregate budget `H` is fully charged: in the selected per-cell realization, until all `H` typed owner cells are occupied; for an admissible alternative realization, until its equivalent `H` aggregate charges are held.
+* *Completion point:* As in <<case-sl23,SL23>>: pause `T` between the `Release` publication of `+DONE+` and its observation (or use an alternative realization's declared actual-completion point).
+* *Expected observation:* No further sample is taken from iceoryx2 on that receiver while the aggregate budget `H` is fully charged.
+* *Expected observation, selected per-cell realization:* The aggregate charge for the returned sample ends exactly once, at the `Release` store of `+DONE+`; separately, `T` observes `+DONE+` with `Acquire` before it moves the cell to `+FREE+` and makes a new reservation, and the next sample is taken only after that reservation.
+* *Expected observation, admissible alternative realization:* The aggregate charge for the returned sample ends exactly once, at the actual-completion point that the alternative's evidence declares; separately, the next sample is taken only after the alternative's declared safe-reuse barrier for the returned storage has been passed.
+a|
+* <<req-ssr-binding-iceoryx2-sample-charged-aggregate,Received sample charged against receiver aggregate budget>>
+
+| [[case-sl25]]SL25
+| review
+a|
+* *Artifact:* The binding's exact build, compatible sender/receiver, and design evidence package for whole-owner custody and actual successful independent sample return.
+* *Accept when:* Neither path relies on a non-qualifying mechanism, and for the exact compatible sender/receiver build premises the evidence closes every mandatory outcome of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-build-establishes-outcomes,Profile build establishes mandatory budget and return outcomes>> through either: (1) the selected realization of <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>> with its full per-cell chain (whole transferable `+Sample+`, non-`+Clone+` typed `+ReturnLease+`, `H` cells + `R[c]` contexts, temporal `P[s]` released before inerting and final `Release` `n` decrement, `+FAULT_PENDING+` retention, and `+DONE -> FREE -> RESERVED+` reuse); or (2) an equally complete admissible alternative establishing whole-owner custody, actual successful independently executable return progress, and its own equivalent declared actual-completion point and safe-reuse boundary—keeping whole-owner custody, physical queue publication, producer-capability release, endpoint quiescence (`n = 0`), actual completion, and safe reuse strictly distinct—without imposing the selected realization's `+DONE+` cell state.
+a|
+* <<req-ssr-binding-iceoryx2-custody-build,Profile build establishes whole-owner custody and return>>
+
+| [[case-sl26]]SL26
+| test
+a|
+* *Stimulus:* Run Fixture SL-Receive and compare the exposed payload view's start address and length against the validated header.
+* *Expected observation:* The payload view covers the exact payload extent specified by the header.
+a|
+* <<req-ssr-binding-iceoryx2-view-exact,Payload view covers exact payload extent>>
+
+| [[case-sl27]]SL27
+| test
+a|
+* *Stimulus:* Run Fixture SL-Receive and compare the exposed metadata view's start address and length against the validated header.
+* *Expected observation:* The metadata view covers the exact metadata extent specified by the header.
+a|
+* <<req-ssr-binding-iceoryx2-metadata-view-exact,Binding metadata view covers exact metadata extent>>
+
+| [[case-sl28]]SL28
+| compile-fail
+a|
+* *Stimulus:* Compile three Rust tests: a compiling control that borrows a payload view and a metadata view from a received frame and reads both before the frame is returned; a negative payload test that returns the frame and then reads the borrowed payload view; and a negative metadata test that does the same with the metadata view.
+* *Expected observation:* The control compiles. Each negative test fails to compile, and its diagnostic is the borrow-checker error for using the view after the frame was moved or dropped (not an unrelated error). The general claim that sample return ends every view rests on the wrapper and lifecycle review of <<case-sl22,SL22>>; these tests show the two concrete view kinds.
+a|
+* <<req-ssr-binding-iceoryx2-view-lifetime,Sample return ends all payload and metadata views>>
+
+| [[case-sl29]]SL29
+| test
+a|
+* *Stimulus:* Seed non-zero sentinel bytes for a token inside a transmit slot's metadata extent, have the element record that token's byte range with the binding, and drop or abort the transmit slot without publishing; inspect the underlying slot memory at the return boundary immediately before storage is returned to iceoryx2.
+* *Expected observation:* Every recorded token byte is overwritten with `0x00` before storage is handed back to iceoryx2 (not merely before later reissue); <<case-sl30,SL30>> separately verifies the submitted-send failure control where write authority is already lost.
+a|
+* <<req-ssr-binding-iceoryx2-frame-wipe,Unsent transmit slot token wiped before return>>
+
+| [[case-sl30]]SL30
+| review
+a|
+* *Artifact:* Every drop, abort, and early-exit path on the binding's transmit-slot type.
+* *Accept when:* Every exit path on which the binding still holds write authority (abort, drop, or early exit before submission) wipes the recorded metadata token bytes to `0x00` before returning storage to iceoryx2, and no path wipes or otherwise writes into a frame after submission, including a submitted send that reports failure.
+a|
+* <<req-ssr-binding-iceoryx2-frame-wipe,Unsent transmit slot token wiped before return>>
+
+| [[case-sl31]]SL31
+| test
+a|
+* *Stimulus:* Where shortenable transmit slots are supported, run the independent unprotected or binding-only reductions of Fixture SL-Shorten (shorter present lengths only where supported) after filling the initial transmit slot payload extent with non-zero sentinel bytes (exercising both `n = P_short` and a permitted `n < P_short` and cleared `n = 0` at `P_short`), and inspect, in the test fixture, the raw initialized byte region of the received frame across `[payload_offset + P_short, payload_offset + P_init)` and `[payload_offset + n, L)` (the payload view itself exposes only the recorded logical payload). Where shortening is not supported, verify by inspection and record it as unsupported, as in <<case-sl9,SL9>>.
+* *Expected observation:* Where supported, every physically surrendered byte `[payload_offset + P_short, payload_offset + P_init)` and every wire-tail byte `[payload_offset + n, L)` after publication handoff is `0x00` in the raw byte region of the published frame, payload offset and `L` stay unchanged, and the received payload view length equals the recorded logical length `n` (not automatically `P_short`, and absent when cleared).
+a|
+* <<req-ssr-binding-iceoryx2-shortened-zeroed,Binding zeroes relinquished bytes when payload shrinks>>
+
+| [[case-sl32]]SL32
+| review
+a|
+* *Artifact:* The binding's publish submission path and post-send handle ownership.
+* *Accept when:* Submitting a frame consumes or seals transmit-slot write authority so no binding path can write into the frame after handing it to iceoryx2, whether the send then succeeds or reports failure; contrast: an abort while the binding still owns the slot keeps write authority and takes the token-wipe path of <<case-sl30,SL30>>.
+a|
+* <<req-ssr-binding-iceoryx2-sent-untouched,Binding writes nothing to frame after send submission>>
+
+| [[case-sl33]]SL33
+| review
+a|
+* *Artifact:* The binding's receive, inspection, and return paths.
+* *Accept when:* Received sample storage is accessed read-only everywhere; no binding path writes into any received frame.
+a|
+* <<req-ssr-binding-iceoryx2-received-untouched,Binding writes nothing into any received frame>>
+
+| [[case-slx1]]SLX1
+| test
+a|
+* *Stimulus:* Create transmit slots of `L` elements across distinct route payload alignments and inspect both alignment and writable extents.
+* *Expected observation:* Each slot's alignment is fixed from creation, and a shorter writable payload extent never shortens required-initialized extent `L`.
+a|
+* <<req-ssr-binding-iceoryx2-alignment-fixed-at-loan,Binding fixes alignment when creating transmit slot>>
+* <<req-ssr-binding-iceoryx2-required-extent-not-shortened-write-extent,Shorter writable payload extent never shortens L>>
+|===
+
+== Shared requirement scopes
+
+Each scope table below lists exactly the requirements a rule refers to as a group; each member retains its own actor and conditions.
+These scope tables group the fixed-order frame-check requirements (<<sec-scope-ssr-iceoryx2-frame-checks,iceoryx2 receive frame and mapped-alignment checks>>), local connection and view retirement rules (<<sec-scope-iceoryx2-local-connection-retirement,iceoryx2 local connection and view retirement>>), and held-frame and drop lifetime rules (<<sec-scope-iceoryx2-sample-view-lifetime-rules,iceoryx2 sample and view lifetime rules>>); the non-exhaustive sample-return, expired-buffer, and evidence-before-claim entry points whose evidence traverses each entry point's companion links are listed directly in <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-build-establishes-outcomes,mandatory budget and return outcomes>>.
+
+[[sec-scope-ssr-iceoryx2-frame-checks]]
+=== iceoryx2 binding receive frame and mapped-alignment check requirements
+
+The iceoryx2 binding receive frame and mapped-alignment check scope covers the fixed check order, first-failure refusal, and physical checks 1 through 7 in xref:sample-layout-checks.adoc[sample layout physical checks].
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Check ordering and first-failure refusal
+| <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-frame-checks,Received sample checked in fixed check order>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-frame-checks-first-failure,Received sample refused at first failed check>>.
+
+| Checks 1–3 (version, reserved bytes, addressability)
+| <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-version,Check 1 refuses header version other than 00>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-reserved,Check 2 refuses non-zero reserved header byte>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-addressable,Check 3 refuses header numbers exceeding addressable size>>.
+
+| Checks 4–5 (header alignment and payload offset)
+| <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-alignment-zero,Check 4 refuses zero header alignment>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-alignment-pow2,Check 4 refuses non-power-of-two header alignment>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-alignment-min,Check 4 refuses alignment below route payload alignment>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-payload-offset,Check 5 refuses payload overlapping metadata end>>.
+
+| Check 6 (limits, largest frame, overflow, and byte-region end)
+| <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-metadata-limit,Check 6 refuses metadata exceeding route limit>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-payload-limit,Check 6 refuses payload exceeding route limit>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-region-largest,Check 6 refuses byte region exceeding largest frame>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-payload-overflow,Check 6 refuses overflowing payload offset and length>>; <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-payload-end,Check 6 refuses payload extending past byte region>>.
+
+| Check 7 (mapped payload alignment)
+| <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-check-mapped-alignment,Check 7 refuses misaligned payload starting byte>>.
+|===
+
+[[sec-scope-iceoryx2-local-connection-retirement]]
+=== [[sec-csm-iox2-local-connection-retirement]]iceoryx2 local connection and view retirement
+
+These members govern retired-connection capacity (`E >= 2H`), full-occupancy reclamation ordering, dormant-connection and separate-ledger framing, `DONE`-gated cell reuse, active-to-`RETIRED_OPEN` transfer by `T`, zero-count slot sealing, `D[s]` destruction and `T` acknowledgement sequencing, `S` charging, no-implicit-destruction/reuse bans, and runtime Class 2 retirement permissions.
+Exact sample-return and safe-retirement charge endings (<<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-sample-return-ends-charge-once,sample return ends charge once>> and <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-safe-retire-ends-conn-charge-once,safe retirement ends charge once>>) are reached *indirectly* through <<queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-charges,dormant retired connection>>; dropped-connection event rules are reached indirectly through <<cell-reuse-and-teardown.adoc#req-ssr-binding-iceoryx2-slot-retire-drop-event-duties,RETIRED_OPEN drop-event duties>> via xref:reclamation-pressure.adoc#sec-iox2-rp-drop-events[dropped-data-connection event reporting]; incarnation-membership invariants live in xref:receive-budgets-and-reclamation.adoc[receive budgets and reclamation] and xref:profile-identity.adoc#sec-scope-iceoryx2-profile-requirement-members[profile requirement members]; and the excluded per-cell ordering companions from xref:cell-reuse-and-teardown.adoc[cell reuse and teardown] remain direct members of xref:queued-drainage-and-ledgers.adoc#sec-scope-iceoryx2-per-cell-protocol-rules[per-cell protocol rules].
+
+The iceoryx2 local connection and view retirement scope spans the retirement capacity, ledger separation, teardown sequencing, and Class 2 runtime retention rules below.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Receive budgets and reclamation
+| All requirements in xref:receive-budgets-and-reclamation.adoc[receive budgets and reclamation], excluding xref:receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-aggregate-budget[aggregate receiver budget] through xref:receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-report-state-reserved[report state reserved].
+
+| Queued drainage and ledgers
+| In xref:queued-drainage-and-ledgers.adoc[queued drainage and ledgers]: xref:queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-charges[charged dormancy permitted], and xref:queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-separate-ledgers[separate H/n/S ledgers] through xref:queued-drainage-and-ledgers.adoc#req-ssr-binding-iceoryx2-retire-no-fabricate-credit[retire no H credit].
+
+| Cell reuse and teardown
+| All requirements in xref:cell-reuse-and-teardown.adoc[cell reuse and teardown], excluding xref:cell-reuse-and-teardown.adoc#req-ssr-binding-iceoryx2-reclaim-no-second-h-credit[no second H credit], xref:cell-reuse-and-teardown.adoc#req-ssr-binding-iceoryx2-t-done-observe-acquire-order[T observes DONE with Acquire], xref:cell-reuse-and-teardown.adoc#req-ssr-binding-iceoryx2-free-done-uncharged-h[FREE and DONE uncharged], xref:cell-reuse-and-teardown.adoc#req-ssr-binding-iceoryx2-t-seal-uses-acquire-rmw[T seals with Acquire RMW], xref:cell-reuse-and-teardown.adoc#req-ssr-binding-iceoryx2-ds-destruction-complete-after-final-access[D_s complete after final access] through xref:cell-reuse-and-teardown.adoc#req-ssr-binding-iceoryx2-ds-destruction-complete-release-order[D_s complete Release order], and xref:cell-reuse-and-teardown.adoc#req-ssr-binding-iceoryx2-t-ack-reset-acquire-order[T observes D_s ack Acquire].
+
+| Runtime retention
+| In xref:../../runtime/runtime-retention.adoc[runtime retention]: xref:../../runtime/runtime-retention.adoc#req-ssr-binding-infrastructure-kept[infrastructure allocated for life] through xref:../../runtime/runtime-retention.adoc#req-ssr-binding-local-connection-retirement-permitted[Class 2 local connection retirement], and xref:../../runtime/runtime-retention.adoc#req-ssr-binding-local-connection-release-permitted[Class 2 retired connection release].
+|===
+
+[[sec-scope-iceoryx2-sample-view-lifetime-rules]]
+=== [[sec-csm-iox2-sample-view-lifetime]]iceoryx2 sample and view lifetime rules
+
+This scope groups held-frame storage liveness and mapping, lease-release return, non-blocking drop and deferred-return transfer, retained backing and infrastructure, Class 2 middleware permits, and drop-panic exclusions.
+Transmit-slot and initialized-extent rules belong to xref:profile-identity.adoc#sec-scope-iceoryx2-profile-requirement-members[profile requirement members].
+
+The iceoryx2 sample and view lifetime rules cover held-frame liveness, lease-release return, non-blocking drop, deferred-return transfer and backing, Class 2 middleware permits, and drop-panic exclusions across the chapters below.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Zero-Copy transport binding
+| In xref:../../../../../../up-l1/bindings/zerocopy.adoc[Zero-Copy transport binding]: xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-live[held frame storage live] through xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-one-address[held frame single address], and xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-drop-returns[lease release returns frame] through xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-drop-return-channel[return via handler channel].
+
+| Binding frame drop
+| All requirements in xref:../lifecycle/frame-drop.adoc[binding frame drop], excluding xref:../lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-wait-domain-permitted[waiting-route release domain permitted] through xref:../lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-no-other-wait[drop release no other wait].
+
+| Deferred-return transfer
+| All requirements in xref:../lifecycle/deferred-return-transfer.adoc[deferred-return transfer].
+
+| Deferred-return native backing
+| All requirements in xref:../lifecycle/deferred-return-native-and-backing.adoc[deferred-return native backing].
+
+| Deferred-return middleware permits
+| All requirements in xref:../lifecycle/deferred-return-middleware-permits.adoc[deferred-return middleware permits].
+
+| Binding drop bounds and retirement
+| In xref:../lifecycle/drop-panics-bounds-and-retirement.adoc[binding drop bounds and retirement]: xref:../lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-drop-no-panic[no panic on frame drop].
+|===

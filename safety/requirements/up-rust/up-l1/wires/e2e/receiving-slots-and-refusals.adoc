@@ -1,0 +1,441 @@
+= Receiving slots, try-lock concurrency, and route-context boundary
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Because E2E receiving judgment state is wider than a single atomic word, for stateful non-response reception (topics, notifications, and RPC request routes) the E2E wire keeps exactly one fixed-size slot per declared data ID inside caller-provided storage and updates its judgment fields strictly behind a non-blocking try-lock.
+Each slot separates its lock-protected judgment fields from independently atomic per-sender diagnostic figures in the same storage: arriving frames that find a slot held fail immediately as `contended` without waiting for the slot lock or corrupting judgment state, completing the atomic `contended` increment directly on the losing decode path before returning so any lock-free figure read ordered after that return observes it without depending on the lock holder releasing the slot.
+Before any slot is selected or locked, the wire refuses a corrupt frame, an undeclared data ID or an identity mismatch, so those refusals touch no slot lock (<<case-rs11,RS11>>).
+The E2E wire accepts no route context beyond the expected data ID (evaluating judgments strictly from its closed input set—including the outer `commstatus` passed alongside a client response for status comparison—and evaluating native shape selection from composition constants plus frame bytes), while RPC clients maintain zero receiving slots because responses validate directly against call tags.
+
+Part of xref:README.adoc[E2E wire safety requirements].
+
+== End-to-end protection wire
+
+[[sec-e2e-receiver-state]]
+=== Receiving slots, locking and route-context boundary
+
+Each declared sender's slot on a stateful non-response route holds two distinct concurrency regions in the same caller-provided fixed-size storage: lock-protected judgment fields (reference incarnation, 64-counter window, resynchronization run, and—for an increasing sender—its newest adopted incarnation and up to one retired incarnation) mutated only under the slot's try-lock, and independently atomic per-sender diagnostic figures readable without the lock and atomically incremented by a contending thread on try-lock failure.
+RPC clients keep zero receiving slots and carry no per-sender window/replay figures, checking each response against its call tag instead.
+
+[NOTE]
+====
+*Ordinary deployment assumption vs. try-lock containment.*
+Under normal integration, xref:../../../../../elements/up-rust/assumptions-of-use/e2e-threading-residuals-and-counters.adoc#aou-seooc-e2e-one-decoding-thread[at most one decoding thread per E2E route] runs at a time.
+The per-slot try-lock does not turn concurrent multi-thread decoding into a supported deployment pattern; it is the containment boundary that prevents torn or corrupted judgment state and avoids blocking if an integration violates that single-decoder assumption.
+====
+
+.Receiving-slot storage, concurrency, and input-boundary rules
+[cols="2,4,3",options="header"]
+|===
+| Aspect | Required E2E wire behavior | Governing rules
+
+| Fixed-size per-ID slots (stateful non-response routes)
+| Keeps exactly one fixed-size receiving slot per declared data ID in caller-provided storage for stateful non-response reception (topics, notifications, RPC requests), holding lock-protected judgment state and independently atomic diagnostic figures.
+| <<req-ssr-e2e-receiver-state,State per declared ID>>; <<req-ssr-e2e-receiver-one-slot,at most one slot>>; <<req-ssr-e2e-receiver-slot-fixed-size,fixed size>>; <<req-ssr-e2e-receiver-slot-caller-storage,caller-provided storage>>; <<req-ssr-e2e-receiver-slot-holds-state,holds judgment state>>; <<req-ssr-e2e-receiver-slot-holds-figures,holds sender figures>>
+
+| Non-blocking try-lock updates and atomic contention counting
+| Mutates lock-protected judgment fields strictly under the slot's try-lock so concurrent decodes never corrupt state; frames finding a held slot never wait, return `contended`, and atomically increment the slot's `contended` figure directly without taking the lock.
+| <<req-ssr-e2e-slot-under-lock,Mutates only under try-lock>>; <<req-ssr-e2e-slot-not-corrupted,no corruption>>; <<req-ssr-e2e-contended-refused,refused as contended>>; <<req-ssr-e2e-contended-counted,counted as contended>>; <<req-ssr-e2e-contended-not-waited,never waits>>
+
+| Closed input set and RPC client slotlessness
+| Takes no route context beyond the expected data ID, judges strictly from acquired frame payload bytes, declared payload length `P`, expected data ID, its own state, composition constants, and (for client responses) the call tag and outer `commstatus`; evaluates native shape selection from composition constants plus frame bytes (`P` and, when `P = E = H` on responses, `(result, status)`); keeps zero receiving slots for RPC clients.
+| <<req-ssr-e2e-no-route-context,No route context beyond ID>>; <<req-ssr-e2e-judges-closed-input-set,closed input set>>; <<req-ssr-e2e-constants-selector,composition constants>>; <<req-ssr-e2e-client-no-slot,RPC client has no slot>>; <<req-ssr-e2e-client-checks-response-tag,checks response tags>>
+|===
+
+[NOTE]
+====
+*Native shape-selector symbols (`P`, `H`, `I`, `E`) and equal-extent disambiguation.*
+In the table above and throughout the native protection composition (defined in full by <<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>> and <<protected-native-responses.adoc#sec-e2e-native-response-shapes,Protected-native response shapes>>):
+
+* `P` is the payload length carried in the frame's physical header.
+* `H` is the E2E header extent: `32` bytes on Publish and Notification (topic) routes and `48` bytes on RPC request and response routes (on an RPC route, octets `[40,48)` hold the stored CRC, so an RPC frame with `P = 40` fails outer-extent admission).
+* `N` is the size of the route's inner value type and `A` its alignment.
+* `I` is the inner payload offset within a Value frame (`H` rounded up to a multiple of `A`).
+* `E` is the outer extent of a protected-native Value frame (`E = I + N`, so `E >= H`).
+
+On an RPC response route whose inner value type has zero size (`N = 0`) and whose alignment `A` divides `48` (so `I = H`), the Value outer extent equals the header-only extent (`P = E = H = 48`), so length alone does not distinguish a Value response from a header-only response.
+Topic and request routes have no header-only shape and always take the Value branch, so this disambiguation never arises on them.
+In the equal-extent response case the wire reads the frame's `(result, status)` header fields to select the branch: a zero-sized Value response (<<protected-native-responses.adoc#case-nr2,NR2>>) carries `(0, 0)` and takes the Value branch, whereas a header-only Control response (<<protected-native-responses.adoc#case-nr4,NR4>>) or Failed response (<<protected-native-responses.adoc#case-nr6,NR6>>) carries its non-`(0, 0)` pair and takes the header-only branch.
+====
+
+=== Per-ID receiving slots (stateful non-response reception)
+
+[.rule-id]
+~<<req-ssr-e2e-receiver-state,[req&#126;ssr-e2e-receiver-state&#126;1]>>~
+
+[[req-ssr-e2e-receiver-state]]
+[.specitem,oft-sid="req~ssr-e2e-receiver-state~1",oft-title="The E2E wire keeps its receiving state in a slot for each declared data ID",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*One slot per data ID.*
+For stateful non-response reception (topics, notifications, and RPC request routes), the E2E wire *MUST* keep its receiving state in a slot for each declared data ID (zero receiving slots are kept for RPC clients under <<req-ssr-e2e-client-no-slot,E2E RPC client maintains no receiving slot>>, which validate responses against call tags without per-sender sliding-window or replay figures).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: review, heap-window (<<case-rs1,RS1>>, <<case-rs2,RS2>>)
+
+*Rationale.*
+Receiver judgment state is larger than a single atomic word.
+So it requires exclusive updates while its published figures remain in separate atomics readable without waiting for the state lock.
+
+[.rule-id]
+~<<req-ssr-e2e-receiver-one-slot,[req&#126;ssr-e2e-receiver-one-slot&#126;1]>>~
+
+[[req-ssr-e2e-receiver-one-slot]]
+[.specitem,oft-sid="req~ssr-e2e-receiver-one-slot~1",oft-title="The E2E wire keeps no more than one receiving slot for each declared data ID",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*One slot per data ID.*
+For stateful non-response reception, the E2E wire *MUST* keep its receiving state in no more than one slot for each declared data ID (together with <<req-ssr-e2e-receiver-state,E2E wire stores receiving state per declared ID>>, exactly one slot per declared data ID).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: review (<<case-rs1,RS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-receiver-slot-fixed-size,[req&#126;ssr-e2e-receiver-slot-fixed-size&#126;1]>>~
+
+[[req-ssr-e2e-receiver-slot-fixed-size]]
+[.specitem,oft-sid="req~ssr-e2e-receiver-slot-fixed-size~1",oft-title="Each E2E receiving slot is fixed-size",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*One slot per data ID.*
+A slot in which the E2E wire keeps its receiving state for a declared data ID *MUST* be fixed-size.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: review (<<case-rs1,RS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-receiver-slot-caller-storage,[req&#126;ssr-e2e-receiver-slot-caller-storage&#126;1]>>~
+
+[[req-ssr-e2e-receiver-slot-caller-storage]]
+[.specitem,oft-sid="req~ssr-e2e-receiver-slot-caller-storage~1",oft-title="Each E2E receiving slot is in storage the caller provides at construction",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*One slot per data ID.*
+A slot in which the E2E wire keeps its receiving state for a declared data ID *MUST* be in storage the caller provides at construction.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: review (<<case-rs1,RS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-receiver-slot-holds-state,[req&#126;ssr-e2e-receiver-slot-holds-state&#126;1]>>~
+
+[[req-ssr-e2e-receiver-slot-holds-state]]
+[.specitem,oft-sid="req~ssr-e2e-receiver-slot-holds-state~1",oft-title="An E2E receiving slot holds the sender's judgment state (reference incarnation, 64-counter window, resynchronization run, and for increasing senders newest adopted and at-most-one retired incarnation)",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*One slot per data ID.*
+A slot in which the E2E wire keeps its receiving state for a declared data ID *MUST* hold the sender's complete judgment state—its reference incarnation, 64-counter sliding window, single resynchronization run, and (for an increasing sender) newest adopted incarnation and at-most-one retired incarnation—as defined by the following receiving-state rules.
+
+These rules apply:
+
+* xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-detects[Header, CRC and data ID precede counter judgment] and xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-detects-judges-counter[Non-response routes judge counters after integrity checks] in xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc[E2E frame checks and refusals];
+* each requirement from xref:../../../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-receiver-reference-run[Receiver keeps the reference's incarnation per sender] through xref:../../../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-receiver-at-most-one-retired[Receiver keeps at most one retired incarnation];
+* each requirement from xref:../../../../../../up-l1/wires/e2e/replay-window.adoc#req-wire-e2e-replay-window[A sliding window judges a reference's counters] through xref:../../../../../../up-l1/wires/e2e/replay-window.adoc#req-wire-e2e-window-bits-set-on-reference[New reference incarnation sets all window bits].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: review (<<case-rss1,RSS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-receiver-slot-holds-figures,[req&#126;ssr-e2e-receiver-slot-holds-figures&#126;2]>>~
+
+[[req-ssr-e2e-receiver-slot-holds-figures]]
+[.specitem,oft-sid="req~ssr-e2e-receiver-slot-holds-figures~2",oft-title="An E2E receiving slot holds the sender's atomic counter figures",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*One slot per data ID.*
+A slot in which the E2E wire keeps its receiving state for a declared data ID *MUST* hold the sender's seven per-sender atomic counter groups (<<diagnostic-figures.adoc#req-ssr-e2e-figures,lost>>, <<diagnostic-figures.adoc#req-ssr-e2e-figures-late,late>>, <<diagnostic-figures.adoc#req-ssr-e2e-figures-pending,pending>>, <<diagnostic-figures.adoc#req-ssr-e2e-figures-gaps,gaps>>, <<diagnostic-figures.adoc#req-ssr-e2e-figures-restarts,restarts>>, <<diagnostic-figures.adoc#req-ssr-e2e-figures-resyncs,resyncs>>, and <<diagnostic-figures.adoc#req-ssr-e2e-figures-refusals-by-kind,refusals by kind>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: review (<<case-rss1,RSS1>>)
+
+*Representation, lock-free reads, and non-counter figures.*
+Separate representation and read requirements govern these counters independently of slot possession: each individual counter resides in its own distinct atomic object (<<diagnostic-figures.adoc#req-ssr-e2e-figures-one-atomic-each,one atomic each>>, <<diagnostic-figures.adoc#req-ssr-e2e-figures-distinct-atomics,distinct atomics>>) and is read without taking the slot's lock (<<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,applications read E2E figures without taking slot locks>>).
+Separate recording and publication duties for join coordinates (<<diagnostic-figures.adoc#req-ssr-e2e-join-recorded,join incarnation>>, <<diagnostic-figures.adoc#req-ssr-e2e-join-counter-recorded,join counter>>) and run-adoption figures (<<diagnostic-figures.adoc#req-ssr-e2e-adoption-not-delivered,not delivered before adoption>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported-at-adoption,never arrived before adoption>>) are governed by their own requirements in xref:diagnostic-figures.adoc[E2E diagnostic figures] rather than inferred as extra atomic counter slots here.
+
+=== Try-lock concurrency and atomic contention counting
+
+[.rule-id]
+~<<req-ssr-e2e-slot-under-lock,[req&#126;ssr-e2e-slot-under-lock&#126;1]>>~
+
+[[req-ssr-e2e-slot-under-lock]]
+[.specitem,oft-sid="req~ssr-e2e-slot-under-lock~1",oft-title="The E2E wire changes a slot's state only under that slot's try-lock",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST* change a slot's lock-protected judgment fields (its reference incarnation, 64-counter window, resynchronization run, and—for an increasing sender—both its newest adopted incarnation and, where present, its retired incarnation) only under that slot's try-lock; the sender's diagnostic figures reside in separate atomics within the same slot storage, and a contending decode that fails the try-lock atomically increments the `contended` refusal figure directly without taking or waiting on the lock (<<req-ssr-e2e-contended-counted,frames finding held slots count as contended>> and <<req-ssr-e2e-contended-not-waited,frames finding held slots never wait>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test, miri (<<case-rs3,RS3>>, <<case-rs4,RS4>>)
+
+[.rule-id]
+~<<req-ssr-e2e-slot-not-corrupted,[req&#126;ssr-e2e-slot-not-corrupted&#126;1]>>~
+
+[[req-ssr-e2e-slot-not-corrupted]]
+[.specitem,oft-sid="req~ssr-e2e-slot-not-corrupted~1",oft-title="Concurrent decodes do not corrupt an E2E slot's state",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* let concurrent decodes corrupt a slot's state.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-rs5,RS5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-contended-refused,[req&#126;ssr-e2e-contended-refused&#126;1]>>~
+
+[[req-ssr-e2e-contended-refused]]
+[.specitem,oft-sid="req~ssr-e2e-contended-refused~1",oft-title="A frame that finds its slot held is refused as contended",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST* refuse as contended a frame that finds its slot held.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-rs6,RS6>>, <<case-rs7,RS7>>)
+
+[.rule-id]
+~<<req-ssr-e2e-contended-counted,[req&#126;ssr-e2e-contended-counted&#126;2]>>~
+
+[[req-ssr-e2e-contended-counted]]
+[.specitem,oft-sid="req~ssr-e2e-contended-counted~2",oft-title="A frame that finds its slot held is counted as contended before the losing decode returns",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+Whenever a frame finds its slot held, the E2E wire *MUST* complete an atomic increment of the sender's `contended` refusal figure directly on the losing decode path without taking the slot lock and before the losing decode returns `contended`, so that any lock-free figure read ordered after the losing decode returns observes the increment without depending on the lock holder releasing the slot.
+The increment is the figure's saturating update (<<diagnostic-figures.adoc#req-ssr-e2e-figures-saturating,E2E figures saturate at 2^32 minus 1>>): at `2^32 - 1` the figure stays at its maximum.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-rs8,RS8>>, <<case-rs9,RS9>>)
+
+[.rule-id]
+~<<req-ssr-e2e-contended-not-waited,[req&#126;ssr-e2e-contended-not-waited&#126;2]>>~
+
+[[req-ssr-e2e-contended-not-waited]]
+[.specitem,oft-sid="req~ssr-e2e-contended-not-waited~2",oft-title="When a frame finds its slot held, the E2E wire never waits for the slot lock",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+When a frame finds its slot held, the E2E wire *MUST NOT* wait for the slot lock to become available, returning `contended` immediately so no thread blocks.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-rs10,RS10>>)
+
+=== Route-context boundary and RPC client slotlessness
+
+[.rule-id]
+~<<req-ssr-e2e-no-route-context,[req&#126;ssr-e2e-no-route-context&#126;1]>>~
+
+[[req-ssr-e2e-no-route-context]]
+[.specitem,oft-sid="req~ssr-e2e-no-route-context~1",oft-title="The E2E wire takes no route context other than the expected data ID",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* take route context other than the expected data ID (<<expected-data-id-and-setup.adoc#req-ssr-e2e-expected-id-derived,Element derives an expected data ID per frame>>, <<expected-data-id-and-setup.adoc#req-ssr-e2e-expected-id-given,element supplies each frame's expected data ID>> and <<expected-data-id-and-setup.adoc#req-ssr-e2e-expected-id-nothing-else,element passes no route context beyond expected ID>>, "The expected data ID").
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test, review (<<case-rs11,RS11>>, <<case-rs1,RS1>>)
+
+*Rationale.*
+_One value of route context._
+The expected data ID is one fixed-width value, so the wire gains no routing service and keeps one decode, one lock scope and its rules for concurrent decodes.
+A split into a verify step and a commit step would either hold the slot's lock across element code or let another frame commit between the two, so the wire takes the one value instead.
+
+[.rule-id]
+~<<req-ssr-e2e-judges-closed-input-set,[req&#126;ssr-e2e-judges-closed-input-set&#126;1]>>~
+
+[[req-ssr-e2e-judges-closed-input-set]]
+[.specitem,oft-sid="req~ssr-e2e-judges-closed-input-set~1",oft-title="The E2E wire bases its frame judgment on no input outside its closed input set: frame bytes and length, expected data ID, own state with any composition constants, and a client response's call tag and outer commstatus",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* base its frame judgment on any input other than the acquired frame payload bytes and their declared length `P`, the expected data ID given to the E2E wire (<<req-ssr-e2e-no-route-context,E2E wire takes no route context beyond ID>>), its own state (together with the native protection composition's constants where applicable under <<req-ssr-e2e-constants-selector,E2E wire evaluates shape selectors from composition constants>>), and — for a response at a client — the call's tag and the response frame's outer `commstatus` passed alongside it for status-agreement verification (<<rpc-method-headers.adoc#req-ssr-e2e-client-acceptance,E2E client accepts responses meeting all acceptance conditions>> and <<rpc-method-headers.adoc#req-ssr-e2e-client-refuses-other,E2E client refuses responses failing any acceptance condition>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test, review (<<case-rs11,RS11>>, <<case-rs1,RS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-constants-selector,[req&#126;ssr-e2e-constants-selector&#126;1]>>~
+
+[[req-ssr-e2e-constants-selector]]
+[.specitem,oft-sid="req~ssr-e2e-constants-selector~1",oft-title="The native protection composition's constants are no route context, and the E2E wire evaluates the shape selector itself from them and the frame's bytes",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The constants of the native protection composition for which the E2E wire was constructed, the header's length and the inner type's size, alignment and meaningful spans, are no route context, and the E2E wire *MUST* evaluate the composition's shape selector itself, from them and from the frame's bytes (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition").
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: review (<<case-rs1,RS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-client-no-slot,[req&#126;ssr-e2e-client-no-slot&#126;1]>>~
+
+[[req-ssr-e2e-client-no-slot]]
+[.specitem,oft-sid="req~ssr-e2e-client-no-slot~1",oft-title="For an RPC client, the E2E wire keeps no receiving slot",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*RPC clients.*
+For an RPC client, the E2E wire *MUST NOT* keep a receiving slot.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: review (<<case-rs1,RS1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-client-checks-response-tag,[req&#126;ssr-e2e-client-checks-response-tag&#126;1]>>~
+
+[[req-ssr-e2e-client-checks-response-tag]]
+[.specitem,oft-sid="req~ssr-e2e-client-checks-response-tag~1",oft-title="For an RPC client, the E2E wire checks each response against the call's tag",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*RPC clients.*
+For an RPC client (<<req-ssr-e2e-client-no-slot,E2E RPC client maintains no receiving slot>>), the E2E wire *MUST* check each response against the call's tag (<<rpc-method-headers.adoc#req-ssr-e2e-client-acceptance,E2E client accepts responses meeting all acceptance conditions>> and <<rpc-method-headers.adoc#req-ssr-e2e-client-refuses-other,E2E client refuses responses failing any acceptance condition>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: review (<<case-rs1,RS1>>)
+
+[[sec-e2e-receiver-state-verification]]
+=== Verification cases
+
+_Shared deliberate-overlap concurrency fixture (RS3, RS5–RS10):_ Ordinary deployment keeps at most one decoding thread per E2E route at a time (xref:../../../../../elements/up-rust/assumptions-of-use/e2e-threading-residuals-and-counters.adoc#aou-seooc-e2e-one-decoding-thread[at most one decoding thread per E2E route]). To verify try-lock containment under a deliberate violation of that assumption, this fixture intentionally drives overlapping decodes for the same declared sender from two threads (including via a multi-thread push-binding test double) with one thread holding the slot's try-lock.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-rs1]]RS1
+| review
+a|
+* *Artifact:* Receiving-slot storage types, E2E receive entry-point signatures, shape-selector inputs, and RPC client receive paths.
+* *Accept when:*
+** stateful non-response reception (topics, notifications, RPC requests) allocates *exactly one* fixed-size slot per declared data ID in caller-provided storage (rejecting both 0 and >1 slots per declared ID), while RPC clients allocate *zero* receiving slots and validate responses strictly against call tags (with no per-sender window/replay figures);
+** no route context beyond the expected data ID reaches the E2E wire, and frame judgments read strictly from the closed input set (acquired frame payload bytes, declared length `P`, expected data ID, wire state, composition constants, and for client responses the call tag and outer `commstatus` passed alongside it; `P`, `H`, `I`, and `E` follow <<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>> and <<protected-native-responses.adoc#sec-e2e-native-response-shapes,Protected-native response shapes>>); and
+** native shape selection evaluates solely from composition constants `(E, H, N, A)`, declared length `P`, and—when `P = E = H` on a response route—the `(result, status)` fields in the frame's bytes (never caller-supplied branch choices), distinguishing the identical-extent zero-sized Value (`NR2`) from header-only Control (`NR4`) and Failed (`NR6`) responses as explained in <<sec-e2e-receiver-state,the shape-selector note above>>.
+a|
+* <<req-ssr-e2e-receiver-state,E2E wire stores receiving state per declared ID>>
+* <<req-ssr-e2e-receiver-one-slot,E2E wire keeps one receiving slot per ID>>
+* <<req-ssr-e2e-receiver-slot-fixed-size,Each E2E receiving slot is fixed-size>>
+* <<req-ssr-e2e-receiver-slot-caller-storage,E2E receiving slots reside in caller-provided storage>>
+* <<req-ssr-e2e-no-route-context,E2E wire takes no route context beyond ID>>
+* <<req-ssr-e2e-judges-closed-input-set,E2E judgment uses only its closed input set>>
+* <<req-ssr-e2e-constants-selector,E2E wire evaluates shape selectors from composition constants>>
+* <<req-ssr-e2e-client-no-slot,E2E RPC client maintains no receiving slot>>
+* <<req-ssr-e2e-client-checks-response-tag,E2E RPC client checks responses against call tags>>
+
+| [[case-rs2]]RS2
+| heap-window
+a|
+* Construct and run per-ID receiving slots inside a heap window; expect zero heap allocations or frees attributable to slot storage or updates.
+a|
+* <<req-ssr-e2e-receiver-state,E2E wire stores receiving state per declared ID>>
+
+| [[case-rs3]]RS3
+| test
+a|
+* Shared deliberate-overlap concurrency fixture: confirm every mutation to a slot's lock-protected judgment fields (reference incarnation, 64-counter window, resynchronization run, and—for an increasing sender—both its newest adopted incarnation and, where present, its retired incarnation) executes strictly while holding the slot's try-lock, with non-contended frames judged per the standard E2E ordering and contended frames leaving judgment fields untouched.
+a|
+* <<req-ssr-e2e-slot-under-lock,E2E wire mutates slot state only under try-lock>>
+
+| [[case-rs4]]RS4
+| miri
+a|
+* Exercise the per-slot try-lock and concurrent receive paths under Miri across multiple threads; expect zero data races or undefined behavior.
+a|
+* <<req-ssr-e2e-slot-under-lock,E2E wire mutates slot state only under try-lock>>
+
+| [[case-rs5]]RS5
+| test
+a|
+* Shared deliberate-overlap concurrency fixture: run sustained two-thread overlapping decodes (including increasing-sender incarnation changes) and verify every slot invariant (reference incarnation, 64-counter window, resynchronization run, and—for an increasing sender—both its newest adopted incarnation and, where present, its retired incarnation) remains intact with zero torn or corrupted state.
+a|
+* <<req-ssr-e2e-slot-not-corrupted,Concurrent decodes never corrupt E2E slot state>>
+
+| [[case-rs6]]RS6
+| test
+a|
+* Hold the slot's try-lock and deliver an arriving frame for that data ID; expect immediate refusal classified as `contended`.
+a|
+* <<req-ssr-e2e-contended-refused,Frames finding held slots fail as contended>>
+
+| [[case-rs7]]RS7
+| test
+a|
+* Shared deliberate-overlap concurrency fixture (push-binding two-thread overlap): confirm every arriving frame finding the slot held is refused as `contended` while non-contended frames complete normal E2E judgment.
+a|
+* <<req-ssr-e2e-contended-refused,Frames finding held slots fail as contended>>
+
+| [[case-rs8]]RS8
+| test
+a|
+* With the sender's `contended` figure below `2^32 - 1`, acquire the slot's try-lock on thread 1 and hold thread 1 inside the locked section behind a synchronization barrier. Deliver a contending frame for that data ID on thread 2, synchronize with thread 2's return of `contended` (establishing happens-before ordering after the losing decode completes), and while thread 1 remains held behind the barrier (before allowing lock release), read the sender's figures without taking the lock: verify both that the atomic `contended` counter is already incremented by `1` and that lock-protected judgment fields are unchanged. Only then release thread 1's barrier so thread 1 unlocks the slot.
+* *At the cap:* Set the figure to `2^32 - 1` through a test hook and repeat the same barrier-synchronized schedule; expect thread 2 to return `contended` immediately and the lock-free read after thread 2's return (before thread 1 unlocks) to observe the figure still at `2^32 - 1`.
+a|
+* <<req-ssr-e2e-contended-counted,Frames finding held slots count as contended>>
+
+| [[case-rs9]]RS9
+| test
+a|
+* Shared deliberate-overlap concurrency fixture (push-binding two-thread overlap): submit a stream of otherwise valid frames attributable to that declared sender (excluding frames refused before slot selection and try-lock acquisition, such as `corrupt`, `undeclared data ID`, or `identity mismatch`), starting with every per-sender refusal figure well below `2^32 - 1` (adequate headroom so no counter saturates; saturation is verified separately in <<case-rs8,RS8>>). Record the wire verdict returned for each frame (`accepted` or a specific attributable per-sender refusal kind, including `contended` for losers that find the slot held and therefore never reach slot judgment under <<diagnostic-figures.adoc#req-ssr-e2e-figures-refusals-by-kind,E2E wire tracks per-sender refusal figures by kind>>). After both decoding threads finish and quiesce, sample the slot's per-sender figures and verify both that: (a) the number of wire-accepted frames plus the net increments across all per-sender refusal-by-kind figures (including `contended`) equals the total attributable frames reaching that slot's try-lock attempt (both frames judged under the lock and contending losers that failed try-lock without reaching judgment), and (b) the net increment in the `contended` figure equals the exact number of `contended` wire verdicts returned.
+* *Example (one winner, one loser):* If two attributable frames for the same sender overlap at the slot so one wins try-lock and is accepted while the other loses try-lock and returns `contended` without reaching judgment, the left-hand sum is `1` accepted + `1` `contended` refusal = `2`, matching the `2` attributable frames reaching the slot attempt (and the `contended` net increment is `1`, matching the `1` `contended` verdict).
+a|
+* <<req-ssr-e2e-contended-counted,Frames finding held slots count as contended>>
+
+| [[case-rs10]]RS10
+| test
+a|
+* Acquire the slot's try-lock on thread 1 and hold thread 1 behind a barrier while submitting a frame for the same data ID on thread 2; keep thread 1 holding the slot lock until thread 2 has returned `contended` and the `contended` counter has been sampled, and only then signal thread 1 to release the lock (zero waiting on the slot lock). Treat any harness timeout strictly as a failure bound to detect blocking, never as a permitted wait duration.
+a|
+* <<req-ssr-e2e-contended-not-waited,Frames finding held slots never wait>>
+
+| [[case-rs11]]RS11
+| test
+a|
+* *Identity mismatch under contention (ED1/ED5 controls):* Using <<expected-data-id-and-setup.adoc#case-ed1,ED1>>'s two declared sender IDs (`A` and `B`), hold the try-locks on *both* slots `A` and `B` and deliver a frame from admitted source `B` (expected data ID `B`) whose E2E header carries declared ID `A` with valid framing, valid CRC, and valid method fields where applicable; expect refusal as `identity mismatch` without touching either try-lock, leaving both slots' judgment state unchanged and never refusing as `contended`. Repeat with <<expected-data-id-and-setup.adoc#case-ed5,ED5>>'s earlier failure controls—a bad CRC (expect `corrupt`) and an undeclared header data ID (expect `undeclared data ID`)—confirming neither touches slot locks.
+* *Client outer-`commstatus` input boundary:* Prepare two responses with identical protected E2E payload bytes, length, expected server ID and call tag, differing only in the frame's outer `commstatus` (one matching the protected header status, one mismatched). Exercise either (a) direct invocation of the client's E2E wire judgment for each response against the same pending call tag, or (b) one live call receiving the mismatched copy first and the matching copy second (never the matching copy first, since acceptance can close the call). In *both* forms, assert that the mismatched copy is refused with cause `status mismatch` and that the matching copy is accepted, with no route context added; in the live-call form, also confirm that refusing the mismatched copy leaves the call open for the subsequent matching copy.
+a|
+* <<req-ssr-e2e-no-route-context,E2E wire takes no route context beyond ID>>
+* <<req-ssr-e2e-judges-closed-input-set,E2E judgment uses only its closed input set>>
+
+| [[case-rss1]]RSS1
+| review
+a|
+* *Artifact:* The E2E wire's per-declared-data-ID receiving slot struct definition and sub-types.
+* *Accept when:*
+** the slot type holds the complete judgment state (reference incarnation, 64-counter sliding window, single resynchronization run, and for increasing senders newest adopted and at-most-one retired incarnation); and
+** the slot type holds the slot's seven per-sender atomic counter groups (`lost`, `late`, `pending`, `gaps`, `restarts`, `resyncs`, and `refusals by kind`), while each independent representation and read rule—one atomic object per individual counter (<<diagnostic-figures.adoc#req-ssr-e2e-figures-one-atomic-each,one atomic each>>), distinct atomic objects with no two counters sharing an atomic (<<diagnostic-figures.adoc#req-ssr-e2e-figures-distinct-atomics,distinct atomics>>), and lock-free reading without taking the slot's lock (<<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,lock-free reads without slot locks>>)—is checked in layout against its own governing rule; separate storage or publication obligations for join coordinates (<<diagnostic-figures.adoc#req-ssr-e2e-join-recorded,join incarnation>>, <<diagnostic-figures.adoc#req-ssr-e2e-join-counter-recorded,join counter>>) and run-adoption figures (<<diagnostic-figures.adoc#req-ssr-e2e-adoption-not-delivered,not delivered before adoption>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported-at-adoption,never arrived before adoption>>) are governed and verified separately without inferring extra join or adoption counter slots here.
+a|
+* <<req-ssr-e2e-receiver-slot-holds-state,E2E receiving slots hold judgment state and window>>
+* <<req-ssr-e2e-receiver-slot-holds-figures,An E2E receiving slot holds the sender's figures>>
+|===

@@ -1,0 +1,719 @@
+= uP-L1 transport runtime: Destruction by route class
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+How a decoded value is destroyed depends on whether its route is native, heap-free serialized, or allocating serialized.
+A native route refuses at setup any payload type that runs a destructor, whether or not that destructor touches the heap.
+A heap-free serialized route admits a message type on its wire's direction-specific heap-free claim (alongside all other route admission checks), refuses an allocating wire by name at setup, and destroys values without touching the heap; an allocating serialized route destroys each value once under the policy it declared.
+
+Part of xref:README.adoc[uP-L1 transport runtime].
+
+[[sec-destruction-class]]
+== Destruction by route class
+
+[cols="2,3,2",options="header"]
+|===
+| Route class | Rule summary | Governing items
+
+| Native routes
+| Native routes perform a type-level check and refuse at setup any message type for which any valid initialized value or enum variant can run a destructor (whether via explicit `impl Drop` or via a `Drop`-bearing field or variant such as `struct Outer(Inner)` or `enum Msg { Empty, Full(Inner) }`), regardless of whether that destructor uses the heap or whether a particular instance would take a non-dropping variant (contrasted with a type whose drop is statically suppressed, such as `core::mem::ManuallyDrop<Inner>` with no explicit outer `impl Drop`).
+| <<req-ssr-heap-slot-types,Refuse native payload types that need destruction>>
+
+| Heap-free serialized routes
+| Heap-free serialized routes admit types—including types with non-allocating destructors such as `struct Outer(Inner)`—on their wire's heap-free claim, refuse allocating wires naming route, type and wire, and destroy values with zero heap acquisition or release.
+| <<req-ssr-heap-free-wire-allocation-refused,Allocating wire refused>>, <<req-ssr-heap-free-type-admitted-on-wire-claim,admitted on wire claim>>, <<req-ssr-heap-free-destruction,no heap acquire>>, <<req-ssr-heap-free-destruction-no-release,no heap release>>
+
+| Allocating serialized routes
+| Owning types are admitted for ordinary destruction without imposing unrequested panic-free or non-waiting guarantees, freeing wire, binding, provider and adapter allocations under the declared policy.
+| <<req-ssr-ordinary-destruction-not-refused,No unrequired panic-free>>, <<req-ssr-ordinary-owning-type-admitted,owning type admitted>>, <<req-ssr-ordinary-destruction-frees-allocated,frees allocations>>
+
+| Route-wide panic-free cleanup
+| Where a route requires route-wide panic-free cleanup, evidence establishes panic freedom across full route operations including admitted adapters and reached dependencies.
+| <<req-ssr-ordinary-route-panic-free-established,Route panic-free>>
+
+| Assured-helper transitive panic-free cleanup
+| Under an assured helper scope, evidence establishes panic freedom across only the helper's actual reached transitive operations on affected routes.
+| <<req-ssr-ordinary-helper-panic-free-established,Helper panic-free>>
+
+| Route-wide non-waiting release
+| Where a route requires route-wide non-waiting release, the submitting path never waits (a proven non-waiting release is permitted to run inline only in an eligible context outside native work, work caused by a native operation, work shared by a native route and heap-releasing peer-death or peer-restart work shared by a heap-class-`none` route, while a possibly waiting destructor/release is handed off to the autonomous release service worker that runs the declared wait).
+| <<req-ssr-ordinary-route-nonwaiting-established,Route non-waiting>>, <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff,deferred release>>
+|===
+
+NOTE: *Worked type contrast (type-level admission vs. per-instance drop work).* Admission under <<req-ssr-heap-slot-types,Refuse native payload types that need destruction>> is a *type-level* property, distinct from the runtime work performed when dropping one particular instance. Suppose `Inner` implements a non-allocating `Drop` (for example, updating an atomic flag). Both `struct Outer(Inner);` and `enum Msg { Empty, Full(Inner) }` have no explicit `impl Drop` of their own, and a runtime `Msg::Empty` instance runs no destructor when dropped; yet because at least one valid initialized value (`Outer(Inner)` or `Msg::Full(Inner)`) reaches `Inner::drop` on drop, setup *refuses* both `Outer` and `Msg` on a *native route*. By contrast, a wrapper whose field drop is statically suppressed—such as `struct Suppressed(core::mem::ManuallyDrop<Inner>);` with no explicit `impl Drop`—runs no destructor for any initialized value on slot overwrite and therefore passes the no-destructor check (subject to all other native route admission rules). Because `core::mem::needs_drop::<T>()` is conservative (`false` rules out any need for drop, whereas `true` alone is inconclusive without inspecting the type's fields, variants, drop-suppression wrappers, and `Drop` implementations), `needs_drop::<T>() == true` alone does not settle the type-level rule. On a *heap-free serialized route*, setup *admits* `Outer` and `Msg` when the wire makes a direction-specific heap-free claim and all other admission checks pass (<<req-ssr-heap-free-type-admitted-on-wire-claim,Heap-free route admits types on wire claim>>).
+
+[.rule-id]
+~<<req-ssr-heap-slot-types,[req&#126;ssr-heap-slot-types&#126;2]>>~
+
+[[req-ssr-heap-slot-types]]
+[.specitem,oft-sid="req~ssr-heap-slot-types~2",oft-title="Refuse native payload types that need destruction",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Native routes.*
+On a native route, the element *MUST* refuse at setup any message type for which at least one valid initialized value (including any variant of an enum, via explicit `impl Drop` or any recursively dropped field whose drop is not statically suppressed) can run a destructor when it ends, wherever it decodes into a startup slot—decided as a type-level admission check independent of whether a particular runtime instance would execute drop code, and with no wrapper or middleware permit reclassification licensing a native payload destructor.
+So overwriting a slot in runtime mode never runs a destructor there.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-dc1,DC1>>)
+
+*Rationale.*
+A destructor is code that runs when a value ends.
+It may free heap memory, wait for a lock, update a counter or do nothing that a route's class would notice.
+So three things are kept apart:
+
+* whether anything runs, which the type states;
+* whether heap memory is used, which the class states;
+* how the destruction behaves, which only evidence can state.
+
+_Native routes._
+A destructor on a native route would be unexamined code inside the native rule.
+It could free heap memory, which the native heap-boundary rules forbid there:
+
+.Native heap-boundary rules that a destructor would break
+[cols="2,5",options="header"]
+|===
+| Scope | Rules
+
+| Element and backing
+a|
+* xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none[native paths use no heap in runtime mode]
+* xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-release[element releases no runtime heap on native paths]
+* xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-no-backing-release[native paths free no frame backing or infrastructure]
+* xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-no-adapter[native paths admit no serialized runtime adapters]
+
+| Wires and providers
+a|
+* xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-wire-declares-none[native-route wires declare heap class none per direction]
+* xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-wire-no-acquire[wires acquire no runtime heap on native paths]
+* xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-wire-no-release[wires release no runtime heap on native paths]
+* xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-provider-no-acquire[providers acquire no runtime heap on native paths]
+* xref:../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-provider-no-release[providers release no runtime heap on native paths]
+|===
+
+It could also wait or panic when a lease on a native route is dropped, and that drop never waits and cannot panic:
+
+.Native drop rules that a destructor would break
+[cols="2,5",options="header"]
+|===
+| Work | Rules
+
+| Element drop work
+a|
+* <<lease-drops.adoc#req-ssr-drop-no-block,Element lease-drop work never blocks>>
+* <<lease-drops.adoc#req-ssr-drop-no-waiting-lock,Lease drop takes no waiting lock>>
+* <<lease-drops.adoc#req-ssr-drop-retry-bounded,Drop retries bounded by same-process thread progress>>
+* <<lease-drops.adoc#req-ssr-drop-no-panic,Element lease-drop work never panics>>
+
+| Native drop work and release submission
+a|
+* <<lease-drops.adoc#req-ssr-native-drop-nothing-else,Native drop work limited to permitted work>>
+* <<lease-drops.adoc#req-ssr-native-handoff-nothing-else,Native release submission limited to permitted work>>
+* <<lease-drops.adoc#req-ssr-native-drop-no-heap-acquire,Native drop work acquires no heap memory>>
+* <<lease-drops.adoc#req-ssr-native-drop-no-heap-release,Native drop work releases no heap memory>>
+* <<lease-drops.adoc#req-ssr-native-drop-no-panic,Native drop work does not panic>>
+* <<lease-drops.adoc#req-ssr-native-drop-no-wait,Native drop work does not wait>>
+* <<lease-drops.adoc#req-ssr-native-handoff-no-heap-acquire,Native release submission acquires no heap memory>>
+* <<lease-drops.adoc#req-ssr-native-handoff-no-heap-release,Native release submission releases no heap memory>>
+* <<lease-drops.adoc#req-ssr-native-handoff-no-panic,Native release submission does not panic>>
+* <<lease-drops.adoc#req-ssr-native-handoff-no-wait,Native release submission does not wait>>
+
+| Native Class 2 deferred work
+a|
+* <<lease-drops.adoc#req-ssr-native-class2-after-handoff,Native Class 2 deferred work follows release submission>>
+* <<lease-drops.adoc#req-ssr-native-class2-within-permit-policy,Native Class 2 deferred work stays under permit>>
+* <<lease-drops.adoc#req-ssr-native-class2-keeps-live-backing,Native deferred lifecycle work frees no live backing>>
+* <<lease-drops.adoc#req-ssr-native-class2-keeps-permanent-infra,Native deferred lifecycle work frees no permanent infrastructure>>
+|===
+
+Refusing every type that has one is sufficient, and a type alone decides it.
+A native payload type has no need of one.
+
+_Heap-free serialized routes._
+A serialized route whose heap class is none promises no heap use, and a destructor that uses none keeps that promise.
+The wire's heap-free claim covers the decoded value's whole life, and the wire answers for every operation:
+
+.Wire heap-free claim rules covering a decoded value's lifetime
+[cols="2,5",options="header"]
+|===
+| Wire phase | Rules
+
+| Describing and sizing
+a|
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-operations[under a heap-free claim, describing allocates nothing]
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-describing-frees-nothing[under a heap-free claim, describing frees nothing]
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-sizing-allocates-nothing[under a heap-free claim, sizing allocates nothing]
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-sizing-frees-nothing[under a heap-free claim, sizing frees nothing]
+
+| Encoding and decoding
+a|
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-encoding-allocates-nothing[under a heap-free claim, encoding allocates nothing]
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-encoding-frees-nothing[under a heap-free claim, encoding frees nothing]
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-decoding-allocates-nothing[under a heap-free claim, decoding allocates nothing]
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-decoding-frees-nothing[under a heap-free claim, decoding frees nothing]
+
+| Replacement and destruction
+a|
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-claim-tested[heap-free decode replacement allocates no heap memory]
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-destroy-allocates-nothing[heap-free decoded value destruction allocates nothing]
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-replace-frees-nothing[heap-free decode replacement frees no memory]
+* xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-destroy-frees-nothing[heap-free decoded value destruction frees nothing]
+|===
+
+So a type with a destructor is admitted there on that claim, and refused without it.
+
+_Routes that declare allocation._
+A serialized route that declares its allocation may free what it allocated, including values produced, resized or released via an admitted serialized owned-value runtime adapter acting within its wire or allocation-provider role.
+An ordinary decoded message owns strings, sequences and nested messages, and ending it returns their memory through the route's provider.
+Refusing such a type for want of a proof about its destruction would refuse ordinary serialized communication (xref:../../basics/resources/heap-ordinary-permits.adoc#req-ssr-guarantee-ordinary-not-refused[ordinary owning serialized routes not refused unnecessarily], xref:../../basics/resources/heap-ordinary-permits.adoc#req-ssr-guarantee-ordinary-class2-not-refused[Permitted Class 2 routes not refused unnecessarily] and xref:../../basics/resources/heap-ordinary-permits.adoc#req-ssr-guarantee-ordinary-parts-not-refused[ordinary route parts not refused for unrequired guarantees]), while a covered assured helper scope establishes panic-free cleanup explicitly by name.
+
+The value's destruction is part of that route's resource policy; it is not a release of the reservation that holds it.
+Every transition that ends a value uses this one rule, so the refusal, overflow and peer-failure items need no release of their own:
+
+.Transitions that end a value through this one rule
+[cols="2,5",options="header"]
+|===
+| Transition | Rules
+
+| Refusal on a native route
+a|
+* xref:../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refusal-native-disposition[Native refusal performs only required accounting and disposition]
+* xref:../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refusal-native-slot-returned[Refusal returns a refused slot to its table]
+* xref:../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refusal-native-slot-no-heap-acquire[Returning a refused slot acquires no heap]
+* xref:../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refusal-native-slot-no-heap-release[Returning a refused slot releases no heap]
+* xref:../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refusal-native-frame-handoff[Refused retained frame's owner goes to return contract]
+* xref:../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refusal-native-frame-handoff-once[Refused frame's owner transferred at most once]
+* xref:../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refusal-native-no-destructor[Native refusal runs no decoded-type destructor]
+* xref:../../basics/error_model/refusal-triggers-and-native-routes.adoc#req-ssr-refusal-heap-free-destructor-covered[Heap-free refusal runs destructors only where claim covers]
+
+| Refusal on a serialized route
+a|
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-ownership-ended[Serialized refusal releases each initialized decoded value]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-decoded-released-once[Serialized refusal releases each decoded value once]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-decoded-under-heap-class[Decoded-value release follows the route's heap class]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-decoded-under-policy[Decoded-value release follows the route's failure policy]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-decoded-release-own-contract[Decoded-value release runs as declared route heap use]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-decoded-release-not-refusal-production[Decoded-value release is not part of refusal]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-frame-storage-ended[Serialized refusal releases binding-owned frame storage]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-frame-storage-handoff[Refusal transfers binding frame under contract]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-frame-storage-handoff-once[Refusal transfers binding frame once]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-frame-storage-released-once[Serialized refusal releases frame storage at most once]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-frame-storage-under-heap-class[Frame-storage release follows the route's heap class]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-frame-storage-under-policy[Frame-storage release follows the route's failure policy]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-frame-storage-release-own-contract[Frame-storage release runs as declared route heap use]
+* xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-refusal-serialized-frame-storage-release-not-refusal-production[Frame-storage release is not part of refusal]
+
+| Overflow
+a|
+* <<qos-timing-and-overflow.adoc#req-ssr-qos-overflow,Full route applies its declared overflow policy>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-class2-within-permit,Overflow Class 2 lifecycle work bounded by permit>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-class2-within-policy,Overflow Class 2 lifecycle work bounded by policy>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-no-class2-deciding,Class 2 lifecycle work excluded from overflow decisions>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-no-class2-counting,Class 2 lifecycle work excluded from overflow counting>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-alloc-ends-evicted,Overflow ends ownership of evicted oldest value>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-alloc-ends-refused,Overflow ends ownership of refused newest frame>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-alloc-ends-timed-out,Overflow ends ownership of timed-out sender's frame>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-alloc-released,Element releases ownership ended by overflow>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-alloc-released-at-most-once,Overflow-ended ownership released at most once>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-alloc-decision-before-release,Overflow discard decision recorded before release>>
+* <<qos-timing-and-overflow.adoc#req-ssr-overflow-alloc-count-before-release,Overflow discard count recorded before release>>
+
+| Overflow discard
+a|
+* <<qos-heap-overflow.adoc#req-ssr-native-discard-no-release,Discard releases no route>>
+* <<qos-heap-overflow.adoc#req-ssr-native-discard-no-table-release,Discard releases no table>>
+* <<qos-heap-overflow.adoc#req-ssr-native-discard-no-infra-release,Discard releases no runtime infrastructure>>
+* <<qos-heap-overflow.adoc#req-ssr-native-discard-handoff,Discarded frame owner goes through return contract>>
+* <<qos-heap-overflow.adoc#req-ssr-native-discard-handoff-at-most-once,Discarded frame owner handed over at most once>>
+* <<qos-heap-overflow.adoc#req-ssr-native-discard-owner-charged,Discarded frame owner stays charged until returned>>
+* <<qos-heap-overflow.adoc#req-ssr-overflow-only-heap-use,Overflow heap use limited to discarded ownership>>
+* <<qos-heap-overflow.adoc#req-ssr-overflow-only-heap-use-class3,Class 3 overflow heap use limited to discards>>
+* <<qos-heap-overflow.adoc#req-ssr-overflow-no-resource-release,Overflow release frees no route>>
+* <<qos-heap-overflow.adoc#req-ssr-overflow-no-table-release,Overflow release frees no table>>
+* <<qos-heap-overflow.adoc#req-ssr-overflow-no-other-resource-release,Overflow release frees no other runtime resource>>
+
+| Peer failure
+a|
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-no-other-heap[Peer failure limits allocating routes to one release]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-nothing-else-released[A peer's failure releases no route]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-no-role-released[A peer's failure releases no role]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-no-table-released[A peer's failure releases no table]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-no-startup-region-released[A peer's failure releases no startup region]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-no-permanent-resource-released[A peer's failure releases no permanent runtime resource]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-no-peer-backing-reclaimed[A peer's failure reclaims no peer-owned backing]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-peer-failure-no-other-owner-revoked[A peer's failure revokes no other owner]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-binding-bounded-retirement-no-delay-ops[Bounded resource retirement never delays survivor operations]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-binding-bounded-retirement-no-delay-accounting[Bounded resource retirement never delays accounting]
+* xref:../peers/peer-cleanup-isolation.adoc#req-ssr-binding-bounded-retirement-no-delay-health[Bounded resource retirement never delays health reporting]
+|===
+
+_Waiting._
+Waiting and panicking are different properties, and neither follows from ownership.
+
+An ordinary allocator's release can take a lock that waits.
+On a route that does not require non-waiting release, that wait is the declared policy's, on a path of that route: the path that ended the value or, where that path is native or shared work, a later operation of the same route.
+A route that requires non-waiting release moves a possibly waiting destruction off that path to an initialization-created autonomous release service, in the same way as a retained owner's deferred return (xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-deferred[non-waiting route defers unestablished storage release] and xref:../bindings/lifecycle/frame-drop.adoc#req-ssr-binding-drop-release-immediate-non-waiting-only[immediate release only where established as non-waiting]).
+
+That release submission to the route's release service holds ownership awaiting destruction, not unread traffic, so it is not a second receive queue.
+Deferral does not bound the release.
+It may still wait behind the allocator's own lock, which no deadline can interrupt from outside.
+The value therefore stays owned and charged while it is pending (<<deferred-release-admission.adoc#req-ssr-pending-charged,decoded value stays charged until destroyed>>, <<deferred-release-admission.adoc#req-ssr-pending-value-owned,decoded value stays owned until destroyed>>, <<deferred-release-admission.adoc#req-ssr-pending-not-reported-early,decoded value not reported released before destruction>>, <<deferred-release-admission.adoc#req-ssr-pending-charged-element,element keeps unfinished releases charged>> and <<deferred-release-admission.adoc#req-ssr-pending-charged-binding,binding keeps unfinished deferred releases charged>>).
+
+_Panicking._
+Moving a destructor onto a release service supplies no evidence of panic freedom: the possibility of panicking or aborting remains unexcluded until established by evidence for the actual destruction chain and execution context.
+So deferral cannot establish panic-free cleanup, and a route that requires it—including under a covered assured helper scope—is admitted only on evidence for its whole destruction chain.
+Stating a policy, catching an unwind or aborting on panic shows neither that a panic cannot happen nor that a destruction finished.
+
+_What holds for every destructor._
+A destructor that panics, calls back or never returns is still type-correct safe code.
+So the element records outcome, identity and logical deadline decisions before external destruction begins, keeps memory safe against all of it on every route, holds no lock or exclusion of its own across it with invariants restored, and counts no unfinished destruction as completed.
+
+Rust does not promise that a destructor runs (<<no-shutdown-and-setup-waits.adoc#req-ssr-no-destructor-reliance,correctness never depends on a destructor running>>, <<no-shutdown-and-setup-waits.adoc#req-ssr-no-exit-handler-reliance,correctness never depends on an exit handler>> and <<no-shutdown-and-setup-waits.adoc#req-ssr-no-departure-notice-reliance,correctness never depends on a departure notice>>).
+So a forgotten value is leaked with its slot and never reclaimed behind a live reference.
+
+[.rule-id]
+~<<req-ssr-heap-free-wire-allocation-refused,[req&#126;ssr-heap-free-wire-allocation-refused&#126;1]>>~
+
+[[req-ssr-heap-free-wire-allocation-refused]]
+[.specitem,oft-sid="req~ssr-heap-free-wire-allocation-refused~1",oft-title="On a heap-free serialized route, the element refuses the route at setup where the wire states allocation for that direction",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Heap-free routes.*
+On a serialized route whose heap class is none, where the route's wire states allocation for that direction, the element *MUST* refuse the route at setup.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-dc2,DC2>>)
+
+[.rule-id]
+~<<req-ssr-heap-free-wire-refusal-names-route,[req&#126;ssr-heap-free-wire-refusal-names-route&#126;1]>>~
+
+[[req-ssr-heap-free-wire-refusal-names-route]]
+[.specitem,oft-sid="req~ssr-heap-free-wire-refusal-names-route~1",oft-title="When refusing a heap-free serialized route for an allocating wire, the element names the route in the refusal",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Heap-free routes.*
+When the element refuses a serialized route whose heap class is none at setup under <<req-ssr-heap-free-wire-allocation-refused,heap-free route refuses an allocating wire>>, the element *MUST* name the route in the refusal.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-dc3,DC3>>)
+
+[.rule-id]
+~<<req-ssr-heap-free-wire-refusal-names-type,[req&#126;ssr-heap-free-wire-refusal-names-type&#126;1]>>~
+
+[[req-ssr-heap-free-wire-refusal-names-type]]
+[.specitem,oft-sid="req~ssr-heap-free-wire-refusal-names-type~1",oft-title="When refusing a heap-free serialized route for an allocating wire, the element names the type in the refusal",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Heap-free routes.*
+When the element refuses a serialized route whose heap class is none at setup under <<req-ssr-heap-free-wire-allocation-refused,heap-free route refuses an allocating wire>>, the element *MUST* name the type in the refusal.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-dc4,DC4>>)
+
+[.rule-id]
+~<<req-ssr-heap-free-wire-refusal-names-wire,[req&#126;ssr-heap-free-wire-refusal-names-wire&#126;1]>>~
+
+[[req-ssr-heap-free-wire-refusal-names-wire]]
+[.specitem,oft-sid="req~ssr-heap-free-wire-refusal-names-wire~1",oft-title="When refusing a heap-free serialized route for an allocating wire, the element names the wire in the refusal",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Heap-free routes.*
+When the element refuses a serialized route whose heap class is none at setup under <<req-ssr-heap-free-wire-allocation-refused,heap-free route refuses an allocating wire>>, the element *MUST* name the wire in the refusal.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-dc5,DC5>>)
+
+[.rule-id]
+~<<req-ssr-heap-free-type-admitted-on-wire-claim,[req&#126;ssr-heap-free-type-admitted-on-wire-claim&#126;1]>>~
+
+[[req-ssr-heap-free-type-admitted-on-wire-claim]]
+[.specitem,oft-sid="req~ssr-heap-free-type-admitted-on-wire-claim~1",oft-title="On a heap-free serialized route, the element admits a decoded type on its wire's heap-free claim subject to route requirements",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Heap-free routes.*
+On a serialized route whose heap class is none, the element *MUST* admit a decoded type with respect to the heap class on its wire's heap-free claim for that direction (xref:../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class] and xref:../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-wire-declares[wire heap class]); that is one condition of the type's admission, and what the route requires still applies (<<req-ssr-ordinary-route-panic-free-established,route-wide panic-free cleanup established across operations>>, <<req-ssr-ordinary-route-nonwaiting-established,route-wide non-waiting release established across operations>>, <<req-ssr-ordinary-helper-panic-free-established,assured helper panic-free cleanup established transitively>>, <<req-ssr-ordinary-destruction-not-refused,serialized destruction needs no unrequired panic-free cleanup>> and <<req-ssr-ordinary-destruction-not-refused-nonwaiting,serialized destruction needs no unrequired non-waiting release>>).
+That claim covers replacing and destroying the type's decoded values (xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-claim-tested[heap-free decode replacement allocates no heap memory], xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-destroy-allocates-nothing[heap-free decoded value destruction allocates nothing], xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-replace-frees-nothing[heap-free decode replacement frees no memory] and xref:../wires/heap-claims-and-wire-boundary.adoc#req-ssr-wire-heap-free-destroy-frees-nothing[heap-free decoded value destruction frees nothing]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-dc6,DC6>>)
+
+[.rule-id]
+~<<req-ssr-heap-free-destruction,[req&#126;ssr-heap-free-destruction&#126;1]>>~
+
+[[req-ssr-heap-free-destruction]]
+[.specitem,oft-sid="req~ssr-heap-free-destruction~1",oft-title="The element acquires no heap memory in a heap-free serialized route's destruction; the wire's claim covers the destructor",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Heap-free routes.* The element *MUST NOT* acquire heap memory in a destruction on a serialized route whose heap class is none, and the wire's heap-free claim (<<req-ssr-heap-free-wire-allocation-refused,heap-free route refuses an allocating wire>>, <<req-ssr-heap-free-wire-refusal-names-route,allocating-wire refusal names the route>>, <<req-ssr-heap-free-wire-refusal-names-type,allocating-wire refusal names the type>>, <<req-ssr-heap-free-wire-refusal-names-wire,allocating-wire refusal names the wire>> and <<req-ssr-heap-free-type-admitted-on-wire-claim,heap-free route admits types on wire's claim>>) covers what the value's own destructor does.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-dc7,DC7>>)
+
+[.rule-id]
+~<<req-ssr-heap-free-destruction-no-release,[req&#126;ssr-heap-free-destruction-no-release&#126;1]>>~
+
+[[req-ssr-heap-free-destruction-no-release]]
+[.specitem,oft-sid="req~ssr-heap-free-destruction-no-release~1",oft-title="The element releases no heap memory in a heap-free serialized route's destruction",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Heap-free routes.* The element *MUST NOT* release heap memory in a destruction on a serialized route whose heap class is none.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-dc8,DC8>>)
+
+[.rule-id]
+~<<req-ssr-ordinary-destruction-not-refused,[req&#126;ssr-ordinary-destruction-not-refused&#126;1]>>~
+
+[[req-ssr-ordinary-destruction-not-refused]]
+[.specitem,oft-sid="req~ssr-ordinary-destruction-not-refused~1",oft-title="The element never refuses ordinary serialized destruction for want of unrequired panic-free cleanup",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Where neither the route nor a covered assured helper-transitive scope requires panic-free cleanup, the element *MUST NOT* refuse ordinary serialized destruction for the absence of panic-free cleanup.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window, test, review (<<case-dc9,DC9>>, <<case-dc10,DC10>>, <<case-dc11,DC11>>)
+
+[.rule-id]
+~<<req-ssr-ordinary-destruction-not-refused-nonwaiting,[req&#126;ssr-ordinary-destruction-not-refused-nonwaiting&#126;1]>>~
+
+[[req-ssr-ordinary-destruction-not-refused-nonwaiting]]
+[.specitem,oft-sid="req~ssr-ordinary-destruction-not-refused-nonwaiting~1",oft-title="The element never refuses ordinary serialized destruction for want of unrequired non-waiting release",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Where neither the route nor a covered assured helper-transitive scope requires non-waiting release, the element *MUST NOT* refuse ordinary serialized destruction for the absence of non-waiting release.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-dc12,DC12>>)
+
+[.rule-id]
+~<<req-ssr-ordinary-owning-type-admitted,[req&#126;ssr-ordinary-owning-type-admitted&#126;1]>>~
+
+[[req-ssr-ordinary-owning-type-admitted]]
+[.specitem,oft-sid="req~ssr-ordinary-owning-type-admitted~1",oft-title="On an allocating serialized route, the element admits ordinary resource-owning types without imposing unrequested stronger guarantees",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Routes that declare allocation.*
+On a serialized route whose declared heap class admits allocation, the element *MUST* admit a type whose values own resources, heap memory included, as xref:../../basics/resources/heap-ordinary-permits.adoc#req-ssr-heap-guarantees[decoded-type admission follows heap class and guarantees] and xref:../../basics/resources/heap-ordinary-permits.adoc#req-ssr-guarantee-ordinary-not-refused[ordinary owning serialized routes not refused unnecessarily], xref:../../basics/resources/heap-ordinary-permits.adoc#req-ssr-guarantee-ordinary-class2-not-refused[Permitted Class 2 routes not refused unnecessarily] and xref:../../basics/resources/heap-ordinary-permits.adoc#req-ssr-guarantee-ordinary-parts-not-refused[ordinary route parts not refused for unrequired guarantees] state, preserving ordinary serialized destruction without imposing unrequested stronger guarantees by default.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-dc13,DC13>>)
+
+[.rule-id]
+~<<req-ssr-ordinary-destruction-frees-allocated,[req&#126;ssr-ordinary-destruction-frees-allocated&#126;1]>>~
+
+[[req-ssr-ordinary-destruction-frees-allocated]]
+[.specitem,oft-sid="req~ssr-ordinary-destruction-frees-allocated~1",oft-title="On an allocating serialized route, destroying an admitted owning type's values frees wire, binding, provider and adapter allocations",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Routes that declare allocation.*
+On a serialized route whose declared heap class admits allocation, the element *MUST* ensure that successful destruction of an admitted owning type's value frees the allocations owned by that value that the route's wire, binding or allocation provider—including any admitted serialized owned-value runtime adapter acting strictly within its wire or allocation-provider role to produce, resize or release serialized message-owned values (listed below)—allocated (never permanent infrastructure; unfinished or stalled releases stay charged under <<deferred-release-admission.adoc#req-ssr-pending-charged,decoded value stays charged until destroyed>>).
+
+* <<sec-scope-runtime-serialized-adapter-release-rules,Serialized adapter allocation and release>>
+
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-dc14,DC14>>)
+
+[.rule-id]
+~<<req-ssr-ordinary-destruction-frees-under-policy,[req&#126;ssr-ordinary-destruction-frees-under-policy&#126;1]>>~
+
+[[req-ssr-ordinary-destruction-frees-under-policy]]
+[.specitem,oft-sid="req~ssr-ordinary-destruction-frees-under-policy~1",oft-title="On an allocating serialized route, freeing allocations when destroying an admitted owning type's values follows the route's declared policy",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Routes that declare allocation.*
+On a serialized route whose declared heap class admits allocation, when destroying an admitted owning type's values frees allocations under <<req-ssr-ordinary-destruction-frees-allocated,destroying owning types frees all their allocations>>, the element *MUST* ensure that freeing runs under the route's declared policy.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: heap-window (<<case-dc15,DC15>>)
+
+[.rule-id]
+~<<req-ssr-ordinary-route-panic-free-established,[req&#126;ssr-ordinary-route-panic-free-established&#126;1]>>~
+
+[[req-ssr-ordinary-route-panic-free-established]]
+[.specitem,oft-sid="req~ssr-ordinary-route-panic-free-established~1",oft-title="Where a route requires route-wide panic-free cleanup, the element requires it established across full route operations",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Where a route requires panic-free cleanup on its route-wide operations, the element *MUST* require panic-free cleanup to be established across full route operations—including any admitted serialized owned-value runtime adapter acting within its wire or allocation-provider role and every reached dependency—so that each covered type and operation is admitted, or the route or setup is refused by name, under the common guarantee-scope, releaser-bound evidence, and unestablished-guarantee refusal requirements in the <<sec-scope-ssr-runtime-panic-free-guarantee,panic-free cleanup guarantee scope>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-dc16,DC16>>)
+
+[.rule-id]
+~<<req-ssr-ordinary-route-nonwaiting-established,[req&#126;ssr-ordinary-route-nonwaiting-established&#126;1]>>~
+
+[[req-ssr-ordinary-route-nonwaiting-established]]
+[.specitem,oft-sid="req~ssr-ordinary-route-nonwaiting-established~1",oft-title="Where a route requires route-wide non-waiting release, the element requires it established across full route operations",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Where a route requires non-waiting release on its route-wide operations, the element *MUST* require non-waiting release at the submitting operation to be established across full route operations—including any admitted serialized owned-value runtime adapter acting within its wire or allocation-provider role and every reached dependency—so that each covered type and operation is admitted, or the route or setup is refused by name, under the shared guarantee-scope, releaser-bound evidence, and unestablished-guarantee refusal rules in the <<sec-scope-ssr-runtime-panic-free-guarantee,panic-free cleanup guarantee scope>>.
+
+On routes requiring non-waiting release whose value release can wait, the non-waiting boundary applies at the submitting operation while the initialization-created autonomous release service worker executes the value's disclosed wait; submission to that service is governed separately for allocating lease drops by <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff,non-waiting drop submits waiting releases to service>> and for all other non-inline destruction paths by <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-handed-over,non-waiting route hands deferred destruction to service>> and <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-service-performs-pending,release service performs submitted destructions as cleanup>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-dc17,DC17>>)
+
+NOTE: *Evidence cross-check.* <<case-dc17,DC17>> reviews both the inline non-waiting proof chains and the submission-path boundary separating non-waiting submitting operations from the autonomous release service worker's disclosed waits (see also <<deferred-release-admission.adoc#case-dr3,DR3>> and <<destruction-outcomes-and-external-code.adoc#case-dp8,DP8>>).
+
+[.rule-id]
+~<<req-ssr-ordinary-helper-panic-free-established,[req&#126;ssr-ordinary-helper-panic-free-established&#126;1]>>~
+
+[[req-ssr-ordinary-helper-panic-free-established]]
+[.specitem,oft-sid="req~ssr-ordinary-helper-panic-free-established~1",oft-title="Where an assured helper admission requires panic-free cleanup, the element requires it established across actual helper-transitive operations",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Where an assured helper admission requires panic-free cleanup as an explicit claim dependency across the helper's actual transitive operations on affected routes (the related items below), the element *MUST* require panic-free cleanup to be established across those actual helper-transitive operations—including any admitted serialized owned-value runtime adapter acting within its wire or allocation-provider role and every reached dependency—so that each covered type and operation is admitted, or the route or setup is refused by name, under the common guarantee-scope, releaser-bound evidence, and unestablished-guarantee refusal requirements in the <<sec-scope-ssr-runtime-panic-free-guarantee,panic-free cleanup guarantee scope>>.
+
+* Requirements from xref:../../basics/resources/resource-guarantees-composition.adoc#req-ssr-assured-helper-dependencies-named[helper exhaustion named in contract] through xref:../../basics/resources/resource-guarantees-composition.adoc#req-ssr-assured-helper-cleanup-named-in-package[helper cleanup named in package].
+* All requirements in xref:../../basics/resources/resource-guarantees-required.adoc[required resource guarantees].
+
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-dc18,DC18>>, <<case-dc19,DC19>>)
+
+[[sec-destruction-class-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-dc1]]DC1
+| test
+a|
+* Setup: attempt to register five message types on a native route (keeping the type-level admission check distinct from single-instance drop work and verifying refusal does not rely on conservative `core::mem::needs_drop::<T>()` alone): (a) a type with an explicit `impl Drop`, (b) an aggregate `struct Outer(Inner)` with no explicit `impl Drop` where only `Inner` implements a non-allocating `Drop`, (c) an enum `enum Msg { Empty, Full(Inner) }` where only `Full(Inner)` drops `Inner` (even when only `Empty` values would be constructed at runtime), (d) a `Copy`/no-drop control type, and (e) a control whose `Inner` field's drop is statically suppressed (`struct Suppressed(core::mem::ManuallyDrop<Inner>)` with no explicit `impl Drop`, satisfying all other native layout and wire checks). (Once-only destruction on serialized routes is verified separately by <<value-ending-and-single-destruction.adoc#case-do1,DO1>>–<<value-ending-and-single-destruction.adoc#case-do9,DO9>>.)
+* Expect: setup refuses (a), (b) and (c) on the native route (one valid initialized variant reaching `Drop` suffices for type-level refusal), and admits controls (d) and (e) on the no-destructor check when all other native checks pass.
+a|
+* <<req-ssr-heap-slot-types,Refuse native payload types that need destruction>>
+
+| [[case-dc2]]DC2
+| test
+a|
+* Setup: configure a heap-free serialized route paired with a wire whose declaration states allocation in that direction.
+* Expect: setup refuses the route before entering runtime mode.
+a|
+* <<req-ssr-heap-free-wire-allocation-refused,Heap-free route refuses an allocating wire>>
+
+| [[case-dc3]]DC3
+| test
+a|
+* Setup: configure a named heap-free serialized route with an allocating wire in that direction.
+* Expect: the returned setup refusal error explicitly names the refused route.
+a|
+* <<req-ssr-heap-free-wire-refusal-names-route,Allocating-wire refusal names the route>>
+
+| [[case-dc4]]DC4
+| test
+a|
+* Setup: configure a heap-free serialized route with a named message type and an allocating wire in that direction.
+* Expect: the returned setup refusal error explicitly names the message type.
+a|
+* <<req-ssr-heap-free-wire-refusal-names-type,Allocating-wire refusal names the type>>
+
+| [[case-dc5]]DC5
+| test
+a|
+* Setup: configure a heap-free serialized route with a named allocating wire in that direction.
+* Expect: the returned setup refusal error explicitly names the allocating wire.
+a|
+* <<req-ssr-heap-free-wire-refusal-names-wire,Allocating-wire refusal names the wire>>
+
+| [[case-dc6]]DC6
+| test
+a|
+* Setup: configure a heap-free serialized route with (a) a type without a destructor and (b) a type with a destructor whose wire states a heap-free claim for that direction, satisfying all other route requirements.
+* Expect: setup admits both types on the heap-free route.
+a|
+* <<req-ssr-heap-free-type-admitted-on-wire-claim,Heap-free route admits types on wire's claim>>
+
+| [[case-dc7]]DC7
+| heap-window
+a|
+* Setup: arm the global heap window and destroy decoded values on a heap-free serialized route across post-decode refusal, overflow and lease drop.
+* Expect: zero heap allocations occur during destruction.
+a|
+* <<req-ssr-heap-free-destruction,Heap-free serialized destruction acquires no heap>>
+
+| [[case-dc8]]DC8
+| heap-window
+a|
+* Setup: arm the global heap window and destroy decoded values on a heap-free serialized route across all ending transitions.
+* Expect: zero heap deallocations occur during destruction.
+a|
+* <<req-ssr-heap-free-destruction-no-release,Heap-free serialized destruction releases no heap>>
+
+| [[case-dc9]]DC9
+| heap-window
+a|
+* Setup: arm the heap-window reporter on an allocating serialized route (including an admitted serialized owned-value runtime adapter) with no panic-free cleanup requested, and run destruction on both the ending path and the release service.
+* Expect: destruction succeeds and reports all heap activity under the route's declared heap class without requiring unrequested panic-free cleanup.
+a|
+* <<req-ssr-ordinary-destruction-not-refused,Serialized destruction needs no unrequired panic-free cleanup>>
+
+| [[case-dc10]]DC10
+| test
+a|
+* Setup: register an owning type (including one backed by an admitted serialized owned-value runtime adapter) lacking panic-free cleanup evidence on an allocating serialized route outside any assured helper scope and without route-level panic-free requirement.
+* Expect: setup admits the route and does not refuse ordinary serialized destruction for lacking unrequired panic-free cleanup.
+a|
+* <<req-ssr-ordinary-destruction-not-refused,Serialized destruction needs no unrequired panic-free cleanup>>
+
+| [[case-dc11]]DC11
+| review
+a|
+* Artifact: admission predicates and guarantee-evidence tables covering route-wide requirements versus assured helper scopes across type, wire, binding, provider and runtime-adapter chains.
+* Accept when: panic-free cleanup evidence is enforced whenever required by route policy or covered assured helper scope, and never demanded on ordinary allocating routes where neither applies.
+a|
+* <<req-ssr-ordinary-destruction-not-refused,Serialized destruction needs no unrequired panic-free cleanup>>
+
+| [[case-dc12]]DC12
+| test
+a|
+* Setup: register an owning type lacking non-waiting release evidence on an allocating serialized route that does not declare non-waiting release, outside any covered assured helper-transitive scope requiring non-waiting release (or with any such helper requirement shown unreachable in the configuration), with all other admission checks satisfied.
+* Expect: setup admits the route and does not refuse ordinary serialized destruction for lacking unrequired non-waiting release.
+a|
+* <<req-ssr-ordinary-destruction-not-refused-nonwaiting,Serialized destruction needs no unrequired non-waiting release>>
+
+| [[case-dc13]]DC13
+| test
+a|
+* Setup: register an owning type (including one produced, resized or released through an admitted serialized owned-value runtime adapter) on an allocating serialized route with no extra guarantee flags set.
+* Expect: setup admits the owning type for ordinary serialized destruction without imposing unrequested stronger guarantees.
+a|
+* <<req-ssr-ordinary-owning-type-admitted,Allocating route imposes no unrequested stronger guarantees>>
+
+| [[case-dc14]]DC14
+| heap-window
+a|
+* Setup: arm allocation tracking across wire, binding, allocation provider and admitted serialized owned-value runtime adapter on an allocating serialized route; run two separate trials with fresh decoded owning values carrying distinct IDs—destroying value A on the ending path and value B on the release service.
+* Expect: for each trial independently, the value's destructor runs once (`count == 1`) and every wire, binding, provider and adapter allocation owned by that value is freed with zero leaked bytes.
+a|
+* <<req-ssr-ordinary-destruction-frees-allocated,Destroying owning types frees all their allocations>>
+
+| [[case-dc15]]DC15
+| heap-window
+a|
+* Setup: arm the heap-window reporter on an allocating serialized route (with admitted runtime adapter) and inspect the allocation-domain and class attribution of every free executed during destruction.
+* Expect: every deallocation runs strictly under the route's declared policy and declared heap class.
+a|
+* <<req-ssr-ordinary-destruction-frees-under-policy,Allocation freeing follows the declared route policy>>
+
+| [[case-dc16]]DC16
+| review
+a|
+* Artifact: full transitive destruction call graph (message type, wire, binding, provider, admitted runtime adapter and reached dependencies) and panic-freedom evidence for routes declaring route-wide panic-free cleanup.
+* Accept when: panic-free cleanup is established across every reachable destructor and deallocation step on the route.
+a|
+* <<req-ssr-ordinary-route-panic-free-established,Route-wide panic-free cleanup established across operations>>
+
+| [[case-dc17]]DC17
+| review
+a|
+* Artifact: full transitive destruction call graph (message type, wire, binding, provider, admitted runtime adapter and reached dependencies), inline non-waiting proof chains, and the submission-path boundary separating submitting operations from the autonomous release service worker for routes declaring route-wide non-waiting release.
+* Accept when: for every reachable destruction step on the route, either (a) non-waiting release is established end-to-end across an eligible inline path, or (b) evidence establishes that the submitting operation reaches and completes the handoff to the initialization-created autonomous release service without waiting—lock-free, non-waiting, and panic-free—rejecting any enqueue or submission step that can itself wait (verified against <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff-no-wait,non-waiting drop submission>>, <<deferred-release-admission.adoc#req-ssr-nonwaiting-drop-handoff-lock-free,lock-free submission>>, <<deferred-release-admission.adoc#case-dr3,DR3>>, and <<destruction-outcomes-and-external-code.adoc#case-dp8,DP8>>), while identifying any permitted disclosed wait strictly on the autonomous release service worker separately under <<destruction-outcomes-and-external-code.adoc#req-ssr-destruction-service-performs-pending,release service performs submitted destructions as cleanup>>.
+a|
+* <<req-ssr-ordinary-route-nonwaiting-established,Route-wide non-waiting release established across operations>>
+
+| [[case-dc18]]DC18
+| test
+a|
+* Setup: register an owning type lacking established panic-free cleanup under a covered assured helper scope, contrasted with an owning type that establishes transitive panic-free cleanup.
+* Expect: setup refuses the unestablished type under the assured helper scope and admits the established one.
+a|
+* <<req-ssr-ordinary-helper-panic-free-established,Assured helper panic-free cleanup established transitively>>
+
+| [[case-dc19]]DC19
+| review
+a|
+* Artifact: helper-transitive destruction chains (type, wire, binding, provider, admitted runtime adapter and reached dependencies) and their panic-free cleanup evidence under covered assured helper scopes.
+* Accept when: panic-free cleanup is established transitively across every helper-reached destruction operation.
+a|
+* <<req-ssr-ordinary-helper-panic-free-established,Assured helper panic-free cleanup established transitively>>
+|===
+
+[[_local_requirement_sets]]
+== Local requirement scopes
+
+[[sec-scope-runtime-serialized-adapter-release-rules]]
+=== Serialized adapter allocation and release scope
+
+This scope covers serialized owned-value runtime-adapter role limits, adapter accounting rules, and five-part heap policy disclosures.
+As separate context outside this scope, Class 2 middleware waiver admission lives in xref:../../basics/resources/heap-waivers.adoc#sec-class2-waiver-gate[named waiver gate for Class 2].
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Adapter role boundaries
+| All requirements in xref:../../basics/resources/heap-adapters-and-roles.adoc[heap adapters and roles], excluding xref:../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[route class from adapter] and xref:../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-adapter-forbidden-claim-refused[forbidden adapter claim refused].
+
+| Adapter accounting rules
+| Requirements from xref:../../basics/resources/heap-waivers.adoc#req-ssr-heap-wire-adapter-included[wire adapter in heap class] through xref:../../basics/resources/heap-waivers.adoc#req-ssr-heap-provider-adapter-within-scope[provider adapter message scope].
+
+| Five-part heap policies
+| All requirements in xref:../../../../../basics/resources/heap-policies.adoc[five-part heap policies].
+|===
+
+[[sec-scope-ssr-runtime-panic-free-guarantee]]
+=== Route-wide panic-free cleanup guarantee and evidence scope
+
+This scope covers guarantee-scope preservation, assured-helper admission, releaser-bound evidence, and unestablished-guarantee refusal rules for route-wide and helper-transitive cleanup guarantees.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Guarantee-scope preservation
+| Requirements from xref:../../basics/resources/heap-invariants-and-guarantees.adoc#req-ssr-guarantee-not-narrowed[guarantee not silently narrowed] through xref:../../basics/resources/heap-invariants-and-guarantees.adoc#req-ssr-guarantee-helper-dependency-recorded[helper dependencies recorded distinctly], and xref:../../basics/resources/heap-invariants-and-guarantees.adoc#req-ssr-guarantee-narrow-not-broad[narrow evidence proves no broader guarantee], in xref:../../basics/resources/heap-invariants-and-guarantees.adoc[heap invariants and guarantees].
+
+| Assured-helper admission and refusal
+| Requirements from xref:../../basics/resources/resource-guarantees-composition.adoc#req-ssr-assured-helper-admission[assured helper admission evidence] through xref:../../basics/resources/resource-guarantees-composition.adoc#req-ssr-assured-helper-refusal-named[assured helper refusal named].
+
+| Established guarantee evidence
+| All requirements in xref:../../basics/resources/resource-guarantees-established.adoc[established resource guarantees], excluding xref:../../basics/resources/resource-guarantees-established.adoc#req-ssr-guarantee-evidence-transitive[transitive guarantee evidence].
+
+| Guarantee admission and named refusals
+| Requirements from xref:../../basics/resources/resource-guarantees-admission.adoc#req-ssr-guarantee-admitted[established guarantee admitted] through xref:../../basics/resources/resource-guarantees-admission.adoc#req-ssr-guarantee-refusal-names-lacking-part[refusal names lacking component].
+|===

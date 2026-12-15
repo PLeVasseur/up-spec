@@ -1,0 +1,1083 @@
+= Binding lifecycle: middleware permits, waivers and lazy state
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+A binding's own code uses no heap on native paths in runtime mode; heap use inside its middleware is allowed only as a declared Class 2 permit that a named waiver admits.
+This page states how far a waiver reaches, how binding and middleware heap use is declared and reported, and what set-up work a binding finishes before its transition to running returns.
+
+Part of xref:README.adoc[the binding lifecycle requirements].
+
+[[neutral-transport-overlay]]
+== Overlay on the neutral transport chapters
+
+Each row below maps an ASIL B safety item in the binding-lifecycle chapters to the neutral Owned or Zero-Copy transport items it relates to, stating whether it refines them or adds a complementary bound; each neutral item binds every binding on its own terms, and both obligations hold together.
+Safety items link to neutral items, never the other way.
+A pull receive on either neutral transport has three outcomes: a frame, the empty outcome, or an error that carries a `UCode`; the safety items below add that none of the three is fabricated while queued traffic, work budget and genuine owner capacity remain.
+
+[cols="1,1",options="header"]
+|===
+| Safety item (ASIL B) | Related neutral item and relation
+
+| <<frame-drop.adoc#req-ssr-binding-drop-releases-own-once,Drop releases the binding's frame storage>>
+| Refines: xref:../../../../../../up-l1/utransport-owned/receive-and-teardown.adoc#req-utransport-owned-release-storage-available[Frame release returns storage to Owned binding]
+
+| <<frame-drop.adoc#req-ssr-binding-drop-releases-own-at-most-once,Drop releases frame storage at most once>>
+| Refines: xref:../../../../../../up-l1/utransport-owned/receive-and-teardown.adoc#req-utransport-owned-release-at-most-once[Owned release reclaims frame storage at most once]
+
+| <<frame-drop.adoc#req-ssr-binding-drop-releases-only-own,Drop releases only the binding's frame storage>>
+| Refines: xref:../../../../../../up-l1/utransport-owned/receive-and-teardown.adoc#req-utransport-owned-release-nothing-else[Frame release reclaims only that frame's storage]
+
+| <<drop-panics-bounds-and-retirement.adoc#req-ssr-binding-receive-ordinary-result,Pull receive returns ordinary results, never fabricated>>
+| Refines (while queued traffic, work budget and genuine owner capacity remain): xref:../../../../../../up-l1/utransport-owned/receive-and-teardown.adoc#req-utransport-owned-pull-one-of-three[Owned pull yields frame, empty, or error], xref:../../../../../../up-l1/utransport-owned/receive-and-teardown.adoc#req-utransport-owned-pull-empty-outcome[Owned pull on empty queue returns empty], xref:../../../../../../up-l1/utransport-zerocopy/receive-and-teardown.adoc#req-utransport-zerocopy-pull-one-of-three[Pull receive returns frame, empty outcome, or error] and xref:../../../../../../up-l1/utransport-zerocopy/receive-and-teardown.adoc#req-utransport-zerocopy-pull-empty-outcome[Fault-free pull on empty queue returns empty outcome]
+
+| <<drop-panics-bounds-and-retirement.adoc#req-ssr-binding-receive-per-call-bound,Pull receive call yields at most its bound>>
+| Complementary per-call work bound alongside FIFO ordering (neither implies the other; both hold independently): xref:../../../../../../up-l1/utransport-owned/receive-and-teardown.adoc#req-utransport-owned-pull-least-recent[Owned pull returns least recent queued frame] and xref:../../../../../../up-l1/utransport-zerocopy/receive-and-teardown.adoc#req-utransport-zerocopy-pull-least-recent[Pull receive returns least recent queued frame]
+|===
+
+[[sec-bl-overlay-release-correspondence]]
+=== How the drop rows line up with Owned release
+
+The drop rows refine the neutral Owned release items, and the two sides observe the same event from different ends, so it helps to fix what each counts and when.
+
+* *What is counted.* The safety items count the storage that the binding itself allocated for one received frame on a serialized route, under the route's declared heap class. The neutral items count the storage that the Owned binding provided for that frame. Where the binding allocates per frame, these are the same storage seen from two documents.
+* *When the release is observed.* The neutral items start from the Language Library's release of the received frame; on the safety side that release is the frame's drop. What happens next depends on the release branch of xref:frame-drop.adoc#sec-bl-frame-drop-release-branches[the drop's release branches]. On the on-path branch, and on the immediate branch where the binding releases at once, the storage is available for later frames by the time the drop returns. On a deferred branch, the drop only submits the release: the storage stays charged to the route until the deferred return's physical completion is confirmed, and only then is it available for later frames, exactly once.
+* *What this means for the Owned fixture.* The neutral reuse test (xref:../../../../../../up-l1/utransport-owned/receive-and-teardown.adoc#case-orel1[OREL1]) holds receive storage at exactly the queue depth and expects every frame to be accepted while each earlier frame is released, without itself defining an asynchronous deferred-return barrier. On a deferred branch, dropping a frame returns immediately without waiting while the storage remains charged until confirmed physical completion publishes its single `+1` credit restoration. An ASIL B deferred-branch test therefore separates two schedules, keeping all waiting off the drop path: a *reuse schedule* (matching OREL1), where the test harness waits off the drop path for visible credit restoration before injecting the next arrival, and a *pressure schedule*, where the harness holds restoration pending and checks the route's chosen overflow outcome.
+
+.One receive slot, deferred branch (two schedules)
+====
+A route requires non-waiting release, holds receive storage for exactly one frame, and declares an overflow policy (for example, reject-newest).
+The binding has no evidence that immediate release of its per-frame buffer cannot wait, so every release takes the deferred branch and the drop path never waits.
+
+*Schedule 1 — Reuse test (OREL1 barrier in the harness, off the drop path):*
+
+. Frame A arrives and occupies the slot (outstanding charge = `1`).
+. The application drops A. The drop transfers A's buffer to deferred return and returns at once without waiting (outstanding charge = `1`; nothing is available yet).
+. The test harness — outside the drop path — waits until the release service completes A's return, confirms completion, and publishes its single `+1` credit restoration (outstanding charge = `0`).
+. Only after that visible restoration does the harness inject Frame B; B takes the slot cleanly with no capacity refusal.
+
+*Schedule 2 — Pressure test (restoration held pending):*
+
+. Frame A arrives and occupies the slot (outstanding charge = `1`).
+. The application drops A; the drop transfers A's buffer to deferred return and returns at once without waiting, while the harness holds A's restoration pending (outstanding charge = `1`).
+. Frame B arrives while A's return is still pending. A's slot is *not* reused for B; because the route has zero uncharged slots, B receives the route's declared overflow outcome (for example, refusal under reject-newest — the charge doing its job, not early reuse and not a lost release).
+. The harness then releases A's completion, and its single `+1` credit restoration publishes (outstanding charge = `0`), freeing the slot for a later arrival.
+
+In both schedules, the drop path never waits, A's slot is never both charged to A and handed to another frame, and A's release is credited exactly once upon published completion.
+====
+
+[[sec-middleware-waivers]]
+== Middleware allocation permits and waivers
+
+A middleware allocation permit takes effect only through a matching named waiver on *every* route that carries it—whether the route's aggregate derived heap class is Class 2 (native or non-allocating serialized route) or Class 3 (mixed serialized route whose wire, binding code or allocation provider also allocates)—and the element refuses the transition when a matching waiver is missing, naming the transport, route and permit (transition gate and diagnostic fields: xref:../../../basics/resources/heap-waivers.adoc#req-ssr-waiver-required[middleware heap needs a named waiver], xref:../../../basics/resources/heap-waivers.adoc#req-ssr-waiver-missing-transition-refused[transition refused without matching named middleware waivers], xref:../../../basics/resources/heap-waivers.adoc#req-ssr-waiver-refusal-names-transport[missing middleware-waiver refusal names the affected transport], xref:../../../basics/resources/heap-waivers.adoc#req-ssr-waiver-refusal-names-route[missing middleware-waiver refusal names the affected route] and xref:../../../basics/resources/heap-waivers.adoc#req-ssr-waiver-refusal-names-permit[missing middleware-waiver refusal names unwaived declared permit]).
+
+[[sec-bl-waiver-scope]]
+=== Waiver scope
+
+A waiver admits only what its permit names and grants no permission beyond it: setup refuses every detectable overreach configuration at transition (<<case-bl1,BL1>>), while an improperly filed integrator justification outside the permit admits nothing additional even where the improper filing itself is undetectable by the element (xref:../../../../../elements/up-rust/assumptions-of-use/allocation-permits-and-waivers.adoc#aou-seooc-waiver-scope-only[waiver scope assumption]).
+
+.What a waiver can and cannot admit
+[cols="3,3",options="header"]
+|===
+| A waiver admits only the permit's exact | Rule
+
+| Class 2 middleware lifecycle operations
+| <<req-ssr-waiver-scope,operations>>
+
+| allocation domain, finite resource envelope and wait domain
+| <<req-ssr-waiver-scope-allocation-domain,allocation domain>>; <<req-ssr-waiver-scope-resource-envelope,resource envelope>>; <<req-ssr-waiver-scope-wait-domain,wait domain>>
+
+| narrow allocator-exhaustion outcome
+| <<req-ssr-waiver-scope-exhaustion-outcome,exhaustion outcome>>
+|===
+
+[cols="3,3",options="header"]
+|===
+| A waiver never admits | Rule
+
+| allocation in element, binding or wire code, or a wire that declares allocation on a native route
+| <<req-ssr-waiver-scope-no-own-allocation,own-code allocation>>; <<req-ssr-waiver-scope-no-native-wire-allocation,allocating wire on native route>>
+
+| a panic or abort in element, binding or wire code, or an unsafe foreign unwind
+| <<req-ssr-waiver-scope-no-own-code-panic,own-code panic>>; <<req-ssr-waiver-scope-no-own-code-abort,own-code abort>>; <<req-ssr-waiver-scope-no-foreign-unwind,foreign unwind>>
+
+| a non-exhaustion middleware panic, an unrelated known failure, or a termination that conflicts with a required guarantee or process-survival claim
+| <<req-ssr-waiver-scope-no-middleware-panic,middleware panic>>; <<req-ssr-waiver-scope-no-unrelated-known-failure,unrelated known failure>>; <<req-ssr-waiver-no-conflicting-termination,conflicting termination>>
+|===
+
+The element can answer only for its own code.
+So a waiver covers only what middleware does inside itself for the exact operations, allocation domain, finite envelope and narrow allocator-exhaustion resource policy that its permit states.
+
+Any non-exhaustion known failure or panic of middleware, unsafe foreign unwind or own-code panic is outside what a permit names, so no waiver covers it (xref:../../../../../elements/up-rust/assumptions-of-use/allocation-permits-and-waivers.adoc#aou-seooc-waiver-scope-only[no waiver covers known binding or middleware anomalies], xref:../../../../../elements/up-rust/assumptions-of-use/allocation-permits-and-waivers.adoc#aou-seooc-waiver-no-non-allocator-failure[no waiver covers non-allocator known failures] and xref:../../../../../elements/up-rust/assumptions-of-use/allocation-permits-and-waivers.adoc#aou-seooc-waiver-no-outside-permit[no waiver covers anything beyond its permit]).
+
+A serialized route's heap class admits only the allocation that the route declares, and nothing that a native operation causes.
+
+[[sec-scope-ssr-waiver-scope-boundaries]]
+==== Compiled waiver scope boundaries and unrelated-failure exclusion requirements
+
+These rules state the Class 2 waiver scope checks: the permit-inclusion bounds and the exclusion bounds, including own-code panic and abort.
+Only conflicting disclosed termination outcomes sit outside this scope, in <<req-ssr-waiver-no-conflicting-termination,waiver admits no conflicting termination>>.
+
+[.rule-id]
+~<<req-ssr-waiver-scope,[req&#126;ssr-waiver-scope&#126;1]>>~
+
+[[req-ssr-waiver-scope]]
+[.specitem,oft-sid="req~ssr-waiver-scope~1",oft-title="A waiver admits no more than the middleware lifecycle operations that its permit names",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit more than the exact Class 2 middleware lifecycle operations that its permit names (xref:../../../basics/resources/README.adoc#sec-scope-ssr-waiver-class2-permit-and-policy[waiver Class 2 permit and policy requirements]).
+
+Allocation that a serialized route declares for its wire, its binding or its allocation provider (xref:../../../../../../basics/resources/memory-providers.adoc#req-sdk-owned-frame-provider-selection[Pluggable-Wire provider selection] states what an allocation provider is) is admitted by that route's heap class (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class] and xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class from wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[heap class derived from the binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[heap class derived from each provider] and xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[route heap class derivation includes admitted runtime adapters]), and by no waiver; Class 2 allocation inside middleware under a permit needs a waiver on every route, as xref:../../../basics/resources/heap-waivers.adoc#req-ssr-waiver-required[Middleware heap needs a named waiver] states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-allocation-domain,[req&#126;ssr-waiver-scope-allocation-domain&#126;1]>>~
+
+[[req-ssr-waiver-scope-allocation-domain]]
+[.specitem,oft-sid="req~ssr-waiver-scope-allocation-domain~1",oft-title="A waiver admits no more than the allocation domain that its permit names",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit more than the exact allocation domain that its permit names (xref:../../../basics/resources/README.adoc#sec-scope-ssr-waiver-class2-permit-and-policy[waiver Class 2 permit and policy requirements]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-resource-envelope,[req&#126;ssr-waiver-scope-resource-envelope&#126;1]>>~
+
+[[req-ssr-waiver-scope-resource-envelope]]
+[.specitem,oft-sid="req~ssr-waiver-scope-resource-envelope~1",oft-title="A waiver admits no more than the justified finite resource envelope that its permit names",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit more than the exact justified finite resource envelope that its permit names (xref:../../../basics/resources/README.adoc#sec-scope-ssr-waiver-class2-permit-and-policy[waiver Class 2 permit and policy requirements]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-wait-domain,[req&#126;ssr-waiver-scope-wait-domain&#126;1]>>~
+
+[[req-ssr-waiver-scope-wait-domain]]
+[.specitem,oft-sid="req~ssr-waiver-scope-wait-domain~1",oft-title="A waiver admits no more than the declared wait domain that its permit names",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit more than the exact declared wait domain that its permit names (xref:../../../basics/resources/README.adoc#sec-scope-ssr-waiver-class2-permit-and-policy[waiver Class 2 permit and policy requirements]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-exhaustion-outcome,[req&#126;ssr-waiver-scope-exhaustion-outcome&#126;1]>>~
+
+[[req-ssr-waiver-scope-exhaustion-outcome]]
+[.specitem,oft-sid="req~ssr-waiver-scope-exhaustion-outcome~1",oft-title="A waiver admits no more than the narrow permitted allocator-exhaustion outcome that its permit names",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit more than the exact narrow permitted allocator-exhaustion outcome that its permit names (xref:../../../basics/resources/README.adoc#sec-scope-ssr-waiver-class2-permit-and-policy[waiver Class 2 permit and policy requirements]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-no-own-allocation,[req&#126;ssr-waiver-scope-no-own-allocation&#126;1]>>~
+
+[[req-ssr-waiver-scope-no-own-allocation]]
+[.specitem,oft-sid="req~ssr-waiver-scope-no-own-allocation~1",oft-title="A waiver admits no allocation in element, binding or wire code",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit allocation in element, binding or wire code.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-no-native-wire-allocation,[req&#126;ssr-waiver-scope-no-native-wire-allocation&#126;1]>>~
+
+[[req-ssr-waiver-scope-no-native-wire-allocation]]
+[.specitem,oft-sid="req~ssr-waiver-scope-no-native-wire-allocation~1",oft-title="A waiver admits no wire that declares allocation on a native route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit a wire that declares allocation on a native route.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-no-own-code-panic,[req&#126;ssr-waiver-scope-no-own-code-panic&#126;1]>>~
+
+[[req-ssr-waiver-scope-no-own-code-panic]]
+[.specitem,oft-sid="req~ssr-waiver-scope-no-own-code-panic~1",oft-title="A waiver admits no panic in element, binding or wire code",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit any panic in element, binding or wire code (xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-no-panic[binding code never panics on peer input] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-middleware-panic-unreachable[binding makes unclassified middleware panic paths unreachable], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code[exhaustion class excludes binding, element, wire panics], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code-abort[exhaustion class excludes binding, element, wire aborts], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-foreign-unwind[exhaustion class excludes unsafe foreign unwinding] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-other-middleware-paths[exhaustion class excludes other middleware panic paths]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-no-own-code-abort,[req&#126;ssr-waiver-scope-no-own-code-abort&#126;1]>>~
+
+[[req-ssr-waiver-scope-no-own-code-abort]]
+[.specitem,oft-sid="req~ssr-waiver-scope-no-own-code-abort~1",oft-title="A waiver admits no abort in element, binding or wire code",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit any abort in element, binding or wire code (xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-no-panic[binding code never panics on peer input] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-middleware-panic-unreachable[binding makes unclassified middleware panic paths unreachable], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code[exhaustion class excludes binding, element, wire panics], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code-abort[exhaustion class excludes binding, element, wire aborts], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-foreign-unwind[exhaustion class excludes unsafe foreign unwinding] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-other-middleware-paths[exhaustion class excludes other middleware panic paths]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-no-foreign-unwind,[req&#126;ssr-waiver-scope-no-foreign-unwind&#126;1]>>~
+
+[[req-ssr-waiver-scope-no-foreign-unwind]]
+[.specitem,oft-sid="req~ssr-waiver-scope-no-foreign-unwind~1",oft-title="A waiver admits no unsafe foreign unwind",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit any unsafe foreign unwind (xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-no-panic[binding code never panics on peer input] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-middleware-panic-unreachable[binding makes unclassified middleware panic paths unreachable], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code[exhaustion class excludes binding, element, wire panics], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code-abort[exhaustion class excludes binding, element, wire aborts], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-foreign-unwind[exhaustion class excludes unsafe foreign unwinding] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-other-middleware-paths[exhaustion class excludes other middleware panic paths]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-no-middleware-panic,[req&#126;ssr-waiver-scope-no-middleware-panic&#126;1]>>~
+
+[[req-ssr-waiver-scope-no-middleware-panic]]
+[.specitem,oft-sid="req~ssr-waiver-scope-no-middleware-panic~1",oft-title="A waiver admits no non-exhaustion middleware panic",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit any non-exhaustion middleware panic (xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-no-panic[binding code never panics on peer input] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-middleware-panic-unreachable[binding makes unclassified middleware panic paths unreachable], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code[exhaustion class excludes binding, element, wire panics], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code-abort[exhaustion class excludes binding, element, wire aborts], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-foreign-unwind[exhaustion class excludes unsafe foreign unwinding] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-other-middleware-paths[exhaustion class excludes other middleware panic paths]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[.rule-id]
+~<<req-ssr-waiver-scope-no-unrelated-known-failure,[req&#126;ssr-waiver-scope-no-unrelated-known-failure&#126;1]>>~
+
+[[req-ssr-waiver-scope-no-unrelated-known-failure]]
+[.specitem,oft-sid="req~ssr-waiver-scope-no-unrelated-known-failure~1",oft-title="A waiver admits no unrelated known failure",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit any unrelated known failure (xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-no-panic[binding code never panics on peer input] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-middleware-panic-unreachable[binding makes unclassified middleware panic paths unreachable], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code[exhaustion class excludes binding, element, wire panics], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-own-code-abort[exhaustion class excludes binding, element, wire aborts], xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-foreign-unwind[exhaustion class excludes unsafe foreign unwinding] and xref:../interface/binding-scope-and-qos.adoc#req-ssr-binding-exhaustion-class-excludes-other-middleware-paths[exhaustion class excludes other middleware panic paths]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+==== Conflicting disclosed termination exclusion
+
+[[ref-waiver-conflict-refusal-fields]]
+*Guarantee-conflict refusal fields and exclusion checks.*
+A guarantee-conflict refusal names the conflicting permit or policy (xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-refusal-names-permit[refusal names conflicting permit or policy]), operation (xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-refusal-names-operation[refusal names the operation]), protected route or composition (xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-refusal-names-protected[refusal names protected route or composition]), claim (xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-refusal-names-claim[refusal names the claim]), scope (xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-refusal-names-scope[refusal names the scope]), domain (xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-refusal-names-domain[refusal names the domain]) and phase (xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-refusal-names-phase[refusal names the phase]); missing or ambiguous conflict-exclusion facts establish no required claim (xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-missing-fact-no-claim[missing conflict-exclusion fact establishes no claim], xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-ambiguous-fact-no-claim[ambiguous conflict-exclusion fact establishes no claim]).
+
+[.rule-id]
+~<<req-ssr-waiver-no-conflicting-termination,[req&#126;ssr-waiver-no-conflicting-termination&#126;1]>>~
+
+[[req-ssr-waiver-no-conflicting-termination]]
+[.specitem,oft-sid="req~ssr-waiver-no-conflicting-termination~1",oft-title="A waiver admits no operation whose disclosed termination conflicts with a required guarantee or survival claim",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST NOT* let a waiver admit any operation whose disclosed termination outcome conflicts with an overlapping required guarantee or process-survival claim (xref:../../../basics/resources/resource-guarantees-composition.adoc#req-ssr-guarantee-conflict-refused[termination conflicts refused in every strict-mode state]).
+
+Refusal diagnostic fields and conflict-exclusion evidence follow <<ref-waiver-conflict-refusal-fields,guarantee-conflict refusal fields and exclusion checks>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-bl1,BL1>>, <<case-bl16,BL16 (Waivers)>>)
+
+[[sec-bl-waiver-scope-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bl1]]BL1
+| test
+a|
+* Setup: attach a Class 2 middleware waiver matching a valid permit, then construct separate detectable overreach configurations attempting to extend admission beyond the permit's exact operations, allocation domain, finite resource envelope, wait domain or narrow exhaustion outcome; separately present element, binding or wire code allocation, an allocating wire on a native route, an element/binding/wire panic or abort, an unsafe foreign unwind, a non-exhaustion middleware panic, an unrelated known failure, and a terminating permit conflicting with an overlapping required guarantee or process-survival claim. Also construct the mixed serialized route (`binding code = none`, `middleware work = Class 2` permit, `wire = Class 3`) with a missing named waiver. Record evidence for any statically unrepresentable overreach or undetectable integrator filing and verify it in <<case-bl16,BL16 (Waivers)>>.
+* Stimulus: attempt setup and transition to runtime for each reachable overreach configuration with the waiver attached, and for the mixed Class 3 route with its Class 2 middleware permit unwaived.
+* Expect: every detectable overreach is refused despite the waiver and never admitted into runtime mode; the mixed Class 3 route with an unwaived Class 2 middleware permit is refused naming the transport, route and permit.
+a|
+* <<req-ssr-waiver-scope,Waiver admits only permit-named lifecycle operations>>
+* <<req-ssr-waiver-scope-allocation-domain,Waiver admits only the permit-named allocation domain>>
+* <<req-ssr-waiver-scope-resource-envelope,Waiver admits only the permit-named resource envelope>>
+* <<req-ssr-waiver-scope-wait-domain,Waiver admits only the permit-named wait domain>>
+* <<req-ssr-waiver-scope-exhaustion-outcome,Waiver admits only the permit-named exhaustion outcome>>
+* <<req-ssr-waiver-scope-no-own-allocation,Waiver bars element, binding or wire allocation>>
+* <<req-ssr-waiver-scope-no-native-wire-allocation,Waiver admits no allocating wire on native routes>>
+* <<req-ssr-waiver-scope-no-own-code-panic,Waiver bars element, binding or wire panic>>
+* <<req-ssr-waiver-scope-no-own-code-abort,Waiver bars element, binding or wire abort>>
+* <<req-ssr-waiver-scope-no-foreign-unwind,A waiver admits no unsafe foreign unwind>>
+* <<req-ssr-waiver-scope-no-middleware-panic,A waiver admits no non-exhaustion middleware panic>>
+* <<req-ssr-waiver-scope-no-unrelated-known-failure,A waiver admits no unrelated known failure>>
+* <<req-ssr-waiver-no-conflicting-termination,Waiver admits no conflicting termination>>
+
+| [[case-bl16]]BL16 (Waivers)
+| review
+a|
+* Artifact: the element's waiver-admission code, schema and mixed-route permit checks.
+* Accept when a waiver admits only the permit-named Class 2 middleware lifecycle operations, allocation domain, finite resource envelope, wait domain and narrow allocator-exhaustion outcome, and when every route carrying a Class 2 middleware permit (including a Class 3 mixed serialized route) requires a matching named waiver.
+* Accept when a waiver admits no element, binding or wire code allocation, no allocating wire on a native route, no element, binding or wire panic or abort, no unsafe foreign unwind, no non-exhaustion middleware panic, no unrelated known failure, and no operation whose disclosed termination outcome conflicts with an overlapping required guarantee or process-survival claim (including statically unrepresentable combinations and misfiled integrator justifications that grant no extra permission).
+a|
+* <<req-ssr-waiver-scope,Waiver admits only permit-named lifecycle operations>>
+* <<req-ssr-waiver-scope-allocation-domain,Waiver admits only the permit-named allocation domain>>
+* <<req-ssr-waiver-scope-resource-envelope,Waiver admits only the permit-named resource envelope>>
+* <<req-ssr-waiver-scope-wait-domain,Waiver admits only the permit-named wait domain>>
+* <<req-ssr-waiver-scope-exhaustion-outcome,Waiver admits only the permit-named exhaustion outcome>>
+* <<req-ssr-waiver-scope-no-own-allocation,Waiver bars element, binding or wire allocation>>
+* <<req-ssr-waiver-scope-no-native-wire-allocation,Waiver admits no allocating wire on native routes>>
+* <<req-ssr-waiver-scope-no-own-code-panic,Waiver bars element, binding or wire panic>>
+* <<req-ssr-waiver-scope-no-own-code-abort,Waiver bars element, binding or wire abort>>
+* <<req-ssr-waiver-scope-no-foreign-unwind,A waiver admits no unsafe foreign unwind>>
+* <<req-ssr-waiver-scope-no-middleware-panic,A waiver admits no non-exhaustion middleware panic>>
+* <<req-ssr-waiver-scope-no-unrelated-known-failure,A waiver admits no unrelated known failure>>
+* <<req-ssr-waiver-no-conflicting-termination,Waiver admits no conflicting termination>>
+|===
+
+[[sec-binding-lifecycle]]
+== Binding runtime allocation, frame return and bounds
+
+[[sec-bl-native-heap]]
+=== Heap use on native paths
+
+In runtime mode binding code, meaning the adapter's own code and its callbacks, acquires and releases no heap on any path that a native payload operation reaches.
+On every other path it uses heap only as a serialized route's declared heap class permits and setup admits (<<req-ssr-binding-no-heap,native acquisition>>, <<req-ssr-binding-no-heap-release,native release>>, <<req-ssr-binding-heap-other-paths,other-path acquisition>>, <<req-ssr-binding-heap-other-paths-release,other-path release>>).
+
+Binding code runs inside the process on every runtime path.
+So heap use there on a native path breaks runtime mode, as heap use in the element does (xref:../../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none[native paths use no heap in runtime mode], xref:../../payload-paths/native-heap-boundaries.adoc#req-ssr-heap-none-release[element releases no runtime heap on native paths]).
+
+A serialized route is permitted to allocate where it declares it and setup admits it.
+That permission cannot reach native work or metadata a native route shares.
+
+[.rule-id]
+~<<req-ssr-binding-no-heap,[req&#126;ssr-binding-no-heap&#126;1]>>~
+
+[[req-ssr-binding-no-heap]]
+[.specitem,oft-sid="req~ssr-binding-no-heap~1",oft-title="Binding code acquires no heap memory in runtime mode on a native path",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Native paths.*
+In runtime mode, binding code (the adapter's own code and callbacks) *MUST NOT* acquire heap memory on any path that a native payload operation causes, errors, cancellation, retirement and deferred release included.
+Relabeling adapter code or an adapter callback as middleware work does not satisfy this rule.
+
+*When the rules apply.*
+These rules bind the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl2,BL2>>, <<case-bl3,BL3>>)
+
+[.rule-id]
+~<<req-ssr-binding-no-heap-release,[req&#126;ssr-binding-no-heap-release&#126;1]>>~
+
+[[req-ssr-binding-no-heap-release]]
+[.specitem,oft-sid="req~ssr-binding-no-heap-release~1",oft-title="Binding code releases no heap memory in runtime mode on a native path",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Native paths.*
+In runtime mode, binding code (the adapter's own code and callbacks) *MUST NOT* release heap memory on any path that a native payload operation causes, errors, cancellation, retirement and deferred release included.
+Relabeling adapter code or an adapter callback as middleware work does not satisfy this rule.
+
+*When the rules apply.*
+These rules bind the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl2,BL2>>, <<case-bl4,BL4>>)
+
+[.rule-id]
+~<<req-ssr-binding-heap-other-paths,[req&#126;ssr-binding-heap-other-paths&#126;1]>>~
+
+[[req-ssr-binding-heap-other-paths]]
+[.specitem,oft-sid="req~ssr-binding-heap-other-paths~1",oft-title="Binding code acquires heap on other paths only as a serialized route's heap class permits",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Every other path.*
+In runtime mode, binding code *MUST NOT* acquire heap memory on any other path, except as a serialized route's declared heap class permits and setup admits (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class from wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[heap class derived from the binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[heap class derived from each provider] and xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[route heap class derivation includes admitted runtime adapters] and xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-checked[derived heap class checked against declaration]).
+
+*When the rules apply.*
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl2,BL2>>, <<case-bl5,BL5>>)
+
+[.rule-id]
+~<<req-ssr-binding-heap-other-paths-release,[req&#126;ssr-binding-heap-other-paths-release&#126;1]>>~
+
+[[req-ssr-binding-heap-other-paths-release]]
+[.specitem,oft-sid="req~ssr-binding-heap-other-paths-release~1",oft-title="Binding code releases heap on other paths only as a serialized route's heap class permits",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Every other path.*
+In runtime mode, binding code *MUST NOT* release heap memory on any other path, except as a serialized route's declared heap class permits and setup admits (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class from wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[heap class derived from the binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[heap class derived from each provider] and xref:../../../basics/resources/heap-adapters-and-roles.adoc#req-ssr-heap-route-class-from-adapter[route heap class derivation includes admitted runtime adapters] and xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-checked[derived heap class checked against declaration]).
+
+*When the rules apply.*
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl2,BL2>>, <<case-bl6,BL6>>)
+
+[[sec-bl-native-heap-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bl2]]BL2
+| heap-window
+a|
+* Setup: each target and configuration that the binding's qualification record claims (record configuration evidence for any unsupported native or serialized route kind).
+* Stimulus: drive reachable native and serialized traffic under a heap window, tracing heap operations attributable to binding code separately from test harness and Class 2 middleware activity.
+* Expect: zero heap acquisition or release in binding code on native paths, and on other paths only what a serialized route's declared heap class permits and setup admits.
+a|
+* <<req-ssr-binding-no-heap,Native-path binding code acquires no runtime heap>>
+* <<req-ssr-binding-no-heap-release,Native-path binding code releases no runtime heap>>
+* <<req-ssr-binding-heap-other-paths,Other-path heap acquisition only as heap class permits>>
+* <<req-ssr-binding-heap-other-paths-release,Other-path heap release only as heap class permits>>
+
+| [[case-bl3]]BL3
+| heap-window
+a|
+* Fixture N: for each binding supporting native routes (record evidence if none), drive native traffic with errors, cancellation, peer join and restart, retirement and deferred release under a heap window, separating test harness and middleware activity.
+* Expect: zero heap acquisition in binding code and callbacks; any admitted middleware lifecycle allocation is reported apart under its exact Class 2 permit and operation.
+| <<req-ssr-binding-no-heap,Native-path binding code acquires no runtime heap>>
+
+| [[case-bl4]]BL4
+| heap-window
+a|
+* Fixture N (see <<case-bl3,BL3>>).
+* Expect: zero heap release in binding code and callbacks; any admitted middleware lifecycle release is reported apart under its exact Class 2 permit and operation.
+| <<req-ssr-binding-no-heap-release,Native-path binding code releases no runtime heap>>
+
+| [[case-bl5]]BL5
+| heap-window
+a|
+* Setup: record configuration evidence where no serialized or non-native path is supported.
+* Stimulus: drive traffic on every non-native path, serialized routes included, under a heap window, separating harness and Class 2 middleware activity.
+* Expect: binding code acquires heap only as a serialized route's declared heap class permits and setup admits, and not at all where no class admits it.
+* Expect, on a serialized route: the binding's declared allocation is reported as these items state:
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-class[Report heap class]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-wire-allocates[Startup report says whether the wire allocates]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-binding-allocates[Startup report says whether the binding allocates]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-provider-allocates[Startup report says whether the provider allocates]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-class2-permit[Report permit identity]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-class2-operations[Report permit operations]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-class2-domain[Report permit domain]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-class2-envelope[Report permit envelope]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-class2-policy[Report permit policy]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-class2-exposure[Report exhaustion exposure]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-class2-exposure-apart[Report exposure apart]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-startup-report-policies[Report policies and unknowns]
+** xref:../../../../../../basics/resources/heap-refusals-and-reports.adoc#req-sdk-heap-route-report-binding-policy[Report shows the binding's declared policy]
+| <<req-ssr-binding-heap-other-paths,Other-path heap acquisition only as heap class permits>>
+
+| [[case-bl6]]BL6
+| heap-window
+a|
+* Setup: record configuration evidence where no serialized or non-native path is supported.
+* Stimulus: drive traffic on every non-native path, serialized routes included, under a heap window, separating harness and Class 2 middleware activity.
+* Expect: binding code releases heap only as a serialized route's declared heap class permits and setup admits, and not at all where no class admits it.
+| <<req-ssr-binding-heap-other-paths-release,Other-path heap release only as heap class permits>>
+|===
+
+[[sec-bl-middleware-heap]]
+=== Middleware heap permits and reports
+
+Each binding declares every runtime heap acquisition, resize and release inside its middleware as a Class 2 permit, stating Class 2 (never Class 1 `none`) as the runtime heap class covering that middleware work (<<req-ssr-binding-middleware-heap-permit,acquisitions>>, <<req-ssr-binding-middleware-heap-permit-resize,resizes>>, <<req-ssr-binding-middleware-heap-permit-release,releases>>, <<req-ssr-binding-middleware-heap-permit-class2,middleware work is Class 2>>).
+Binding code's own heap declaration, the middleware Class 2 permit, and the route's overall derived heap class are distinct: the route's derived class combines every participant—wire, binding, provider and admitted adapter (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-derived[class from wires], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-binding[class from binding], xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-route-class-from-providers[class from providers]).
+
+*Example (mixed serialized route).*
+A serialized route uses a heap-free binding (`binding code = none`), a middleware carrying a Class 2 permit for deferred connection retirement (`middleware work = Class 2`, requiring a matching named waiver on every route that carries the permit—<<req-ssr-waiver-scope,waiver scope>>), and a serialized wire declaring on-path payload allocation (`wire = Class 3`).
+The binding states Class 2 (not `none`) for its middleware work, while the route's overall derived heap class is Class 3 because the wire allocates on-path; setup still checks the middleware Class 2 permit and named waiver (refusing the transition naming transport, route and permit if unwaived, <<case-bl1,BL1>>) alongside the Class 3 wire declaration.
+
+.What a middleware Class 2 permit enumerates
+[cols="3,3",options="header"]
+|===
+| For each middleware lifecycle operation | Rule
+
+| the operation and its trigger
+| <<req-ssr-binding-middleware-heap-permit-operations,operation>>; <<req-ssr-binding-middleware-heap-permit-triggers,trigger>>
+
+| its allocation domain and justified finite resource envelope
+| <<req-ssr-binding-middleware-heap-permit-domain,domain>>; <<req-ssr-binding-middleware-heap-permit-envelope,envelope>>
+
+| its five-part resource and failure policy
+| <<req-ssr-binding-middleware-heap-permit-policy,policy>>
+
+| attribution that separates middleware from binding code
+| <<req-ssr-binding-middleware-heap-permit-attribution,attribution>>
+|===
+
+The binding reports each such acquisition, resize and release, separately from its own heap use (<<req-ssr-binding-middleware-heap-reported,acquisitions reported>>, <<req-ssr-binding-middleware-heap-resize-reported,resizes reported>>, <<req-ssr-binding-middleware-heap-release-reported,releases reported>>, <<req-ssr-binding-middleware-heap-reported-separately,reported apart>>).
+
+Allocation inside middleware is outside the binding's own code.
+So it is declared as a permit, admitted only by a waiver (xref:../../../basics/resources/heap-waivers.adoc#req-ssr-waiver-required[middleware heap needs a named waiver]), and reported apart from the binding's own.
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit,[req&#126;ssr-binding-middleware-heap-permit&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit~1",oft-title="Runtime heap acquisitions inside a binding's middleware are declared as a complete Class 2 permit",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Each binding *MUST* declare any runtime heap acquisition inside its middleware—including connection/local-view/descriptor lifecycle, notification/task bookkeeping and deferred work—as a complete Class 2 permit on every route that the middleware work affects (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+A permit discloses that middleware activity and establishes no heap-free, availability, recovery or qualification guarantee.
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit-resize,[req&#126;ssr-binding-middleware-heap-permit-resize&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit-resize]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit-resize~1",oft-title="Runtime heap resizes inside a binding's middleware are declared as a complete Class 2 permit",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Each binding *MUST* declare any runtime heap resize inside its middleware—including connection/local-view/descriptor lifecycle, notification/task bookkeeping and deferred work—as a complete Class 2 permit on every route that the middleware work affects (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit-release,[req&#126;ssr-binding-middleware-heap-permit-release&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit-release]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit-release~1",oft-title="Runtime heap releases inside a binding's middleware are declared as a complete Class 2 permit",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Each binding *MUST* declare any runtime heap release inside its middleware—including connection/local-view/descriptor lifecycle, notification/task bookkeeping and deferred work—as a complete Class 2 permit on every route that the middleware work affects (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit-operations,[req&#126;ssr-binding-middleware-heap-permit-operations&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit-operations]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit-operations~1",oft-title="A binding's middleware Class 2 permit enumerates each middleware lifecycle operation",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding declares a Class 2 permit for middleware <<req-ssr-binding-middleware-heap-permit,acquisitions>>, <<req-ssr-binding-middleware-heap-permit-resize,resizes>> or <<req-ssr-binding-middleware-heap-permit-release,releases>>, the binding *MUST* enumerate each middleware lifecycle operation in that permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit-triggers,[req&#126;ssr-binding-middleware-heap-permit-triggers&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit-triggers]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit-triggers~1",oft-title="A binding's middleware Class 2 permit enumerates the trigger of each middleware lifecycle operation",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding declares a Class 2 permit for middleware <<req-ssr-binding-middleware-heap-permit,acquisitions>>, <<req-ssr-binding-middleware-heap-permit-resize,resizes>> or <<req-ssr-binding-middleware-heap-permit-release,releases>>, the binding *MUST* enumerate the trigger of each middleware lifecycle operation in that permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit-domain,[req&#126;ssr-binding-middleware-heap-permit-domain&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit-domain]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit-domain~1",oft-title="A binding's middleware Class 2 permit enumerates its allocation domain",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding declares a Class 2 permit for middleware <<req-ssr-binding-middleware-heap-permit,acquisitions>>, <<req-ssr-binding-middleware-heap-permit-resize,resizes>> or <<req-ssr-binding-middleware-heap-permit-release,releases>>, the binding *MUST* enumerate the allocation domain of each middleware lifecycle operation in that permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit-envelope,[req&#126;ssr-binding-middleware-heap-permit-envelope&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit-envelope]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit-envelope~1",oft-title="A binding's middleware Class 2 permit enumerates its justified finite resource envelope",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding declares a Class 2 permit for middleware <<req-ssr-binding-middleware-heap-permit,acquisitions>>, <<req-ssr-binding-middleware-heap-permit-resize,resizes>> or <<req-ssr-binding-middleware-heap-permit-release,releases>>, the binding *MUST* enumerate the justified finite resource envelope of each middleware lifecycle operation in that permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit-policy,[req&#126;ssr-binding-middleware-heap-permit-policy&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit-policy]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit-policy~1",oft-title="A binding's middleware Class 2 permit enumerates its five-part resource and failure policy",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding declares a Class 2 permit for middleware <<req-ssr-binding-middleware-heap-permit,acquisitions>>, <<req-ssr-binding-middleware-heap-permit-resize,resizes>> or <<req-ssr-binding-middleware-heap-permit-release,releases>>, the binding *MUST* enumerate the five-part resource and failure policy of each middleware lifecycle operation in that permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit-attribution,[req&#126;ssr-binding-middleware-heap-permit-attribution&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit-attribution]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit-attribution~1",oft-title="A binding's middleware Class 2 permit enumerates clear actor attribution separating middleware code from binding code",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding declares a Class 2 permit for middleware <<req-ssr-binding-middleware-heap-permit,acquisitions>>, <<req-ssr-binding-middleware-heap-permit-resize,resizes>> or <<req-ssr-binding-middleware-heap-permit-release,releases>>, the binding *MUST* enumerate clear actor attribution separating middleware code from binding code in that permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-permit-class2,[req&#126;ssr-binding-middleware-heap-permit-class2&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-permit-class2]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-permit-class2~1",oft-title="A binding's middleware work covered by a Class 2 permit is stated as Class 2 and not Class 1",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Where a binding declares a Class 2 permit for a route under <<req-ssr-binding-middleware-heap-permit,middleware heap acquisitions declared as Class 2 permit>>, <<req-ssr-binding-middleware-heap-permit-resize,middleware heap resizes declared as Class 2 permit>> or <<req-ssr-binding-middleware-heap-permit-release,middleware heap releases declared as Class 2 permit>>, the binding *MUST* state Class 2, and not Class 1 (`none`), as the runtime heap class covering the middleware work that its calls cause on that route (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class] and xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-binding-declares[binding heap class]; the route's overall derived heap class combines every participant—used wire directions, binding and used allocation providers, counting any admitted adapter within its wire or provider role).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl7,BL7>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-reported,[req&#126;ssr-binding-middleware-heap-reported&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-reported]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-reported~1",oft-title="Runtime heap acquisitions inside a binding's middleware are reported",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Each binding *MUST* report each runtime heap acquisition inside its middleware that it declares as a Class 2 permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl8,BL8>>, <<case-bl9,BL9>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-resize-reported,[req&#126;ssr-binding-middleware-heap-resize-reported&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-resize-reported]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-resize-reported~1",oft-title="Runtime heap resizes inside a binding's middleware are reported",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Each binding *MUST* report each runtime heap resize inside its middleware that it declares as a Class 2 permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl8,BL8>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-release-reported,[req&#126;ssr-binding-middleware-heap-release-reported&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-release-reported]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-release-reported~1",oft-title="Runtime heap releases inside a binding's middleware are reported",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+Each binding *MUST* report each runtime heap release inside its middleware that it declares as a Class 2 permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>).
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl8,BL8>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-heap-reported-separately,[req&#126;ssr-binding-middleware-heap-reported-separately&#126;1]>>~
+
+[[req-ssr-binding-middleware-heap-reported-separately]]
+[.specitem,oft-sid="req~ssr-binding-middleware-heap-reported-separately~1",oft-title="Reports of runtime heap use inside a binding's middleware are kept separate",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+When a binding reports a runtime heap acquisition, resize or release inside its middleware that it declares as a Class 2 permit (<<sec-scope-ssr-binding-middleware-heap-permit,binding middleware heap permit requirements>>), the binding *MUST* report it separately from the binding's own heap use.
+
+This rule binds the binding's transport from its own transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window (<<case-bl8,BL8>>, <<case-bl10,BL10>>)
+
+[[sec-scope-ssr-binding-middleware-heap-permit]]
+==== Binding middleware heap declaration, Class 2 permit and five-part policy requirements
+
+This scope gathers the binding heap-class declaration, Class 2 permit attachment and contents, and five-part wire, binding, and provider heap policy requirements.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Binding heap-class declaration
+| xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-binding-declares[Binding heap class] in xref:../../../../../../basics/resources/heap-classes-and-permits.adoc[heap classes and Class 2 permits]
+
+| Class 2 permit attachment and contents
+| xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-class2-permit[Class 2 permit attachment or same-route reference] through xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-class2-permit-policy[Permit names the five-part policy] in xref:../../../../../../basics/resources/heap-classes-and-permits.adoc[heap classes and Class 2 permits]
+
+| Five-part resource and failure policies
+| All requirements in xref:../../../../../../basics/resources/heap-policies.adoc[wire, binding and provider heap policies]
+|===
+
+xref:../../../../../../basics/resources/heap-policies.adoc#sec-policy-evidence-states[The policy evidence states and actor index] give the question structure and conditional-answer rules for the five-part policies.
+
+[[sec-bl-middleware-heap-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bl7]]BL7
+| review
+a|
+* Artifact: the binding's middleware Class 2 permit, route heap-class declarations and the code paths that reach middleware heap use.
+* Accept when every reached runtime middleware acquisition, resize and release is enumerated in a complete Class 2 permit with its lifecycle operation, trigger, allocation domain, justified finite resource envelope, five-part policy and clear middleware-versus-binding attribution.
+* Accept when every route carrying such a middleware permit states Class 2 (never Class 1 `none`) for that middleware work, and the route's overall derived heap class accurately combines all route participants (including any allocating wire or provider on a serialized route).
+a|
+* <<req-ssr-binding-middleware-heap-permit,Middleware heap acquisitions declared as Class 2 permit>>
+* <<req-ssr-binding-middleware-heap-permit-resize,Middleware heap resizes declared as Class 2 permit>>
+* <<req-ssr-binding-middleware-heap-permit-release,Middleware heap releases declared as Class 2 permit>>
+* <<req-ssr-binding-middleware-heap-permit-operations,Middleware Class 2 permit enumerates each lifecycle operation>>
+* <<req-ssr-binding-middleware-heap-permit-triggers,Middleware Class 2 permit enumerates each operation's trigger>>
+* <<req-ssr-binding-middleware-heap-permit-domain,Middleware Class 2 permit enumerates allocation domain>>
+* <<req-ssr-binding-middleware-heap-permit-envelope,Middleware Class 2 permit enumerates resource envelope>>
+* <<req-ssr-binding-middleware-heap-permit-policy,Middleware Class 2 permit enumerates five-part policy>>
+* <<req-ssr-binding-middleware-heap-permit-attribution,Middleware Class 2 permit attributes middleware versus binding>>
+* <<req-ssr-binding-middleware-heap-permit-class2,Middleware permit work is Class 2, never none>>
+
+| [[case-bl8]]BL8
+| heap-window
+a|
+* Setup: each target and configuration that the binding's qualification record claims (record evidence where the middleware performs no runtime heap activity, verified in <<case-bl7,BL7>>). Record baseline binding and middleware heap reports.
+* Stimulus: drive traffic that exercises every permitted middleware heap acquisition, resize and release.
+* Expect: every observed middleware acquisition, resize and release is reported, and every report is kept separate from the binding's own heap use.
+a|
+* <<req-ssr-binding-middleware-heap-reported,Middleware runtime heap acquisitions are reported>>
+* <<req-ssr-binding-middleware-heap-resize-reported,Middleware runtime heap resizes are reported>>
+* <<req-ssr-binding-middleware-heap-release-reported,Middleware runtime heap releases are reported>>
+* <<req-ssr-binding-middleware-heap-reported-separately,Middleware heap-use reports kept separate>>
+
+| [[case-bl9]]BL9
+| heap-window
+a|
+* Fixture N (see <<case-bl3,BL3>>).
+* Expect: each middleware lifecycle acquisition is reported under its exact Class 2 permit and operation.
+| <<req-ssr-binding-middleware-heap-reported,Middleware runtime heap acquisitions are reported>>
+
+| [[case-bl10]]BL10
+| heap-window
+a|
+* Fixture N (see <<case-bl3,BL3>>).
+* Expect: middleware lifecycle heap use is reported apart from the binding's own.
+| <<req-ssr-binding-middleware-heap-reported-separately,Middleware heap-use reports kept separate>>
+|===
+
+[[sec-bl-lazy-locks-idle]]
+=== Lazy state, first locks and idle threads
+
+Before its transition to running returns, a binding finishes the set-up work on its own state, and on every pre-existing middleware state that a runtime path can reach, that would otherwise happen on first traffic.
+The one exception is the intrinsic first use, in runtime mode, of a named middleware object that is itself created at runtime under an admitted Class 2 permit; that object cannot be forced or locked before it exists.
+
+.Set-up work completed before the transition to running returns
+[cols="3,3",options="header"]
+|===
+| The binding | Rule
+
+| forces its own lazy primitives, and every pre-existing middleware lazy primitive that a runtime path can reach
+| <<req-ssr-binding-lazy-forced,own lazy primitives>>; <<req-ssr-binding-middleware-lazy-forced,middleware lazy primitives>>
+
+| takes the first lock of each of its own locks, and of every pre-existing middleware lock that a runtime path can reach
+| <<req-ssr-binding-first-locks-taken,own first locks>>; <<req-ssr-binding-middleware-first-locks-taken,middleware first locks>>
+
+| performs or relies on first use in runtime mode only for a named runtime-created middleware object under an admitted Class 2 permit
+| <<req-ssr-binding-middleware-runtime-object-lazy-permit,runtime-created lazy primitive>>; <<req-ssr-binding-middleware-runtime-object-first-lock-permit,runtime-created lock>>
+
+| brings every thread and autonomous worker it started, a deferred-return worker included, to its idle ready state
+| <<req-ssr-binding-threads-idle,threads idle>>; <<req-ssr-binding-workers-idle,workers idle>>
+|===
+
+The element's own rule (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-lazy-forced[lazy state is forced before runtime mode]) would not hold if a binding left a lock or a thread to set itself up on first traffic, inside runtime mode.
+
+A lock or a lazy primitive of the middleware that sets itself up on first traffic does the same set-up work on the binding's runtime path, so the rule reaches each one that such a path can reach.
+
+A serialized route's declared allocation excuses no lazy first use on any path.
+
+[.rule-id]
+~<<req-ssr-binding-lazy-forced,[req&#126;ssr-binding-lazy-forced&#126;1]>>~
+
+[[req-ssr-binding-lazy-forced]]
+[.specitem,oft-sid="req~ssr-binding-lazy-forced~1",oft-title="A binding forces all of its own lazy primitives before running",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+A binding *MUST* force all of the binding's own lazy primitives before its transition to running returns, on every route.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window, fault-injection, review (<<case-bl11,BL11>>, <<case-bl12,BL12>>, <<case-bl17,BL17 (Lazy/Locks)>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-lazy-forced,[req&#126;ssr-binding-middleware-lazy-forced&#126;1]>>~
+
+[[req-ssr-binding-middleware-lazy-forced]]
+[.specitem,oft-sid="req~ssr-binding-middleware-lazy-forced~1",oft-title="A binding forces every reachable pre-existing middleware lazy primitive before running",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+A binding *MUST* force every pre-existing lazy primitive of its middleware that a runtime path of the binding can reach before its transition to running returns, on every route.
+
+*Named runtime-created middleware objects.*
+The narrow Class 2 permit boundary for intrinsic first use of a lazy primitive belonging strictly to a named runtime-created middleware object is stated in <<req-ssr-binding-middleware-runtime-object-lazy-permit,unpermitted first use of runtime-created lazy primitive>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window, fault-injection, review (<<case-bl13,BL13>>, <<case-bl14,BL14>>, <<case-bl17,BL17 (Lazy/Locks)>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-runtime-object-lazy-permit,[req&#126;ssr-binding-middleware-runtime-object-lazy-permit&#126;2]>>~
+
+[[req-ssr-binding-middleware-runtime-object-lazy-permit]]
+[.specitem,oft-sid="req~ssr-binding-middleware-runtime-object-lazy-permit~2",oft-title="A binding does not perform or rely on intrinsic first use of a lazy primitive belonging strictly to a named runtime-created middleware object unless enumerated in an admitted Class 2 permit",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Named runtime-created middleware objects.*
+A binding *MUST NOT* perform—or rely on another component to perform—intrinsic first use of a lazy primitive belonging strictly to a named runtime-created middleware object—such as a local connection or endpoint created when a later-appearing setup-declared peer joins—unless that runtime lifecycle operation is explicitly enumerated in an admitted Class 2 middleware permit and its declared resource and failure policy (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-lazy-runtime-middleware-permit-only[lazy runtime middleware init needs Class 2 permit]; xref:../../../basics/resources/README.adoc#sec-scope-ssr-middleware-permit-and-five-part[middleware permit and five-part policy requirements]).
+
+The exception that this item states covers no unforced binding lock, pre-existing middleware lock, unready initialization worker, reconnect sleep or stop-timeout termination.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window, fault-injection, review (<<case-bl13,BL13>>, <<case-bl14,BL14>>, <<case-bl17,BL17 (Lazy/Locks)>>)
+
+[.rule-id]
+~<<req-ssr-binding-first-locks-taken,[req&#126;ssr-binding-first-locks-taken&#126;1]>>~
+
+[[req-ssr-binding-first-locks-taken]]
+[.specitem,oft-sid="req~ssr-binding-first-locks-taken~1",oft-title="A binding takes all of its own first locks at construction or route preparation, before running",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+During construction or route preparation, before its transition to running returns, a binding *MUST* acquire each of its own locks at least once, on every route.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window, fault-injection, review (<<case-bl11,BL11>>, <<case-bl12,BL12>>, <<case-bl17,BL17 (Lazy/Locks)>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-first-locks-taken,[req&#126;ssr-binding-middleware-first-locks-taken&#126;1]>>~
+
+[[req-ssr-binding-middleware-first-locks-taken]]
+[.specitem,oft-sid="req~ssr-binding-middleware-first-locks-taken~1",oft-title="A binding takes every reachable pre-existing middleware first lock at construction or route preparation, before running",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+At construction or route preparation, before its transition to running returns, a binding *MUST* acquire at least once every pre-existing lock of its middleware that any runtime path of the binding can reach, on every route.
+
+*Named runtime-created middleware objects.*
+The narrow Class 2 permit boundary for intrinsic first use of a lock belonging strictly to a named runtime-created middleware object is stated in <<req-ssr-binding-middleware-runtime-object-first-lock-permit,unpermitted first use of runtime-created middleware lock>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window, fault-injection, review (<<case-bl13,BL13>>, <<case-bl14,BL14>>, <<case-bl17,BL17 (Lazy/Locks)>>)
+
+[.rule-id]
+~<<req-ssr-binding-middleware-runtime-object-first-lock-permit,[req&#126;ssr-binding-middleware-runtime-object-first-lock-permit&#126;2]>>~
+
+[[req-ssr-binding-middleware-runtime-object-first-lock-permit]]
+[.specitem,oft-sid="req~ssr-binding-middleware-runtime-object-first-lock-permit~2",oft-title="A binding does not perform or rely on intrinsic first use of a lock belonging strictly to a named runtime-created middleware object unless enumerated in an admitted Class 2 permit",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+*Named runtime-created middleware objects.*
+A binding *MUST NOT* perform—or rely on another component to perform—intrinsic first use of a lock belonging strictly to a named runtime-created middleware object—such as a local connection or endpoint created when a later-appearing setup-declared peer joins—unless that runtime lifecycle operation is explicitly enumerated in an admitted Class 2 middleware permit and its declared resource and failure policy (xref:../../../../../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-lazy-runtime-middleware-permit-only[lazy runtime middleware init needs Class 2 permit]; xref:../../../basics/resources/README.adoc#sec-scope-ssr-middleware-permit-and-five-part[middleware permit and five-part policy requirements]).
+
+The exception that this item states covers no unforced binding lock, pre-existing middleware lock, unready initialization worker, reconnect sleep or stop-timeout termination.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: heap-window, fault-injection, review (<<case-bl13,BL13>>, <<case-bl14,BL14>>, <<case-bl17,BL17 (Lazy/Locks)>>)
+
+[.rule-id]
+~<<req-ssr-binding-threads-idle,[req&#126;ssr-binding-threads-idle&#126;1]>>~
+
+[[req-ssr-binding-threads-idle]]
+[.specitem,oft-sid="req~ssr-binding-threads-idle~1",oft-title="A binding's initialization threads are idle before the transition returns",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+The binding *MUST* have every thread that it starts during initialization reach its idle ready state before the transition returns.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl15,BL15>>)
+
+[.rule-id]
+~<<req-ssr-binding-workers-idle,[req&#126;ssr-binding-workers-idle&#126;1]>>~
+
+[[req-ssr-binding-workers-idle]]
+[.specitem,oft-sid="req~ssr-binding-workers-idle~1",oft-title="A binding's initialization autonomous workers are idle before the transition returns",oft-needs="impl,utest",oft-tags="SafetyBinding"]
+--
+The binding *MUST* have every autonomous worker that it starts during initialization—including any deferred-return worker—reach its idle ready state before the transition returns.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: each binding
+Verification:: review (<<case-bl15,BL15>>)
+
+[[sec-bl-lazy-locks-idle-verification]]
+==== Verification cases
+
+[cols="1,2,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-bl11]]BL11
+| heap-window
+a|
+* Setup: each target and configuration that the binding's qualification record claims.
+* Stimulus: first traffic after the transition to running, through the binding contract suite, under a heap window.
+* Expect: zero heap use or first-initialization activity from the binding's own lazy primitives or first locks.
+a|
+* <<req-ssr-binding-lazy-forced,Binding forces its own lazy primitives before running>>
+* <<req-ssr-binding-first-locks-taken,Binding takes its own first locks before running>>
+
+| [[case-bl12]]BL12
+| review
+a|
+* Artifact: each of the binding's own locks and lazy primitives, for the exact middleware revision that the binding is built against.
+* Accept when each lazy primitive is forced before the transition to running returns and each own lock is acquired at least once during construction or route preparation, before the transition to running returns, on every route.
+a|
+* <<req-ssr-binding-lazy-forced,Binding forces its own lazy primitives before running>>
+* <<req-ssr-binding-first-locks-taken,Binding takes its own first locks before running>>
+
+| [[case-bl13]]BL13
+| heap-window
+a|
+* Setup: each target and configuration that the binding's qualification record claims, with any admitted Class 2 permit for named runtime-created middleware objects recorded beforehand.
+* Stimulus: first traffic after the transition to running, including later-appearing peer joins where supported, through the binding contract suite under a heap window.
+* Expect: zero heap use from pre-existing middleware lazy primitives or first locks; any first use of a named runtime-created middleware object's lazy primitive or lock occurs only under an admitted Class 2 permit and is reported apart.
+a|
+* <<req-ssr-binding-middleware-lazy-forced,Binding forces middleware lazy primitives before running>>
+* <<req-ssr-binding-middleware-runtime-object-lazy-permit,Unpermitted first use of runtime-created lazy primitive>>
+* <<req-ssr-binding-middleware-first-locks-taken,Binding takes middleware first locks before running>>
+* <<req-ssr-binding-middleware-runtime-object-first-lock-permit,Unpermitted first use of runtime-created middleware lock>>
+
+| [[case-bl14]]BL14
+| review
+a|
+* Artifact: each pre-existing middleware lock and lazy primitive that a runtime path can reach, and each enumerated runtime-created middleware first-use path, for the exact middleware revision that the binding is built against.
+* Accept when each reachable pre-existing lazy primitive is forced before the transition returns, each reachable pre-existing middleware lock is acquired at least once during construction or route preparation before the transition returns, and first use in runtime mode occurs only for named runtime-created objects explicitly enumerated in an admitted Class 2 permit and declared policy.
+a|
+* <<req-ssr-binding-middleware-lazy-forced,Binding forces middleware lazy primitives before running>>
+* <<req-ssr-binding-middleware-runtime-object-lazy-permit,Unpermitted first use of runtime-created lazy primitive>>
+* <<req-ssr-binding-middleware-first-locks-taken,Binding takes middleware first locks before running>>
+* <<req-ssr-binding-middleware-runtime-object-first-lock-permit,Unpermitted first use of runtime-created middleware lock>>
+
+| [[case-bl15]]BL15
+| review
+a|
+* Artifact: the binding's initialization code: own locks, pre-existing middleware locks, each thread and worker that it starts, and any enumerated runtime-created middleware first-use path, for the exact middleware revision that the binding is built against.
+* Accept when every thread and autonomous worker started in initialization, a deferred-return worker included, reaches its idle ready state before the transition returns.
+a|
+* <<req-ssr-binding-threads-idle,Binding initialization threads idle before transition returns>>
+* <<req-ssr-binding-workers-idle,Binding initialization workers idle before transition returns>>
+
+| [[case-bl17]]BL17 (Lazy/Locks)
+| fault-injection
+a|
+* Setup: lazy-initialization and first-lock trap hooks, armed once the transition to running returns, with any admitted Class 2 runtime-object permit recorded beforehand.
+* Stimulus: first runtime traffic, including later-appearing peer joins where supported.
+* Expect: zero unforced lazy initializations of the binding's own or reachable pre-existing middleware primitives, and zero first-time acquisitions (even non-allocating ones) of any binding lock or reachable pre-existing middleware lock after the transition to running returns (any such acquisition trips the first-lock trap and fails the check). Distinguish a newly created named runtime-created middleware object: its first lazy or lock use is allowed only where explicitly enumerated in an admitted Class 2 permit and declared policy, and any unpermitted first use of such an object's lazy primitive or lock trips the trap rather than running outside that permit (exercising both direct incidental first use by the binding and reliance on another component independently).
+a|
+* <<req-ssr-binding-lazy-forced,Binding forces its own lazy primitives before running>>
+* <<req-ssr-binding-middleware-lazy-forced,Binding forces middleware lazy primitives before running>>
+* <<req-ssr-binding-first-locks-taken,Binding takes its own first locks before running>>
+* <<req-ssr-binding-middleware-first-locks-taken,Binding takes middleware first locks before running>>
+* <<req-ssr-binding-middleware-runtime-object-lazy-permit,Unpermitted first use of runtime-created lazy primitive>>
+* <<req-ssr-binding-middleware-runtime-object-first-lock-permit,Unpermitted first use of runtime-created middleware lock>>
+|===

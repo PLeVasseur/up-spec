@@ -1,0 +1,703 @@
+= up-rust SEooC requirements: up-l2/api: Server refusal answers and refused-frame release
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+When the server refuses a request that needs an answer, it first saves only the reply fields that answer needs—the reply address, the request message `id` to copy into the response's `requestId`, the request's `priority` and `ttl` to copy into the response, and, where a wire read one, the E2E request tag—in fixed reserved state; it retains no payload, frame or alias.
+Immediately after deciding and counting the refusal and saving those inputs, the server submits the refused request frame's whole owner to the pre-reserved return path before sending any answer.
+Outgoing response construction uses those saved fields in pre-reserved storage without retaining the frame (there is no independent build-before-submit constraint), and sending follows the route's overflow and heap policy without waiting for physical return to complete.
+Separately, the refused frame's owner stays charged until its physical return completes.
+Some refused requests get no answer at all; the route-qualified table below keys each category to its first refusing cause.
+Where a binding reports an exact receiver count, a call whose request reached no server fails at once instead of waiting out its TTL.
+
+Part of xref:README.adoc[up-rust SEooC requirements: up-l2/api].
+
+[[sec-rpc-server-answers-and-refused-release]]
+== [[sec-shared-requirement-sets]]Server refusal answers, unanswered requests and refused-frame release
+
+.Which refused requests get an answer, keyed by route and first refusing cause (informative lookup — each linked item governs)
+[cols="2,4,3,3",options="header"]
+|===
+| Route | First refusing cause | Answer category | Governing items
+
+| Any
+| Unparseable header, or prerequisite failure (binding envelope, metadata admission, peer classification, or applicable E2E declared-sender membership)
+| None
+| <<req-ssr-peer-rpc-unparseable-not-answered,Unparseable>>, <<rpc-server-requests.adoc#req-ssr-peer-rpc-prerequisite-refusal-no-answer,prerequisite refusal>>
+
+| Any
+| Positive-TTL request refused for expiry or because the wall clock cannot be read (distinct from zero-TTL refusal below)
+| None
+| <<req-ssr-peer-rpc-expired-not-answered,Expired or clock-unreadable>>
+
+| Non-E2E
+| Zero TTL, undeclared payload encoding, missing required payload, or decode / unestablished-layout failure
+| `+InvalidArgument+` answer per refused copy, sent under the response route policy, with unsent answers counted once
+| <<rpc-server-requests.adoc#req-ssr-peer-rpc-undecodable-answered,Undecodable/zero-TTL answer>>, <<rpc-server-requests.adoc#req-ssr-peer-rpc-undecodable-answered-once,per-copy answer>>, <<req-ssr-peer-rpc-answer-sent-as-response,route send policy>>, <<rpc-server-requests.adoc#req-ssr-peer-rpc-unsent-answer-counted,unsent count>>
+
+| E2E
+| Refused before the E2E wire (zero TTL, unprotected/no E2E header, or protected-native preflight)
+| None
+| <<req-ssr-peer-rpc-pre-e2e-not-answered,Pre-E2E refusal>>
+
+| E2E
+| E2E wire finds the request corrupt, whatever data ID it names
+| None
+| <<req-ssr-peer-rpc-undeclared-data-id-answered,Wire refusal answers>>
+
+| E2E
+| E2E wire finds it not corrupt, and its data ID was never declared
+| Produce and attempt to send `+InvalidArgument+`, carrying the E2E request tag
+| <<req-ssr-peer-rpc-undeclared-data-id-answered,Undeclared data ID>>, <<req-ssr-peer-rpc-undeclared-data-id-answer-sent,answer sent>>
+
+| E2E
+| E2E wire finds it not corrupt, and its declared data ID differs from the expected one (identity mismatch)
+| None
+| <<req-ssr-peer-rpc-undeclared-data-id-answered,Wire refusal answers>>
+
+| E2E
+| Any other E2E wire refusal (for example `+stale+` or `+repeat+`)
+| Attempt to send the wire's refusal answer only, preserving its wire-assigned `final` or `advisory` class unchanged, carrying the E2E request tag
+| <<req-ssr-peer-rpc-undeclared-data-id-answered,Wire refusal answers>>, <<req-ssr-peer-rpc-answer-tagged,request tag>>
+
+| E2E
+| Passes the E2E wire, then its inner payload fails to decode
+| Produce and attempt to send `+InvalidArgument+` (as undecodable), carrying the E2E request tag
+| <<req-ssr-peer-rpc-inner-decode-answered,Inner decode failure>>, <<req-ssr-peer-rpc-answer-tagged,request tag>>
+|===
+
+<<case-sr11,SR11>> contrasts the corrupt and non-corrupt undeclared-data-ID rows on one route.
+
+Before submitting a refused request frame's owner for return, the server preserves only the fields that a required answer needs (the reply address, the message identity, the request's `priority` and `ttl` to copy into the response and, where a wire read one, the request tag) in fixed reserved state, then sends any required answer under the response route's normal overflow and heap rules (<<req-ssr-peer-rpc-answer-sending,required answer sends from reserved reply state>>, <<req-ssr-peer-rpc-answer-sent-as-response,required answers obey route overflow and heap policy>>). Unparseable, expired and pre-E2E refused requests receive no answer (<<req-ssr-peer-rpc-unparseable-not-answered,unparseable requests get no answer and count once>>, <<req-ssr-peer-rpc-expired-not-answered,expired or clock-unreadable requests receive no answer>>, <<req-ssr-peer-rpc-pre-e2e-not-answered,pre-E2E refused requests receive no RPC answer>>), whereas E2E undeclared-data-ID and inner-decode refusals are answered with the request's tag (<<req-ssr-peer-rpc-undeclared-data-id-answered,non-corrupt undeclared data ID requests answer InvalidArgument>>, <<req-ssr-peer-rpc-inner-decode-answered,post-E2E inner decode failures answer as undecodable>>, <<req-ssr-peer-rpc-answer-tagged,every RPC answer carries its request tag>>). Every refused request frame's whole owner is submitted for return once, immediately, without allocating, panicking or waiting, staying charged until return completes (<<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>>).
+
+.Items in this group
+[cols="2,5",options="header"]
+|===
+| Topic | Items
+
+| Fixed reserved reply state and answer send
+a|
+* <<req-ssr-peer-rpc-answer-sending,Answer sent from reserved state>>
+* <<req-ssr-peer-rpc-answer-preserves-message-identity,Refused-request message identity preserved>>
+* <<req-ssr-peer-rpc-answer-preserves-request-tag,Refused-request tag preserved>>
+* <<req-ssr-peer-rpc-answer-state-only-reply-fields,Reply state holds required fields only>>
+* <<req-ssr-peer-rpc-answer-sent-as-response,Answers obey overflow and heap policy>>
+
+| Requests receiving no answer
+a|
+* <<req-ssr-peer-rpc-unparseable-not-answered,Unparseable requests receive no RPC answer>>
+* <<req-ssr-peer-rpc-unparseable-counted,Unparseable refusals counted per route>>
+* <<req-ssr-peer-rpc-unparseable-counted-once,Unparseable refusals counted at most once>>
+* <<req-ssr-peer-rpc-expired-not-answered,Expiry or unreadable clock prevents answers>>
+* <<req-ssr-peer-rpc-pre-e2e-not-answered,Pre-E2E refusals left unanswered>>
+
+| E2E refusals and answer tagging
+a|
+* <<req-ssr-peer-rpc-undeclared-data-id-answered,Noncorrupt undeclared data ID yields InvalidArgument>>
+* <<req-ssr-peer-rpc-undeclared-data-id-answer-sent,Noncorrupt undeclared data ID answer transmission>>
+* <<req-ssr-peer-rpc-inner-decode-answered,Inner decode failure answered undecodable>>
+* <<req-ssr-peer-rpc-answer-tagged,Answers echo any read request tag>>
+
+| Refused request frame owner release
+a|
+* <<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>>
+* <<req-ssr-peer-rpc-refused-released-once,Owner submission at most once>>
+* <<req-ssr-peer-rpc-refused-release-no-allocation,Refused-owner submission never allocates>>
+* <<req-ssr-peer-rpc-refused-release-no-panic,Refused-owner submission never panics>>
+* <<req-ssr-peer-rpc-refused-release-no-wait,Refused-owner submission never waits>>
+* <<req-ssr-peer-rpc-refused-owner-charged,Refused owners charged through return completion>>
+|===
+
+[.rule-id]
+~<<req-ssr-peer-rpc-answer-sending,[req&#126;ssr-peer-rpc-answer-sending&#126;2]>>~
+
+[[req-ssr-peer-rpc-answer-sending]]
+[.specitem,oft-sid="req~ssr-peer-rpc-answer-sending~2",oft-title="A required answer is sent from fixed reserved reply state as any response on its route, after the refused request frame's owner is submitted for return",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Sending the answer.*
+Before submitting the refused request frame's owner for return, the element *MUST* preserve in fixed reserved state the reply address needed for any required answer.
+The request's `priority` and `ttl` needed to satisfy xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-priority[service provider copies request priority into response] and xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-ttl[service provider copies request TTL into response] are likewise made available in that fixed reserved reply state before owner handoff (so response construction can complete after owner return without ordering response construction against owner submission).
+It submits that owner for return immediately as <<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>> states, before sending the answer, so that a full response route or bounded answer wait never retains the refused request frame's owner on the caller path.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-retain-answer-correlation[Reply preservation before frame return]
+Verification:: test (<<case-sr1,SR1>>, <<case-sr5,SR5>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-answer-preserves-message-identity,[req&#126;ssr-peer-rpc-answer-preserves-message-identity&#126;1]>>~
+
+[[req-ssr-peer-rpc-answer-preserves-message-identity]]
+[.specitem,oft-sid="req~ssr-peer-rpc-answer-preserves-message-identity~1",oft-title="Before submitting a refused request frame's owner for return, the element preserves the message identity needed for any required answer",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Sending the answer.*
+Before submitting the refused request frame's owner for return (<<req-ssr-peer-rpc-answer-sending,required answer sends from reserved reply state>>), the element *MUST* preserve in fixed reserved state the message identity needed for any required answer.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-retain-answer-correlation[Reply preservation before frame return]
+Verification:: test (<<case-sr2,SR2>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-answer-preserves-request-tag,[req&#126;ssr-peer-rpc-answer-preserves-request-tag&#126;1]>>~
+
+[[req-ssr-peer-rpc-answer-preserves-request-tag]]
+[.specitem,oft-sid="req~ssr-peer-rpc-answer-preserves-request-tag~1",oft-title="Before submitting a refused request frame's owner for return, the element preserves the request tag needed for any required answer",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Sending the answer.*
+Before submitting the refused request frame's owner for return (<<req-ssr-peer-rpc-answer-sending,required answer sends from reserved reply state>>), the element *MUST* preserve in fixed reserved state the request tag (where a wire read one) needed for any required answer.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-retain-answer-correlation[Reply preservation before frame return]
+Verification:: test (<<case-sr3,SR3>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-answer-state-only-reply-fields,[req&#126;ssr-peer-rpc-answer-state-only-reply-fields&#126;1]>>~
+
+[[req-ssr-peer-rpc-answer-state-only-reply-fields]]
+[.specitem,oft-sid="req~ssr-peer-rpc-answer-state-only-reply-fields~1",oft-title="Fixed reserved reply state holds only the reply address, message identity, priority, ttl and any wire-read request tag",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Sending the answer.*
+The element *MUST NOT* preserve in the fixed reserved state of <<req-ssr-peer-rpc-answer-sending,required answer sends from reserved reply state>> anything of the refused request other than the reply address, message identity, the `priority` and `ttl` copied into the response under xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-priority[service provider copies request priority into response] and xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-ttl[service provider copies request TTL into response] (retained in that reserved state before owner handoff without ordering response construction against submission), and request tag needed for any required answer.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-sr4,SR4>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-answer-sent-as-response,[req&#126;ssr-peer-rpc-answer-sent-as-response&#126;1]>>~
+
+[[req-ssr-peer-rpc-answer-sent-as-response]]
+[.specitem,oft-sid="req~ssr-peer-rpc-answer-sent-as-response~1",oft-title="A required answer is sent as any response on its route, under its overflow policy and heap class",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Sending the answer.*
+After submitting the refused request frame's owner for return (<<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>>), the element *MUST* send any required answer as any response on that route is sent, under the route's overflow policy and heap class, including a bounded wait where the route declares one.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-answer-policy[Refusal answer overflow policy]
+Verification:: test (<<case-sr5,SR5>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-unparseable-not-answered,[req&#126;ssr-peer-rpc-unparseable-not-answered&#126;1]>>~
+
+[[req-ssr-peer-rpc-unparseable-not-answered]]
+[.specitem,oft-sid="req~ssr-peer-rpc-unparseable-not-answered~1",oft-title="A request whose header cannot be parsed is not answered, and is counted once where the element refuses it",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Requests that get no answer.* A request whose header cannot be parsed has no reply address: the element *MUST NOT* answer it. Its refusal follows xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-malformed-frame-refused[frame with unparsable header or envelope is refused], xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-malformed-frame-reported[refused unparsable frame returned as error or counted], xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-malformed-frame-counted-once[unparsable-frame refusal counted exactly once], xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-malformed-frame-counted-on-route[unparsable-frame refusal counted on its route], xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-malformed-frame-counter-fixed[unparsable-frame refusal uses a fixed counter], xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-malformed-frame-counter-heap-free[unparsable-frame refusal uses a heap-free counter], xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-malformed-frame-counter-names-cause[unparsable-frame counter names the cause] and xref:../../basics/error_model/serialized-release-and-error-format.adoc#req-ssr-malformed-frame-not-double-counted[already-counted refused sample not counted again] for a malformed frame; where the request's binding refuses it in a check of its own, its refusal is returned or counted once as that binding's item states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-request-prerequisite-silence[Conditions excluding a request reply]
+Verification:: test (<<case-sr6,SR6>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-unparseable-counted,[req&#126;ssr-peer-rpc-unparseable-counted&#126;1]>>~
+
+[[req-ssr-peer-rpc-unparseable-counted]]
+[.specitem,oft-sid="req~ssr-peer-rpc-unparseable-counted~1",oft-title="An unparseable request that the element refuses is counted on its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Requests that get no answer.*
+Where the element refuses a request whose header cannot be parsed (<<req-ssr-peer-rpc-unparseable-not-answered,unparseable requests get no answer and count once>>), the element *MUST* count it on its route, also where a typed operation returns that refusal's result to its caller.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sr7,SR7>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-unparseable-counted-once,[req&#126;ssr-peer-rpc-unparseable-counted-once&#126;1]>>~
+
+[[req-ssr-peer-rpc-unparseable-counted-once]]
+[.specitem,oft-sid="req~ssr-peer-rpc-unparseable-counted-once~1",oft-title="An unparseable request that the element refuses is counted no more than once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Requests that get no answer.*
+Where the element refuses a request whose header cannot be parsed (<<req-ssr-peer-rpc-unparseable-not-answered,unparseable requests get no answer and count once>>), the element *MUST* count it no more than once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-request-once[At-most-once request refusal counting]
+Verification:: test (<<case-sr7,SR7>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-expired-not-answered,[req&#126;ssr-peer-rpc-expired-not-answered&#126;1]>>~
+
+[[req-ssr-peer-rpc-expired-not-answered]]
+[.specitem,oft-sid="req~ssr-peer-rpc-expired-not-answered~1",oft-title="A request refused for its expiry or for an unreadable clock is not answered",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Requests that get no answer.* The element *MUST NOT* answer a request that the first check of <<rpc-server-requests.adoc#req-ssr-peer-rpc-check-order,server requests run four ordered checks until refusal>> refuses for its expiry or because the clock cannot be read, on any route.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-request-prerequisite-silence[Conditions excluding a request reply]
+Verification:: test (<<case-sr8,SR8>>)
+
+*Rationale.*
+Local frame expiry disallows processing or answering the request on the server, and a server whose wall clock cannot be read cannot judge frame expiry (an `+InvalidArgument+` answer would also report the server's clock fault as the client's).
+The server does not infer client call state from its own clock, because producer and server clocks can differ and a sender whose clock could not be read may stamp a last-good timestamp (xref:../../up-l1/route-observation/ttl-judgement-and-rounding.adoc#sec-ro-ttl-rounding-zero[TTL rounding, forwarding and TTL 0]); the client's call is bounded independently by its own call deadline `D` (<<rpc-deadlines-and-correlation.adoc#req-ssr-peer-rpc-unanswered-call-ends-with-error,Unanswered RPC calls fail with error by TTL>>).
+
+[.rule-id]
+~<<req-ssr-peer-rpc-pre-e2e-not-answered,[req&#126;ssr-peer-rpc-pre-e2e-not-answered&#126;1]>>~
+
+[[req-ssr-peer-rpc-pre-e2e-not-answered]]
+[.specitem,oft-sid="req~ssr-peer-rpc-pre-e2e-not-answered~1",oft-title="On a route that selects the E2E wire, a request refused before that wire reads it is not answered",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Requests that get no answer.* On a route that selects the E2E wire, the element *MUST NOT* answer a request that it refuses before the E2E wire reads it—by pre-substitution declared-sender membership (xref:../../up-l1/wires/e2e/sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-refused[frames matching no declared sender relation are refused] and xref:../../up-l1/wires/e2e/sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-no-answer[membership-refused frames receive no wire or InvalidArgument answer], "Pre-substitution declared-sender membership") or by the first or second check of <<rpc-server-requests.adoc#req-ssr-peer-rpc-check-order,server requests run four ordered checks until refusal>>, the protected-native preflight included (among them a request failing pre-substitution declared-sender membership, one whose TTL is 0, one with no payload, one whose payload is of an encoding other than the E2E wire's, and one that the protected-native preflight refuses)—because the E2E wire has not read such a request and it has no E2E tag for an answer to echo, distinct from the response `requestId` correlation UUID copied from the request message `id` in xref:../../../../../basics/uattributes.adoc[UAttributes] (xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-rpc-echo[E2E RPC routes use the method header], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-server-id[E2E responses carry the server data ID], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-source-id-echoed[responses echo request data ID as Source ID], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-counter-echoed[E2E responses echo the request counter], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-incarnation-echoed[E2E responses echo the request incarnation], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-type[E2E responses carry message type response], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-result[E2E responses carry the response result], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-commstatus[E2E responses carry the response commstatus code] and xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-coverage[E2E response CRC covers type, result, and commstatus], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-result[E2E response CRC covers the response result], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-commstatus[E2E response CRC covers the response commstatus code]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-request-prerequisite-silence[Conditions excluding a request reply]
+Verification:: test (<<case-sr9,SR9>>, <<case-sr10,SR10>>)
+
+*Rationale.*
+On a route that selects the E2E wire, an answer echoes its request's tag, which only the E2E wire reads.
+A request refused before that wire reads it has none, so an answer to it could not meet the client's E2E check; a client's call whose request's TTL is greater than 0 ends on logical expiry strictly after its deadline `D` (`t > D`)—or on a failed required read of its deadline clock—where it is still pending then and no earlier terminal event ends it first (<<rpc-deadlines-and-correlation.adoc#req-ssr-peer-rpc-unanswered-call-ends-with-error,Unanswered RPC calls fail with error by TTL>>).
+
+[.rule-id]
+~<<req-ssr-peer-rpc-undeclared-data-id-answered,[req&#126;ssr-peer-rpc-undeclared-data-id-answered&#126;1]>>~
+
+[[req-ssr-peer-rpc-undeclared-data-id-answered]]
+[.specitem,oft-sid="req~ssr-peer-rpc-undeclared-data-id-answered~1",oft-title="A request that the E2E wire refuses gets only the answer that the wire's items state, and one that is not corrupt and names an undeclared data ID is answered InvalidArgument",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* produce the `+InvalidArgument+` answer to a request that the E2E wire finds not corrupt and refuses for a data ID that was not declared as it does the answer to an undecodable one (<<rpc-server-requests.adoc#req-ssr-peer-rpc-undecodable-answered,An undecodable request is answered>>), while every request refused by the E2E wire receives only the answer stated in xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-answers[server answers E2E-refused requests except corrupt or mismatch], xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-at-most-one-answer[server sends at most one answer per refusal], xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-no-answer-corrupt-or-mismatch[server leaves corrupt and mismatch requests unanswered], xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-undeclared-invalid-argument[server answers non-corrupt undeclared data IDs with InvalidArgument] and xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-refusal-answer[server answers other E2E refusals with wire answers] (none to a corrupt request whatever data ID it names; `+InvalidArgument+` to a non-corrupt request with an undeclared data ID; none to an identity mismatch whose declared data ID differs from expected; and the wire's final or advisory refusal answer to every other) and is counted under xref:../../up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-once[element counts E2E refusals once without heap], xref:../../up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-at-most-once[E2E wire refusals count at most once], xref:../../up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-heap-free[E2E wire refusal counting uses no heap memory].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-server-undeclared-id-answer[Undeclared Data-ID error response]
+Verification:: test (<<case-sr11,SR11>>)
+
+*Rationale.*
+The server cannot tell a corrupted or duplicated copy from the only one, and an answer that ends a call could end a call that it is still serving.
+So a request that the end-to-end check refuses gets no answer that could end such a call: a corrupt request gets none, and a final refusal answer is given only where the wire establishes that this server instance never delivered the request and never will.
+The one other exception is the `+InvalidArgument+` answer to a request that is not corrupt and whose data ID was not declared.
+A request refused as an identity mismatch gets no answer: its reply address comes from metadata that its protected data ID contradicts, so no answer to it could reach a client that would accept it.
+An advisory answer leaves the call open for its real response (xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-advisory-kept-open[client returns advisory refusal answers to callers] and xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-advisory-call-open[client keeps RPC call open after advisory answers]).
+
+[.rule-id]
+~<<req-ssr-peer-rpc-undeclared-data-id-answer-sent,[req&#126;ssr-peer-rpc-undeclared-data-id-answer-sent&#126;1]>>~
+
+[[req-ssr-peer-rpc-undeclared-data-id-answer-sent]]
+[.specitem,oft-sid="req~ssr-peer-rpc-undeclared-data-id-answer-sent~1",oft-title="The InvalidArgument answer to a request with an undeclared data ID is sent",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* send the `+InvalidArgument+` answer to a request that the E2E wire finds not corrupt and refuses for a data ID that was not declared as it does the answer to an undecodable one, as <<req-ssr-peer-rpc-answer-sent-as-response,Required answers obey route overflow and heap policy>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-server-undeclared-id-send[Undeclared Data-ID response submission]
+Verification:: test (<<case-sr12,SR12>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-inner-decode-answered,[req&#126;ssr-peer-rpc-inner-decode-answered&#126;1]>>~
+
+[[req-ssr-peer-rpc-inner-decode-answered]]
+[.specitem,oft-sid="req~ssr-peer-rpc-inner-decode-answered~1",oft-title="A request that passes the E2E wire's check and then fails the inner decode is answered as an undecodable one",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* answer as an undecodable one (<<rpc-server-requests.adoc#req-ssr-peer-rpc-undecodable-answered,an undecodable request is answered>>) a request that passes the E2E wire's check and then fails the inner wire's decode.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sr13,SR13>>)
+
+*Rationale.*
+A known decoding failure can be reported immediately.
+
+[.rule-id]
+~<<req-ssr-peer-rpc-answer-tagged,[req&#126;ssr-peer-rpc-answer-tagged&#126;1]>>~
+
+[[req-ssr-peer-rpc-answer-tagged]]
+[.specitem,oft-sid="req~ssr-peer-rpc-answer-tagged~1",oft-title="Every answer is handed to the route's wire with its request's tag",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Tags.*
+The element *MUST* hand every answer, its own and the application's, to the route's wire with its request's E2E tag (distinct from the response `requestId` correlation UUID copied from the request message `id` in xref:../../../../../basics/uattributes.adoc[UAttributes]), where a wire of the route read one, so that on an E2E route the answer echoes that request's data ID, counter and incarnation (xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-rpc-echo[E2E RPC routes use the method header], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-server-id[E2E responses carry the server data ID], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-source-id-echoed[responses echo request data ID as Source ID], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-counter-echoed[E2E responses echo the request counter], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-incarnation-echoed[E2E responses echo the request incarnation], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-type[E2E responses carry message type response], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-result[E2E responses carry the response result], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-commstatus[E2E responses carry the response commstatus code] and xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-coverage[E2E response CRC covers type, result, and commstatus], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-result[E2E response CRC covers the response result], xref:../../up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-commstatus[E2E response CRC covers the response commstatus code]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-answer-tag[E2E request echo handover]
+Verification:: test (<<case-sr14,SR14>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-refused-released,[req&#126;ssr-peer-rpc-refused-released&#126;1]>>~
+
+[[req-ssr-peer-rpc-refused-released]]
+[.specitem,oft-sid="req~ssr-peer-rpc-refused-released~1",oft-title="A refused request frame's whole owner is submitted for return once, at once, before any answer is sent",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Immediately after deciding and counting the refusal (preserving only the reply state—reply address, message identity, the `priority` and `ttl` copied into the response under xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-priority[service provider copies request priority into response] and xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-ttl[service provider copies request TTL into response], and request tag—that <<req-ssr-peer-rpc-answer-sending,required answer sends from reserved reply state>>, <<req-ssr-peer-rpc-answer-preserves-message-identity,element preserves message identity before returning refused requests>>, <<req-ssr-peer-rpc-answer-preserves-request-tag,element preserves request tag before returning refused requests>> and <<req-ssr-peer-rpc-answer-state-only-reply-fields,reserved reply state stores only required reply fields>> state), and before sending any required answer, the element *MUST* submit every refused request frame's whole owner into the route's and binding's pre-reserved return path:
+
+* Every requirement from xref:../../up-l1/runtime/lease-drops.adoc#req-ssr-drop-no-block[non-blocking lease drop] through xref:../../up-l1/runtime/lease-drops.adoc#req-ssr-drop-no-panic[no-panic lease drop]
+* Every requirement from xref:../../up-l1/runtime/release-service-and-waits.adoc#req-ssr-return-reserved[element pre-reserved return representation] through xref:../../up-l1/runtime/release-service-and-waits.adoc#req-ssr-local-resource-no-sample-credit-binding[binding connections without sample credit]
+* Every requirement from xref:../../up-l1/runtime/ownership-passing-and-no-replay.adoc#req-ssr-ownership-passed-once[element whole-ownership cleanup handoff] through xref:../../up-l1/runtime/ownership-passing-and-no-replay.adoc#req-ssr-ownership-passed-at-most-once-binding[binding single ownership handoff]
+* Every requirement from xref:../../up-l1/runtime/deferred-release-admission.adoc#req-ssr-pending-charged[decoded value stays charged] through xref:../../up-l1/runtime/deferred-release-admission.adoc#req-ssr-pending-charged-binding[binding keeps unfinished releases charged]
+* Every requirement from xref:../../up-l1/runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion[element restores sample charge] through xref:../../up-l1/runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-not-restored-early-binding[binding restores charge after completion]
+* Every requirement in xref:../../up-l1/bindings/lifecycle/deferred-return-transfer.adoc[deferred return transfer] except xref:../../up-l1/bindings/lifecycle/deferred-return-transfer.adoc#req-ssr-binding-return-completion-honest[honest binding return completion]
+
+Answer construction and transmission are not prerequisites for submitting the refused request frame's owner for return (and no ordering is imposed between response construction and owner submission).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-request-refused-return[Refused request return before reply]
+Verification:: test (<<case-sr15,SR15>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-refused-released-once,[req&#126;ssr-peer-rpc-refused-released-once&#126;1]>>~
+
+[[req-ssr-peer-rpc-refused-released-once]]
+[.specitem,oft-sid="req~ssr-peer-rpc-refused-released-once~1",oft-title="A refused request frame's owner is submitted for return at most once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* submit a refused request frame's whole owner for return (<<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>>) no more than once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-request-refused-return[Refused request return before reply]
+Verification:: test (<<case-sr15,SR15>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-refused-release-no-allocation,[req&#126;ssr-peer-rpc-refused-release-no-allocation&#126;1]>>~
+
+[[req-ssr-peer-rpc-refused-release-no-allocation]]
+[.specitem,oft-sid="req~ssr-peer-rpc-refused-release-no-allocation~1",oft-title="Submitting a refused request frame's owner for return allocates nothing",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* submit a refused request frame's whole owner for return (<<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>>) without allocating.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sr15,SR15>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-refused-release-no-panic,[req&#126;ssr-peer-rpc-refused-release-no-panic&#126;1]>>~
+
+[[req-ssr-peer-rpc-refused-release-no-panic]]
+[.specitem,oft-sid="req~ssr-peer-rpc-refused-release-no-panic~1",oft-title="Submitting a refused request frame's owner for return does not panic",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* submit a refused request frame's whole owner for return (<<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>>) without panicking.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sr15,SR15>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-refused-release-no-wait,[req&#126;ssr-peer-rpc-refused-release-no-wait&#126;1]>>~
+
+[[req-ssr-peer-rpc-refused-release-no-wait]]
+[.specitem,oft-sid="req~ssr-peer-rpc-refused-release-no-wait~1",oft-title="Submitting a refused request frame's owner for return does not wait",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* submit a refused request frame's whole owner for return (<<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>>) without waiting.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sr15,SR15>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-refused-owner-charged,[req&#126;ssr-peer-rpc-refused-owner-charged&#126;1]>>~
+
+[[req-ssr-peer-rpc-refused-owner-charged]]
+[.specitem,oft-sid="req~ssr-peer-rpc-refused-owner-charged~1",oft-title="A refused request frame's owner stays charged until its actual return completes",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element *MUST* keep a refused request frame's owner that it submits for return (<<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>>) charged until its actual return completes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-sr15,SR15>>)
+
+[[sec-rpc-server-answers-and-refused-release-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-sr1]]SR1
+| test
+a|
+* Setup: An `+InvalidArgument+` answer on a full response route.
+* Expect: the reply address needed for the answer preserved in fixed reserved state before immediate owner release submission.
+a|
+* <<req-ssr-peer-rpc-answer-sending,Required answer sends from reserved reply state>>
+
+| [[case-sr2]]SR2
+| test
+a|
+* Setup: An `+InvalidArgument+` answer on a full response route, for an incoming request that carries no `reqid`.
+* Expect: the request message `id` preserved in fixed reserved state before immediate owner release submission, and the answer's `requestId` equal to that exact UUID.
+a|
+* <<req-ssr-peer-rpc-answer-preserves-message-identity,Element preserves message identity before returning refused requests>>
+
+| [[case-sr3]]SR3
+| test
+a|
+* Setup: An `+InvalidArgument+` answer on a full response route where a wire read a request tag.
+* Expect: the request tag needed for the answer preserved in fixed reserved state before immediate owner release submission.
+a|
+* <<req-ssr-peer-rpc-answer-preserves-request-tag,Element preserves request tag before returning refused requests>>
+
+| [[case-sr4]]SR4
+| review
+a|
+* Artifact: the fixed reserved reply-state struct and buffer definitions of each server route.
+* Accept when: the reserved reply state stores only the reply address, message identity, the `priority` and `ttl` to copy into the response and request tag, retaining no request payload bytes, references, aliases or frame owners.
+a|
+* <<req-ssr-peer-rpc-answer-state-only-reply-fields,Reserved reply state stores only required reply fields>>
+
+| [[case-sr5]]SR5
+| test
+a|
+* Setup: In run (a), trigger a required `+InvalidArgument+` answer for an undecodable request while the response route is full. In run (b), deliberately stall physical return of the submitted request-frame owner on its deferred-return path while the response route has room. In run (c), on one route with room, refuse two parseable requests that need answers and that carry different `priority` values and different positive `ttl` values, letting each owner's return complete before its answer is sent (without requiring response construction to precede or follow owner submission).
+* Expect:
+** In run (a), the refused request frame's whole owner is submitted immediately to its pre-reserved non-waiting return path before the answer send begins (never retained across a bounded answer wait), the answer is sent from fixed reserved reply state under the route's overflow policy (with a wait within its bound where declared), and any answer discarded by overflow policy is counted once as that discard.
+** In run (b), answer transmission starts and proceeds from the saved reply state after owner submission even while physical return remains stalled, while the refused frame's owner remains charged until physical return completes.
+** In run (c), two refused parseable requests on the same route carry different `priority` values and different positive `ttl` values; owner return completes before each answer is sent, and each answer's `priority` and `ttl` equal those of its own request, satisfying xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-priority[service provider copies request priority into response] and xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-ttl[service provider copies request TTL into response] from the pre-handoff reserved reply state.
+a|
+* <<req-ssr-peer-rpc-answer-sent-as-response,Required answers obey route overflow and heap policy>>
+* <<req-ssr-peer-rpc-answer-sending,Required answer sends from reserved reply state>>
+* xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-priority[Service provider copies request priority into response]
+* xref:../../../../../basics/uattributes.adoc#dsn-up-attributes-response-ttl[Service provider copies request TTL into response]
+
+| [[case-sr6]]SR6
+| test
+a|
+* Setup: Deliver a request whose header cannot be parsed on the server route and trace outbound response traffic.
+* Expect: zero answers are transmitted on the response route.
+a|
+* <<req-ssr-peer-rpc-unparseable-not-answered,Unparseable requests receive no RPC answer>>
+
+| [[case-sr7]]SR7
+| test
+a|
+* Setup: A request whose header cannot be parsed.
+* Expect:
+** Not answered.
+** Where the element refuses it, counted once on its route, also at a server that returns results to a caller.
+** Where its binding's own check refused it, returned or counted once as that binding's item states.
+** For a silent positive-TTL call with readable deadline clocks and no earlier terminal event, the call remains pending at `D` and ends on logical expiry at the first check with `t > D` (or earlier on a failed required deadline-clock read while still pending).
+a|
+* <<req-ssr-peer-rpc-unparseable-counted,Element-refused unparseable requests count on their route>>
+* <<req-ssr-peer-rpc-unparseable-counted-once,Element-refused unparseable requests count at most once>>
+
+| [[case-sr8]]SR8
+| test
+a|
+* Setup: Deliver an expired request and a request arriving while the clock cannot be read (each carrying a payload that would also fail a later check) on each supported route kind.
+* Expect:
+** Counted once under the first check's cause, not answered, with no later check made and no `+missing_payload+` result.
+** For a silent positive-TTL call of the element with readable deadline clocks and no earlier terminal event, the call remains pending at `D` and ends on logical expiry at the first check with `t > D` (or earlier on a failed required deadline-clock read while still pending).
+a|
+* <<req-ssr-peer-rpc-expired-not-answered,Expired or clock-unreadable requests receive no answer>>
+
+| [[case-sr9]]SR9
+| test
+a|
+* Setup: On a route that selects the E2E wire, with a TTL greater than 0, instrument metadata decoding separately from payload decode and verification calls, and deliver in separate runs each of three request variants: (a) a request with no payload to an operation that requires a value (also at a server that returns results to a caller); (b) a request with no payload to an operation whose declared contract permits that absence; and (c) a request whose payload names an encoding other than the E2E wire's (including an encoding that another wire of the route declares).
+* Expect:
+** For each request variant in SR9, zero payload decode or verification calls reach any wire (on an invoking binding, the selected wire's earlier metadata-decode call during metadata admission runs once before this gate, as xref:../../up-l1/bindings/storage/metadata-transfer-and-refused-samples.adoc#req-ssr-metadata-check-decodes[selected wire decodes metadata in stated format] and xref:../../up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-request-before-wire[unprotected RPC requests fail before any wire] state); the request is counted once as `+unprotected+` and under zero other causes, yields zero `+missing_payload+` results, is not delivered to the application, and receives zero answers.
+** For a silent positive-TTL client call of the element with readable deadline clocks and no earlier terminal event, the call remains pending at `D` and ends on logical expiry at the first check with `t > D` (or earlier on a failed required deadline-clock read while still pending).
+a|
+* <<req-ssr-peer-rpc-pre-e2e-not-answered,Pre-E2E refused requests receive no RPC answer>>
+
+| [[case-sr10]]SR10
+| test
+a|
+* Setup: On a route that selects the native protection composition, a request that the protected-native preflight refuses, once for its outer extent and once for its writer's layout.
+* Expect: no check by the E2E wire, so no CRC read and no E2E state changed; counted once under the native check's cause and not in the E2E counter; not answered.
+a|
+* <<req-ssr-peer-rpc-pre-e2e-not-answered,Pre-E2E refused requests receive no RPC answer>>
+
+| [[case-sr11]]SR11
+| test
+a|
+* Setup: On an explicit-only E2E request route (the received source and the configured method fixed sink both carry a nonempty authority, so pre-substitution declared-sender membership does not apply) admitted by metadata and peer checks.
+* Expect: a non-corrupt request with an undeclared numeric data ID still reaches the third ordered check (the E2E wire check) and receives an `+InvalidArgument+` answer, while a corrupt one receives no answer.
+a|
+* <<req-ssr-peer-rpc-undeclared-data-id-answered,Non-corrupt undeclared data ID requests answer InvalidArgument>>
+
+| [[case-sr12]]SR12
+| test
+a|
+* On a route that selects the E2E wire: a request that the E2E wire finds not corrupt and refuses for a data ID that was not declared: answered `+InvalidArgument+`, counted once in the E2E counter and not again, and sent under the route's overflow policy.
+* One with an undeclared data ID that the wire finds corrupt: not answered.
+* One that the wire refuses as `+repeat+` (an always-advisory refusal under xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-advisory-class-otherwise[E2E wire classes non-final refusals as advisory]) and whose inner payload would not decode: given only the wire's `advisory` refusal answer with the exact class preserved unchanged (never `final`; xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-class-unchanged[element forwards wire refusal class unchanged]), counted once in the E2E counter, with zero inner decode attempts.
+* One that the wire refuses under a qualifying `final` proof case (for example, a slot-acquired `stale` refusal from a sender not declared increasing whose incarnation differs from the reference and from the slot's starting incarnation and whose counter is below `+resync_frames+`, per xref:../../up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-final-advisory-class[E2E wire classes undeliverable tag refusals as final]) and whose inner payload would not decode: given only the wire's `final` refusal answer with the exact class preserved unchanged, counted once in the E2E counter, with zero inner decode attempts.
+* One that the wire refuses as an identity mismatch and whose inner payload would not decode: zero answers, counted once in the E2E counter, with zero inner decode attempts.
+a|
+* <<req-ssr-peer-rpc-undeclared-data-id-answer-sent,Undeclared data ID requests send InvalidArgument answers>>
+
+| [[case-sr13]]SR13
+| test
+a|
+* Setup: On an E2E request route, deliver a request that passes the E2E wire check but whose inner payload fails decoding.
+* Expect: the request is counted once, under its decode refusal, and on a route that can send it the server transmits one `+InvalidArgument+` answer carrying the request tag. A failed send of that answer is a separate event, covered by <<rpc-server-requests.adoc#case-sc6,SC6>>.
+a|
+* <<req-ssr-peer-rpc-inner-decode-answered,Post-E2E inner decode failures answer as undecodable>>
+
+| [[case-sr14]]SR14
+| test
+a|
+* Setup: Exercise both element-generated answers (such as `+InvalidArgument+` and wire refusals) and application answers on routes where a wire reads a request tag.
+* Expect: every answer handed to the route's wire carries its request's exact tag.
+a|
+* <<req-ssr-peer-rpc-answer-tagged,Every RPC answer carries its request tag>>
+
+| [[case-sr15]]SR15
+| test
+a|
+* Setup: Refuse server requests across applicable check stages while the response route is full (including a bounded overflow wait where declared), recording request-owner charges and heap/wait/panic instrumentation.
+* Expect: each refused request frame's whole owner is submitted once immediately after decision and counting and before any answer send begins, without allocating, panicking or waiting, and remains charged until physical return completes.
+a|
+* <<req-ssr-peer-rpc-refused-released,Immediate return submission before answering>>
+* <<req-ssr-peer-rpc-refused-released-once,Refused request owners submit for return once>>
+* <<req-ssr-peer-rpc-refused-release-no-allocation,Submitting refused request owners for return never allocates>>
+* <<req-ssr-peer-rpc-refused-release-no-panic,Submitting refused request owners for return never panics>>
+* <<req-ssr-peer-rpc-refused-release-no-wait,Submitting refused request owners for return never waits>>
+* <<req-ssr-peer-rpc-refused-owner-charged,Refused request owners stay charged until return completes>>
+|===
+
+[[sec-rpc-no-server-fast-failure]]
+== Immediate failure when no server received the request
+
+Where a binding declares and reports an exact receiver count for each request, a call whose request reached no server fails immediately with a named error instead of waiting out its TTL (<<req-ssr-peer-rpc-no-server,a call with no server fails at once>>). No listener count, discovery result or count taken at another time substitutes for that exact report (<<req-ssr-peer-rpc-no-server-substitutes,proxy counts never trigger immediate no-server call failure>>), and on bindings that declare no exact receiver count no call fails immediately for want of a server (<<req-ssr-peer-rpc-no-server-other-bindings,bindings without exact receiver counts skip immediate failure>>).
+
+[.rule-id]
+~<<req-ssr-peer-rpc-no-server,[req&#126;ssr-peer-rpc-no-server&#126;1]>>~
+
+[[req-ssr-peer-rpc-no-server]]
+[.specitem,oft-sid="req~ssr-peer-rpc-no-server~1",oft-title="A call with no server fails at once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*With an exact receiver count.*
+On a binding that declares an exact receiver count (xref:../../up-l1/bindings/interface/arrivals-failures-and-responses.adoc#req-ssr-binding-receiver-count[exact receiver count requires per-transfer establishment] and xref:../../up-l1/bindings/interface/arrivals-failures-and-responses.adoc#req-ssr-binding-receiver-count-reported[binding reports exact receiver count per request]), the element *MUST* fail at once a call whose request that binding's report shows to have reached no server, with an error that names the cause, instead of waiting out the call's TTL.
+
+*A later response.*
+A call that failed at once has ended, and a response that arrives for it later is refused as <<rpc-deadlines-and-correlation.adoc#req-ssr-peer-rpc-late-refused,Late responses arriving after call completion are refused>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-ns1,NS1>>, <<case-ns2,NS2>>)
+
+*Rationale.*
+Waiting out the TTL of a request that no server received only delays an error the binding already knows, and holds the call's slot until then.
+
+[.rule-id]
+~<<req-ssr-peer-rpc-no-server-substitutes,[req&#126;ssr-peer-rpc-no-server-substitutes&#126;1]>>~
+
+[[req-ssr-peer-rpc-no-server-substitutes]]
+[.specitem,oft-sid="req~ssr-peer-rpc-no-server-substitutes~1",oft-title="No listener count, discovery result or count taken at another time fails a call at once",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*What is not an exact receiver-count report.*
+A count of notification listeners, a discovery result and a count taken at another time are not the report of a binding that declares an exact receiver count, which <<req-ssr-peer-rpc-no-server,a call with no server fails at once>> names, and the element *MUST NOT* fail a call at once on any of them.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-exact-zero-evidence[Immediate server absence failure conditions]
+Verification:: test (<<case-ns3,NS3>>)
+
+[.rule-id]
+~<<req-ssr-peer-rpc-no-server-other-bindings,[req&#126;ssr-peer-rpc-no-server-other-bindings&#126;2]>>~
+
+[[req-ssr-peer-rpc-no-server-other-bindings]]
+[.specitem,oft-sid="req~ssr-peer-rpc-no-server-other-bindings~2",oft-title="On a binding that declares no exact receiver count, no call fails at once for want of a server",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Without an exact receiver count.*
+On a binding that does not declare an exact receiver count, the element *MUST NOT* fail a call at once for want of a server.
+A call with positive request TTL that receives no accepted response and no earlier terminal event remains pending at its deadline `D` and ends on logical expiry strictly after `D` (`t > D`), or when a required read of its deadline clock fails while still pending, as <<rpc-deadlines-and-correlation.adoc#req-ssr-peer-rpc-ends,RPC calls always end>> and <<rpc-deadlines-and-correlation.adoc#req-ssr-peer-rpc-unanswered-call-ends-with-error,Unanswered RPC calls fail with error by TTL>> state.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Refines:: xref:../../../../../up-l2/api.adoc#req-rpc-exact-zero-evidence[Immediate server absence failure conditions]
+Verification:: test (<<case-ns4,NS4>>)
+
+*Rationale.*
+A binding that declares no exact receiver count cannot tell whether a server received a request, so failing the call at once could end a call that a server is still answering.
+
+[[sec-rpc-no-server-fast-failure-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-ns1]]NS1
+| test
+a|
+* On a binding declaring an exact receiver count, send a request whose report shows zero receivers (with a long TTL) and a control request whose report shows at least one receiver.
+* Expect the zero-receiver call to fail immediately with a named error before its TTL (ending tenure so any later response is refused), while the non-zero-receiver call remains open until its response, cancellation, peer failure or TTL.
+a|
+* <<req-ssr-peer-rpc-no-server,A call with no server fails at once>>
+
+| [[case-ns2]]NS2
+| heap-window
+a|
+* Inside runtime heap windows, exercise a call whose request reaches no server (both immediate no-server failure and TTL expiry).
+* On native routes verify zero heap acquisition or release in element work (keeping any separately admitted Class 2 middleware lifecycle work reported apart under its permit).
+* On serialized routes verify zero heap use beyond what the route's declared class permits and setup admits, and zero heap acquisition or release in deciding, reporting or counting the outcome.
+a|
+* <<req-ssr-peer-rpc-no-server,A call with no server fails at once>>
+
+| [[case-ns3]]NS3
+| test
+a|
+* Setup: with only a listener count, a discovery result or a zero count taken at another time, on a binding that declares the exact count and on one that does not.
+* Expect: no call failed at once.
+a|
+* <<req-ssr-peer-rpc-no-server-substitutes,Proxy counts never trigger immediate no-server call failure>>
+
+| [[case-ns4]]NS4
+| test
+a|
+* Setup: on a binding that does not declare the exact count, issue a silent positive-TTL call with readable deadline clocks and no other terminal event (and in a separate run, inject a failed required deadline-clock read while still pending).
+* Expect: no call failed at once; with readable clocks the call remains pending at `D` and ends on logical expiry at the first check with `t > D` (and in the failed-read run, ends on the failed required clock read while still pending).
+a|
+* <<req-ssr-peer-rpc-no-server-other-bindings,Bindings without exact receiver counts skip immediate failure>>
+|===

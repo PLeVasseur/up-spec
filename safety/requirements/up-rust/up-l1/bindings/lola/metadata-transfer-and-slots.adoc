@@ -1,0 +1,1309 @@
+= LoLa binding: metadata transfer, transmit slots and views
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Once a received LoLa sample passes the xref:sample-envelope-and-refusals.adoc#sec-ssr-lola-envelope-checks[version-2 envelope checks], the LoLa binding transfers its metadata extent and payload length to the element, which admits or refuses the frame within the same receive step.
+On transmit, the binding writes everything except the payload itself and gives the sender only a fixed payload extent.
+On receive, it gives an exact view of the payload that ends with the sample, and keeps each sample charged and backed until LoLa confirms its return.
+
+Part of xref:README.adoc[the LoLa binding requirements].
+
+== Metadata transfer, transmit slots and received views
+
+[[sec-ssr-lola-metadata-transfer]]
+=== Metadata transfer, element admission, and generation compatibility
+
+The element holds what a route admits and the receive's filters, so it, not the binding, checks a frame's metadata.
+The receive step below divides that work between the two parts.
+
+.Four phases of one receive step for a LoLa sample that passed the envelope checks
+[cols="1,2,4,3",options="header"]
+|===
+| Phase | Actor | What happens | Rule
+| 1 | LoLa binding | Transfers the metadata extent and the header's payload length, and no payload byte. | <<req-ssr-binding-lola-handover,metadata extent>>; <<req-ssr-binding-lola-handover-payload-length,payload length>>; <<req-ssr-binding-lola-handover-no-payload-byte,no payload byte>>
+| 2 | Element | Runs the five ordered metadata-admission checks once, before the frame reaches its route. | <<req-ssr-binding-lola-element-admission,element admission>>
+| 3 | Element | Admits or refuses the frame and hands the verdict back, with payload presence for an admitted frame, without awaiting the sample's physical return. | <<req-ssr-binding-lola-element-verdict,verdict in step>>; <<req-ssr-binding-lola-element-verdict-handed-back,verdict handed back>>; <<req-ssr-binding-lola-element-presence-handed-back,presence handed back>>; <<req-ssr-binding-lola-element-verdict-no-await-return,no await on return>>
+| 4, if refused | LoLa binding | Returns the sample to LoLa at most once: inline only if that does not wait, otherwise by an immediate, non-waiting transfer into its pre-reserved return; the sample stays charged until the return completes. | <<req-ssr-binding-lola-element-refused-returned,sample returned>>; <<req-ssr-binding-lola-element-refused-inline-non-waiting-only,inline only if non-waiting>>; <<req-ssr-binding-lola-element-refused-deferred-handoff,deferred transfer>>; <<req-ssr-binding-lola-element-refused-returned-at-most-once,at most once>>; <<req-ssr-binding-lola-element-refused-charged,charged until returned>>
+|===
+
+In phase 2, the element executes five metadata-admission checks in fixed order, stopping at the first failure:
+
+. Decode metadata with the route's selected wire.
+. Validate required metadata fields: each required field is present and in range, and payload presence agrees with the encoding identifier (a present payload names an encoding; an absent payload names none).
+. Compare metadata payload presence against the header's payload length.
+. Check wire, payload-family and metadata-layout identity against the route.
+. Match the receive's source and sink filters.
+
+The <<req-ssr-binding-lola-element-admission,element admission>> item gives the cause under which a refusal at each check is recorded.
+Checks 2 and 3 both concern payload presence, and they catch different faults:
+
+.Payload presence at checks 2 and 3
+[cols="3,2,2,3",options="header"]
+|===
+| Metadata says, and the header gives | Check 2 | Check 3 | Counters that can change
+
+| Payload present, encoding identifier `0`, payload length `0`
+| passes
+| passes
+| none from checks 2 and 3; the frame goes on to checks 4 and 5
+
+| Payload present, no encoding identifier, any payload length
+| fails (presence and encoding disagree)
+| not reached
+| the check-2 cause, once, if the refusal is counted rather than returned (always counted on a pull route)
+
+| Payload absent, no encoding identifier, payload length `1`
+| passes (presence and encoding agree)
+| fails (no payload, but a nonzero length)
+| `+payload_presence_extent_mismatch+`, once, on every route
+|===
+
+After metadata transfer, ownership of any refusal count belongs solely to the element under its return-or-count rules (counting is mandatory for check-3 `+payload_presence_extent_mismatch+` refusals and for all refused frames on pull routes; on non-pull routes, other element refusals can instead be returned as an error).
+The LoLa binding never records a refusal count for an element-refused sample—separate from the binding's pull work-unit charge and retained-sample storage charge—and neither the element's count nor the binding's return transfer awaits physical return (<<req-ssr-binding-lola-element-refused-not-counted,binding does not count>>, <<req-ssr-binding-lola-element-count-no-await-return,count does not await return>>, <<req-ssr-binding-lola-handoff-no-await-return,transfer does not await return>>).
+A frame whose metadata and payload length disagree on presence is refused at the third admission check, counted only as `+payload_presence_extent_mismatch+`, and its sample is not kept for a later receive (<<req-ssr-binding-lola-mismatch-counted,mismatch counted>>, <<req-ssr-binding-lola-mismatch-no-other-cause,no other cause>>, <<req-ssr-binding-lola-mismatch-not-kept,not kept>>).
+Because both parts of one process need to agree on which of them checks, a composition of an element and a binding on different sides of this transfer fails to build or is refused before runtime mode, naming the other part (<<req-ssr-binding-lola-generation-refused,binding refuses>>, <<req-ssr-binding-lola-generation-refusal-named,binding names>>, <<req-ssr-binding-lola-generation-refused-by-element,element refuses>>, <<req-ssr-binding-lola-generation-refusal-named-by-element,element names>>).
+
+[.rule-id]
+~<<req-ssr-binding-lola-handover,[req&#126;ssr-binding-lola-handover&#126;1]>>~
+
+[[req-ssr-binding-lola-handover]]
+[.specitem,oft-sid="req~ssr-binding-lola-handover~1",oft-title="After its checks pass, the LoLa binding hands the element the metadata extent",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+Once a received sample has passed the xref:sample-envelope-and-refusals.adoc#sec-scope-ssr-lola-envelope-checks[LoLa receive envelope and alignment checks], the LoLa binding *MUST* hand the element the frame's metadata extent.
+The transfer is not a delivery to an application.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-mtx1,MTX1>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-metadata-handover-extent[Verified metadata extent handover]
+
+[.rule-id]
+~<<req-ssr-binding-lola-handover-payload-length,[req&#126;ssr-binding-lola-handover-payload-length&#126;1]>>~
+
+[[req-ssr-binding-lola-handover-payload-length]]
+[.specitem,oft-sid="req~ssr-binding-lola-handover-payload-length~1",oft-title="After its checks pass, the LoLa binding hands the element the header's payload length",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+Once a received sample has passed the xref:sample-envelope-and-refusals.adoc#sec-scope-ssr-lola-envelope-checks[LoLa receive envelope and alignment checks], the LoLa binding *MUST* hand the element the payload length that the frame's header gives.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-mtx1,MTX1>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-metadata-handover-length[Verified payload byte count handover]
+
+[.rule-id]
+~<<req-ssr-binding-lola-handover-no-payload-byte,[req&#126;ssr-binding-lola-handover-no-payload-byte&#126;1]>>~
+
+[[req-ssr-binding-lola-handover-no-payload-byte]]
+[.specitem,oft-sid="req~ssr-binding-lola-handover-no-payload-byte~1",oft-title="After its checks pass, the LoLa binding hands the element no payload byte",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+Once a received sample has passed the xref:sample-envelope-and-refusals.adoc#sec-scope-ssr-lola-envelope-checks[LoLa receive envelope and alignment checks], the LoLa binding *MUST* hand the element no byte of the frame's payload.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-mtx1,MTX1>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-verdict,[req&#126;ssr-binding-lola-element-verdict&#126;1]>>~
+
+[[req-ssr-binding-lola-element-verdict]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-verdict~1",oft-title="Within the same receive step, the element admits or refuses a transferred LoLa frame",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+Within the same receive step, the element *MUST* admit or refuse the frame as <<req-ssr-binding-lola-element-admission,Element admits LoLa metadata once in fixed order>> states.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-mt2,MT2>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-verdict[Definitive metadata verdict before disposition]
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-verdict-handed-back,[req&#126;ssr-binding-lola-element-verdict-handed-back&#126;1]>>~
+
+[[req-ssr-binding-lola-element-verdict-handed-back]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-verdict-handed-back~1",oft-title="Within the same receive step, the element returns its verdict on a transferred LoLa frame to the binding",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+Within the same receive step, the element *MUST* hand its verdict on a frame that the LoLa binding hands over back to the binding.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-mt2,MT2>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-verdict[Definitive metadata verdict before disposition]
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-presence-handed-back,[req&#126;ssr-binding-lola-element-presence-handed-back&#126;1]>>~
+
+[[req-ssr-binding-lola-element-presence-handed-back]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-presence-handed-back~1",oft-title="Within the same receive step, the element hands back whether an admitted LoLa frame has a payload",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+Within the same receive step, for a frame that the LoLa binding hands over and that the element admits, the element *MUST* hand back to the binding whether the frame has a payload.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-mt2,MT2>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-admitted-facts[Admitted metadata fact hand-back]
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-refused-returned,[req&#126;ssr-binding-lola-element-refused-returned&#126;1]>>~
+
+[[req-ssr-binding-lola-element-refused-returned]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-refused-returned~1",oft-title="The LoLa binding returns each sample whose frame the element refuses to LoLa",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The LoLa binding *MUST* return each sample whose frame the element refuses to LoLa under the following return rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-refused-sample-return[LoLa refused-sample return, local-resource and deferred-drop requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-refusal-owner-return[Whole owner return on pre-lease refusal]
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-refused-inline-non-waiting-only,[req&#126;ssr-binding-lola-element-refused-inline-non-waiting-only&#126;1]>>~
+
+[[req-ssr-binding-lola-element-refused-inline-non-waiting-only]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-refused-inline-non-waiting-only~1",oft-title="The LoLa binding returns an element-refused sample inline only where inline return is non-waiting",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+When the LoLa binding returns a sample whose frame the element refuses to LoLa under <<req-ssr-binding-lola-element-refused-returned,LoLa binding returns each element-refused sample to LoLa>>, the binding *MUST* return that sample inline only where inline return is non-waiting, under the following return rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-refused-sample-return[LoLa refused-sample return, local-resource and deferred-drop requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-refused-deferred-handoff,[req&#126;ssr-binding-lola-element-refused-deferred-handoff&#126;1]>>~
+
+[[req-ssr-binding-lola-element-refused-deferred-handoff]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-refused-deferred-handoff~1",oft-title="When not returning an element-refused sample inline, the LoLa binding hands the whole sample off into its return representation",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+When the LoLa binding returns a sample whose frame the element refuses to LoLa under <<req-ssr-binding-lola-element-refused-returned,LoLa binding returns each element-refused sample to LoLa>> and does not return it inline, the binding *MUST* submit the whole sample into its return representation, under the following return rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-refused-sample-return[LoLa refused-sample return, local-resource and deferred-drop requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-refused-handoff-pre-reserved,[req&#126;ssr-binding-lola-element-refused-handoff-pre-reserved&#126;1]>>~
+
+[[req-ssr-binding-lola-element-refused-handoff-pre-reserved]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-refused-handoff-pre-reserved~1",oft-title="The return representation used for deferred return submission of an element-refused sample is already pre-reserved",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+When the LoLa binding submits a sample whose frame the element refuses under <<req-ssr-binding-lola-element-refused-deferred-handoff,Non-inline element-refused sample transfers into return representation>>, the binding *MUST* ensure that the return representation used for that submission is already pre-reserved, under the following return rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-refused-sample-return[LoLa refused-sample return, local-resource and deferred-drop requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-refused-handoff-immediate,[req&#126;ssr-binding-lola-element-refused-handoff-immediate&#126;1]>>~
+
+[[req-ssr-binding-lola-element-refused-handoff-immediate]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-refused-handoff-immediate~1",oft-title="The LoLa binding performs deferred return submission of an element-refused sample immediately",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+When the LoLa binding submits a sample whose frame the element refuses under <<req-ssr-binding-lola-element-refused-deferred-handoff,Non-inline element-refused sample transfers into return representation>>, the binding *MUST* perform that submission immediately, under the following return rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-refused-sample-return[LoLa refused-sample return, local-resource and deferred-drop requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-refused-handoff-non-waiting,[req&#126;ssr-binding-lola-element-refused-handoff-non-waiting&#126;1]>>~
+
+[[req-ssr-binding-lola-element-refused-handoff-non-waiting]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-refused-handoff-non-waiting~1",oft-title="The LoLa binding performs deferred return submission of an element-refused sample without waiting",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+When the LoLa binding submits a sample whose frame the element refuses under <<req-ssr-binding-lola-element-refused-deferred-handoff,Non-inline element-refused sample transfers into return representation>>, the binding *MUST* perform that submission without waiting, under the following return rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-refused-sample-return[LoLa refused-sample return, local-resource and deferred-drop requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-verdict-no-await-return,[req&#126;ssr-binding-lola-element-verdict-no-await-return&#126;1]>>~
+
+[[req-ssr-binding-lola-element-verdict-no-await-return]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-verdict-no-await-return~1",oft-title="The element's same-step verdict on a refused LoLa frame does not await physical return completion",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The element *MUST NOT* make its same-step verdict on a transferred LoLa frame await physical return completion of the sample (<<req-ssr-binding-lola-element-verdict,element decides LoLa frame admission within receive step>> and <<req-ssr-binding-lola-element-refused-returned,LoLa binding returns each element-refused sample to LoLa>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-count-no-await-return,[req&#126;ssr-binding-lola-element-count-no-await-return&#126;1]>>~
+
+[[req-ssr-binding-lola-element-count-no-await-return]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-count-no-await-return~1",oft-title="The element's single count of a refused LoLa frame does not await physical return completion",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The element *MUST NOT* make its single count of a refused LoLa frame await physical return completion of the sample (<<req-ssr-binding-lola-element-refused-not-counted,LoLa binding does not count element-refused samples>> and <<req-ssr-binding-lola-element-refused-returned,LoLa binding returns each element-refused sample to LoLa>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-handoff-no-await-return,[req&#126;ssr-binding-lola-handoff-no-await-return&#126;1]>>~
+
+[[req-ssr-binding-lola-handoff-no-await-return]]
+[.specitem,oft-sid="req~ssr-binding-lola-handoff-no-await-return~1",oft-title="The LoLa binding's ownership transfer of an element-refused sample does not await physical return completion",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The LoLa binding *MUST NOT* make the ownership transfer of a sample whose frame the element refuses await physical return completion of the sample (<<req-ssr-binding-lola-element-refused-returned,LoLa binding returns each element-refused sample to LoLa>> and <<req-ssr-binding-lola-element-refused-deferred-handoff,Non-inline element-refused sample transfers into return representation>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-refused-returned-at-most-once,[req&#126;ssr-binding-lola-element-refused-returned-at-most-once&#126;1]>>~
+
+[[req-ssr-binding-lola-element-refused-returned-at-most-once]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-refused-returned-at-most-once~1",oft-title="The LoLa binding returns each sample whose frame the element refuses to LoLa at most once",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The LoLa binding *MUST* return each sample whose frame the element refuses to LoLa at most once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-binding-refusal-physical-return[At-most-once pre-lease sample return]
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-refused-charged,[req&#126;ssr-binding-lola-element-refused-charged&#126;1]>>~
+
+[[req-ssr-binding-lola-element-refused-charged]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-refused-charged~1",oft-title="The LoLa binding keeps each sample whose frame the element refuses charged until its actual return completes",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The LoLa binding *MUST* keep each sample whose frame the element refuses charged until its actual return to LoLa completes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-refused-not-counted,[req&#126;ssr-binding-lola-element-refused-not-counted&#126;1]>>~
+
+[[req-ssr-binding-lola-element-refused-not-counted]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-refused-not-counted~1",oft-title="The LoLa binding does not count a sample whose frame the element refuses",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The LoLa binding *MUST NOT* record a refusal count for a sample whose frame the element refuses; ownership of any refusal count for that refusal belongs solely to the element under its existing return-or-count rules (distinct from the binding's pull receive work-unit accounting under <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-pull-refused-sample-one-work-unit,refused pull sample counts as one work unit>> and its retained-sample storage charge under <<req-ssr-binding-lola-element-refused-charged,element-refused LoLa sample stays charged until physically returned>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: fault-injection (<<case-mt3,MT3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-element-admission,[req&#126;ssr-binding-lola-element-admission&#126;2]>>~
+
+[[req-ssr-binding-lola-element-admission]]
+[.specitem,oft-sid="req~ssr-binding-lola-element-admission~2",oft-title="The element admits a LoLa frame's metadata once, in the fixed common order and under the LoLa cause map, before the frame reaches its route",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+After the binding's physical checks pass and before a frame reaches its route, the element *MUST* perform, once for the frame and through its first failing check, the five-step common metadata admission, ordering, pull-route accounting and non-repetition duties listed below, recording each counted refusal under the cause that the LoLa cause map below assigns to the failing check:
+
+* xref:../storage/README.adoc#sec-scope-ssr-binding-five-step-metadata[Five-step common binding metadata admission requirements]
+
+*LoLa cause map.*
+This is the refusal cause mapping that the common procedure asks each invoking profile to supply (xref:../storage/issued-storage-and-metadata-admission.adoc#req-ssr-binding-metadata-admission[profile duty to supply a cause mapping]).
+
+[cols="1,5,3",options="header"]
+|===
+| Check | A refusal at this check means | Cause
+
+| 1
+| the metadata does not decode with the route's selected wire, including metadata whose prefix names a layout that the wire's format does not define
+| refused metadata
+
+| 2
+| a required metadata field is missing or out of range, or payload presence and the encoding identifier disagree
+| invalid metadata fields
+
+| 3
+| the metadata states no payload while the header's payload length is nonzero
+| `+payload_presence_extent_mismatch+`
+
+| 4
+| the wire, the payload family or the metadata layout is not one that the route admits
+| identity mismatch at metadata admission
+
+| 5
+| no receive of the route has source and sink filters that the metadata matches
+| unmatched receive
+|===
+
+For check 3 the cause is the literal counter name.
+For checks 1, 2, 4 and 5 the cause column names a category, not a mandatory counter name: the concrete counter name, and any finer subcause within the category, are implementation-defined, and the implementation documents them against these categories before the frames of <<case-mt4,MT4>> to <<case-mt7,MT7>> are injected.
+No order among the subchecks of one check is added.
+
+*Accounting.*
+A failed check ends metadata admission for the frame.
+On a non-pull route, a refusal at check 1, 2, 4 or 5 is returned as an error or counted, once; a refusal at check 3 is always counted, once, and solely under its fixed cause.
+On a pull route, every refusal is counted once and is never returned as the receive-call error.
+Each count is recorded on the route whose receive step held the sample.
+A refusal is followed by no later check, no TTL evaluation, no payload decoding, no delivery and no readmission, and the binding records no count of its own.
+Where the metadata matches the filters of some receives of the route and not others, only the matching receives remain eligible for the frame.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, review (<<case-mt4,MT4>>, <<case-mt5,MT5>>, <<case-mt6,MT6>>, <<case-mt7,MT7>>, <<case-mt8,MT8>>, <<case-mt9,MT9>>, <<case-mt10,MT10>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-no-late-filter[Receive filters after metadata checks] +
+xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-format[Undecodable metadata refusal] +
+xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-required[Missing metadata field refusal] +
+xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-range[Out-of-range metadata field refusal] +
+xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-presence-disagreement[Presence and encoding disagreement refusal] +
+xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-wire[Unadmitted wire refusal] +
+xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-family[Unadmitted payload family refusal] +
+xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-refuse-layout[Unadmitted metadata layout refusal] +
+xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-delivery-match[Active receive filter matching]
+
+*Rationale.*
+After successful admission, xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-metadata-admitted-facts[Admitted metadata fact hand-back] describes the facts returned to the binding before disposition.
+
+*Where the remaining duties are stated.*
+The item above imports the common procedure rather than restating it; the five ordered checks, their once-only execution and the return-or-count accounting are gathered under xref:../storage/README.adoc#sec-scope-ssr-binding-five-step-metadata[five-step common binding metadata admission requirements].
+The check-3 counting duty, which has no return alternative, is the separate item <<req-ssr-binding-lola-mismatch-counted,third metadata check refusal counted as presence-extent mismatch>>; the binding's own non-counting is <<req-ssr-binding-lola-element-refused-not-counted,binding does not count>>, and its storage and pull work-unit charges are separate from any count.
+
+*Example: one frame, several faults.*
+A frame on a pull route carries metadata with a missing required field (a check-2 fault) that also names a payload family the route does not admit (a check-4 fault).
+The element stops at check 2: the frame is counted once, on the route whose receive step held the sample, under the implementation's counter for invalid metadata fields; check 4 is never evaluated, so no identity-mismatch count appears, and the receive call does not return the refusal as its error.
+On a non-pull route the same frame is either returned as an error or counted once under the same cause, never both.
+
+[.rule-id]
+~<<req-ssr-binding-lola-mismatch-counted,[req&#126;ssr-binding-lola-mismatch-counted&#126;1]>>~
+
+[[req-ssr-binding-lola-mismatch-counted]]
+[.specitem,oft-sid="req~ssr-binding-lola-mismatch-counted~1",oft-title="On LoLa, a frame that the third metadata check refuses is counted only as a presence-extent mismatch, whatever receive a hint brought it to",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+On LoLa, the element *MUST* count a frame that the third check of <<req-ssr-binding-lola-element-admission,element admits LoLa metadata once in fixed order>>—the check of its presence against the payload length that the header gives—refuses as `+payload_presence_extent_mismatch+`, also where a routing hint brought it to that receive step (xref:../../../../../../up-l1/bindings/lola/routing-hints-and-general-rules.adoc#dsn-up-transport-lola-hint-no-override[LoLa hint never overrides metadata decisions]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-mt10,MT10>>)
+Refines:: xref:../../../../../../up-l1/bindings/metadata-admission.adoc#req-sdk-lola-presence-loss-charge[LoLa presence mismatch accounting]
+
+*Rationale.*
+Presence is compared with the header's payload length before the filters, so that a malformed frame is refused once, where it is found, whichever receive a routing hint brought it to.
+
+[.rule-id]
+~<<req-ssr-binding-lola-mismatch-no-other-cause,[req&#126;ssr-binding-lola-mismatch-no-other-cause&#126;1]>>~
+
+[[req-ssr-binding-lola-mismatch-no-other-cause]]
+[.specitem,oft-sid="req~ssr-binding-lola-mismatch-no-other-cause~1",oft-title="On LoLa, a frame refused by the third metadata check is counted under no other cause, including matching no receive",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+On LoLa, the element *MUST NOT* count a frame that the third check of <<req-ssr-binding-lola-element-admission,element admits LoLa metadata once in fixed order>>—the check of its presence against the payload length that the header gives—refuses under any cause other than `+payload_presence_extent_mismatch+`, including as matching no receive, also where a routing hint brought it to that receive step (xref:../../../../../../up-l1/bindings/lola/routing-hints-and-general-rules.adoc#dsn-up-transport-lola-hint-no-override[LoLa hint never overrides metadata decisions]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-mt10,MT10>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-mismatch-not-kept,[req&#126;ssr-binding-lola-mismatch-not-kept&#126;1]>>~
+
+[[req-ssr-binding-lola-mismatch-not-kept]]
+[.specitem,oft-sid="req~ssr-binding-lola-mismatch-not-kept~1",oft-title="On LoLa, the binding does not keep for a later receive a sample refused by the third metadata check",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+On LoLa, the LoLa binding *MUST NOT* keep for a later receive the sample of a frame that the third check of <<req-ssr-binding-lola-element-admission,element admits LoLa metadata once in fixed order>>—the check of its presence against the payload length that the header gives—refuses, also where a routing hint brought it to that receive step (xref:../../../../../../up-l1/bindings/lola/routing-hints-and-general-rules.adoc#dsn-up-transport-lola-hint-no-override[LoLa hint never overrides metadata decisions] and xref:../../../../../../up-l1/bindings/lola/routing-hints-and-general-rules.adoc#dsn-up-transport-lola-retained-sample-accounted[LoLa keeps or counts each hint-retained sample], xref:../../../../../../up-l1/bindings/lola/routing-hints-and-general-rules.adoc#dsn-up-transport-lola-retained-discard-cause[LoLa counts retained-sample discard under its cause] and xref:../../../../../../up-l1/bindings/lola/routing-hints-and-general-rules.adoc#dsn-up-transport-lola-retained-discard-counted-at-most-once[LoLa counts retained-sample discard at most once]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-mt10,MT10>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-generation-refused,[req&#126;ssr-binding-lola-generation-refused&#126;1]>>~
+
+[[req-ssr-binding-lola-generation-refused]]
+[.specitem,oft-sid="req~ssr-binding-lola-generation-refused~1",oft-title="The LoLa binding makes a composition with an element on the other side of the metadata transfer fail to build or be refused before runtime mode",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The boundary of envelope metadata passing, sample checking, and payload-presence handling between the LoLa binding and the element stated in <<routing-hints-and-isolation.adoc#req-ssr-binding-lola-envelope-metadata,LoLa binding carries selected wire metadata unchanged>>, <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-envelope-checks,LoLa refuses received sample shorter than envelope header>> and xref:../../../../../../up-l1/bindings/lola/profile-and-sample-envelope.adoc#dsn-up-transport-lola-envelope-presence[LoLa sends a payloadless frame with zero length] requires a compatible composition in which both the element and the LoLa binding declare a specification revision that includes that boundary (xref:../../../governance.adoc#req-ssr-contract-transition[what binds a part, and what it declares], "The declaration").
+The LoLa binding *MUST* make a composition with an element whose declared specification revision does not include that metadata-handling boundary either fail to build or be refused before runtime mode.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test, review (<<case-mt11,MT11>>, <<case-mt12,MT12>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-generation-refusal-named,[req&#126;ssr-binding-lola-generation-refusal-named&#126;1]>>~
+
+[[req-ssr-binding-lola-generation-refusal-named]]
+[.specitem,oft-sid="req~ssr-binding-lola-generation-refusal-named~1",oft-title="The LoLa binding's refusal of a composition with an element on the other side of the metadata transfer names that element",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The boundary of envelope metadata passing, sample checking, and payload-presence handling between the LoLa binding and the element stated in <<routing-hints-and-isolation.adoc#req-ssr-binding-lola-envelope-metadata,LoLa binding carries selected wire metadata unchanged>>, <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-envelope-checks,LoLa refuses received sample shorter than envelope header>> and xref:../../../../../../up-l1/bindings/lola/profile-and-sample-envelope.adoc#dsn-up-transport-lola-envelope-presence[LoLa sends a payloadless frame with zero length] requires a compatible composition in which both the element and the LoLa binding declare a specification revision that includes that boundary (xref:../../../governance.adoc#req-ssr-contract-transition[what binds a part, and what it declares], "The declaration").
+Each refusal before runtime mode that the LoLa binding makes of a composition with an element whose declared specification revision does not include that metadata-handling boundary *MUST* name that element.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-mt11,MT11>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-generation-refused-by-element,[req&#126;ssr-binding-lola-generation-refused-by-element&#126;1]>>~
+
+[[req-ssr-binding-lola-generation-refused-by-element]]
+[.specitem,oft-sid="req~ssr-binding-lola-generation-refused-by-element~1",oft-title="The element makes a composition with a LoLa binding on the other side of the metadata transfer fail to build or be refused before runtime mode",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The boundary of envelope metadata passing, sample checking, and payload-presence handling between the LoLa binding and the element stated in <<routing-hints-and-isolation.adoc#req-ssr-binding-lola-envelope-metadata,LoLa binding carries selected wire metadata unchanged>>, <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-envelope-checks,LoLa refuses received sample shorter than envelope header>> and xref:../../../../../../up-l1/bindings/lola/profile-and-sample-envelope.adoc#dsn-up-transport-lola-envelope-presence[LoLa sends a payloadless frame with zero length] requires a compatible composition in which both the element and the LoLa binding declare a specification revision that includes that boundary (xref:../../../governance.adoc#req-ssr-contract-transition[what binds a part, and what it declares], "The declaration").
+The element *MUST* make a composition with a LoLa binding whose declared specification revision does not include that metadata-handling boundary either fail to build or be refused before runtime mode.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for its part in refusing a composition across the transfer
+Verification:: test, review (<<case-mt11,MT11>>, <<case-mt12,MT12>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-generation-refusal-named-by-element,[req&#126;ssr-binding-lola-generation-refusal-named-by-element&#126;1]>>~
+
+[[req-ssr-binding-lola-generation-refusal-named-by-element]]
+[.specitem,oft-sid="req~ssr-binding-lola-generation-refusal-named-by-element~1",oft-title="The element's refusal of a composition with a LoLa binding on the other side of the metadata transfer names that LoLa binding",oft-needs="impl,utest",oft-tags="SafetyLola,SafetyUpRustCore"]
+--
+The boundary of envelope metadata passing, sample checking, and payload-presence handling between the LoLa binding and the element stated in <<routing-hints-and-isolation.adoc#req-ssr-binding-lola-envelope-metadata,LoLa binding carries selected wire metadata unchanged>>, <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-envelope-checks,LoLa refuses received sample shorter than envelope header>> and xref:../../../../../../up-l1/bindings/lola/profile-and-sample-envelope.adoc#dsn-up-transport-lola-envelope-presence[LoLa sends a payloadless frame with zero length] requires a compatible composition in which both the element and the LoLa binding declare a specification revision that includes that boundary (xref:../../../governance.adoc#req-ssr-contract-transition[what binds a part, and what it declares], "The declaration").
+Each refusal before runtime mode that the element makes of a composition with a LoLa binding whose declared specification revision does not include that metadata-handling boundary *MUST* name that LoLa binding.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for its part in refusing a composition across the transfer
+Verification:: test (<<case-mt11,MT11>>)
+
+[[sec-ssr-lola-metadata-transfer-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-mt2]]MT2
+| test
+a|
+* Fixture E2, the version-2 envelope checks:
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-envelope-checks,LoLa refuses received sample shorter than envelope header>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-identifier,LoLa refuses received sample with wrong identifier bytes>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-version,LoLa refuses received sample with non-02 envelope version>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-reserved,LoLa refuses received sample with nonzero reserved bytes>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-extents,LoLa refuses received sample with overflowing length extent>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-offset-overflow,LoLa refuses received sample with overflowing payload offset>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-length-past-end,LoLa refuses received sample with length past end>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-offset-past-end,LoLa refuses sample with payload offset past end>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-payload-overlap,LoLa refuses sample whose payload overlaps metadata>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-limits,LoLa refuses received sample with zero metadata length>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-metadata-limit,LoLa refuses sample exceeding declared route metadata limit>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-payload-limit,LoLa refuses sample exceeding declared route payload limit>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-hints,LoLa refuses received sample with empty source hint>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-source-hint-readable,LoLa refuses received sample with unreadable source hint>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-sink-hint-readable,LoLa refuses received sample with unreadable sink hint>>
+** <<sample-envelope-and-refusals.adoc#req-ssr-binding-lola-check-alignment,LoLa refuses received sample with misaligned mapped payload>>
+* Stimulus: on a route with a deadline, send (a) a valid frame with a payload present, (b) a valid payloadless frame, and (c) a frame whose header passes every check in Fixture E2 and whose metadata passes the first two metadata checks (decoding and required fields) but names no payload encoding while the header gives a payload length of 1.
+* Expect, for (a) and (b): within the same receive step, the element admits each frame and hands back its admit verdict together with the exact payload-presence flag (`present` for (a), `absent` for (b)).
+* Expect, for (c): within the same receive step, the element returns its refusal verdict; on a push route it is refused at delivery with no arrival recorded, on a pull route arrival is recorded when read then refused, and in either case the refusal is counted once.
+a|
+* <<req-ssr-binding-lola-element-verdict,Element decides LoLa frame admission within receive step>>
+* <<req-ssr-binding-lola-element-verdict-handed-back,Element returns LoLa admission verdict within receive step>>
+* <<req-ssr-binding-lola-element-presence-handed-back,Element returns admitted LoLa frame payload presence immediately>>
+
+| [[case-mt3]]MT3
+| fault-injection
+a|
+* Setup: record baseline element refusal counts, binding refusal counts, pull work-unit consumption (on pull routes), and retained-sample storage charges. Trace sample return calls, deferred-return submission and physical completion; where inline return can wait (or is simulated waiting), pause physical return completion after transfer. Record evidence if inline return is established non-waiting on the tested configuration.
+* Stimulus (mandatory-count configuration): on a pull route (and separately via a check-3 presence-extent mismatch), a faulty peer sends metadata that fails admission in an envelope passing Fixture E2; also test a non-pull route where a decode failure is returned as an error rather than counted.
+* Expect, within the same receive step: the element refuses the frame and returns its verdict without awaiting physical return; in mandatory-count configurations (pull route and check-3 mismatch) the element records its single refusal count without awaiting physical return (and on non-pull error-return configurations returns the error without double-counting); no byte reaches payload decoding or an application; the LoLa binding records zero refusal counts of its own (separately charging 1 pull work unit on pull routes).
+* Expect, for sample return: inline return runs only if established non-waiting; otherwise the whole sample is immediately handed off without waiting into the pre-reserved return representation without awaiting physical return; the sample stays charged to retained-sample storage while physical return completion is paused.
+* Stimulus (completion): identify the completion signal of the configured return mechanism (the LoLa call or notification that confirms actual return), then release the paused physical completion.
+* Expect, for completion: exactly one actual return of that sample to LoLa is observed, followed by exactly one restoration of its retained-sample charge; over a further observation window neither the return nor the restoration happens again.
+a|
+* <<req-ssr-binding-lola-element-refused-returned,LoLa binding returns each element-refused sample to LoLa>>
+* <<req-ssr-binding-lola-element-refused-inline-non-waiting-only,Element-refused sample returned inline only when non-waiting>>
+* <<req-ssr-binding-lola-element-refused-deferred-handoff,Non-inline element-refused sample transfers into return representation>>
+* <<req-ssr-binding-lola-element-refused-handoff-pre-reserved,Deferred return representation for refused samples is pre-reserved>>
+* <<req-ssr-binding-lola-element-refused-handoff-immediate,Deferred return submission of refused sample runs immediately>>
+* <<req-ssr-binding-lola-element-refused-handoff-non-waiting,Deferred return submission of refused sample never waits>>
+* <<req-ssr-binding-lola-element-verdict-no-await-return,Same-step refusal verdict never awaits physical return>>
+* <<req-ssr-binding-lola-element-count-no-await-return,Element refused-frame count never awaits physical return>>
+* <<req-ssr-binding-lola-handoff-no-await-return,Refused-sample ownership transfer never awaits physical return>>
+* <<req-ssr-binding-lola-element-refused-returned-at-most-once,LoLa returns each element-refused sample at most once>>
+* <<req-ssr-binding-lola-element-refused-charged,Element-refused LoLa sample stays charged until physically returned>>
+* <<req-ssr-binding-lola-element-refused-not-counted,LoLa binding does not count element-refused samples>>
+
+| [[case-mt4]]MT4
+| test
+a|
+* Setup: record the implementation's documented counter names for the categories of checks 1, 2, 4 and 5 of the <<req-ssr-binding-lola-element-admission,LoLa cause map>>, as the common cause cases require (xref:../storage/metadata-transfer-and-refused-samples.adoc#case-bs83[BS83] to xref:../storage/metadata-transfer-and-refused-samples.adoc#case-bs88[BS88]), and baseline route counters; run each stimulus on a pull route and on a non-pull route.
+* Stimulus: a frame whose metadata does not decode; and one whose prefix names a metadata layout that the selected wire's format does not define.
+* Expect: each is refused once by the element at the first check, as refused metadata, with no presence taken from it, and not counted by the binding.
+* Expect, on the pull route: each refusal is counted once under the recorded check-1 counter, on the route whose receive step held the sample, and never returned as the receive-call error; on the non-pull route: each refusal is returned as an error or counted once under that counter, never both.
+| <<req-ssr-binding-lola-element-admission,Element admits LoLa metadata once in fixed order>>
+
+| [[case-mt5]]MT5
+| test
+a|
+* Stimulus: a frame with a present payload of length zero and encoding identifier `0`.
+* Expect: it passes the second and third metadata checks, and is admitted to its route only when the remaining identity and filter checks also pass.
+* Stimulus: a frame whose metadata states a present payload but names no encoding identifier.
+* Expect: refused at the second check, under the recorded check-2 counter if counted (always counted on a pull route); the third check is not reached and no `+payload_presence_extent_mismatch+` count appears.
+* Stimulus: a frame whose metadata states an absent payload, names no encoding identifier, and whose header gives a payload length of `1`.
+* Expect: passes the second check and is refused at the third, counted once solely as `+payload_presence_extent_mismatch+`.
+* Stimulus: a frame with a missing required field, and one with a field out of range.
+* Expect: each is refused at the second check under the recorded check-2 counter if counted.
+| <<req-ssr-binding-lola-element-admission,Element admits LoLa metadata once in fixed order>>
+
+| [[case-mt6]]MT6
+| test
+a|
+* Stimulus, on a native and on a serialized route: a frame with metadata that decodes but names another wire, another payload family, or another metadata layout that the selected wire's format defines.
+* Expect: refused by the element at the fourth check, before its payload is decoded, and returned or counted once, under the recorded check-4 counter when counted (always counted on a pull route, never returned there as the receive-call error).
+* Stimulus: a frame whose metadata is missing a required field and also names a payload family that the route does not admit.
+* Expect: refused at the second check only; on a pull route, counted once under the recorded check-2 counter and never returned as the receive-call error; on a non-pull route, returned as an error or counted once under that counter, never both; no check-4 count appears, no TTL evaluation follows and no payload is decoded.
+| <<req-ssr-binding-lola-element-admission,Element admits LoLa metadata once in fixed order>>
+
+| [[case-mt7]]MT7
+| test
+a|
+* Stimulus: a frame that passes checks 1–4 and whose metadata matches the source and sink filters of one receive of the route and not another (where also observing end-to-end delivery beyond check-5 eligibility, configure an unexpired TTL, a valid payload, available route queue space, and a ready consumer on that matching receive).
+* Expect: check 5 passes and marks only the first (matching) receive eligible for the frame, never marking the non-matching receive eligible or delivering to it; where the unexpired, valid-payload, available-queue, ready-consumer preconditions also hold, delivery occurs to the first receive only (any later refusal by TTL, payload check, or queue disposition is handled under its own later cause rather than check 5).
+* Stimulus: a frame whose metadata matches the filters of none of the route's receives.
+* Expect: delivered to none, refused, and returned or counted once, under the recorded check-5 counter when counted (always counted on a pull route, never returned there as the receive-call error).
+* Stimulus: the same unmatched frame, brought by a routing hint to a receive step of the route.
+* Expect: counted, when counted, on the route whose receive step held the sample, once, under the recorded check-5 counter; no TTL evaluation and no payload decoding follow.
+| <<req-ssr-binding-lola-element-admission,Element admits LoLa metadata once in fixed order>>
+
+| [[case-mt8]]MT8
+| test
+a|
+* Stimulus: a frame admitted to its route, then taken by a later receive.
+* Expect: its metadata is not admitted again.
+| <<req-ssr-binding-lola-element-admission,Element admits LoLa metadata once in fixed order>>
+
+| [[case-mt9]]MT9
+| review
+a|
+* Artifact: the element's LoLa metadata-admission path.
+* Accept when each frame runs the ordered prefix of the five admission checks through its first failing check (stopping immediately with zero later checks—in particular, zero filter evaluations after checks 1–4 fail), runs check 5 if and only if checks 1–4 all pass (testing both outcomes of check 5: matching a receive filter and matching no receive filter, as in <<case-mt7,MT7>>), and never re-admits metadata when an already-admitted frame is taken by a later receive.
+* Accept when each refusal's cause is the one that the <<req-ssr-binding-lola-element-admission,LoLa cause map>> assigns to the failing check, each count is recorded on the route whose receive step held the sample, and the binding records no count of its own.
+| <<req-ssr-binding-lola-element-admission,Element admits LoLa metadata once in fixed order>>
+
+| [[case-mt10]]MT10
+| test
+a|
+* Setup: record baseline refusal counters for `+payload_presence_extent_mismatch+`, unmatched-receive and TTL causes.
+* Stimulus: send a frame (including via a routing hint to a non-matching receive) whose header passes every check in Fixture E2 (see <<case-mt2,MT2>>) and whose metadata passes the first two metadata checks, but names no payload encoding while the header gives a payload length of 1. Repeat with the same frame also expired, and separately with metadata naming an unadmitted wire.
+* Expect, in every variant: refused once by the element at the third check and counted solely under `+payload_presence_extent_mismatch+` (never as matching no receive or TTL), sample returned to LoLa and not retained for any later receive, with zero payload processing, forwarding or response.
+a|
+* <<req-ssr-binding-lola-mismatch-counted,Third metadata check refusal counted as presence-extent mismatch>> (scope: counted as payload_presence_extent_mismatch)
+* <<req-ssr-binding-lola-mismatch-no-other-cause,Presence-extent mismatch never counted under another refusal cause>> (scope: counted under no other cause, including matching no receive)
+* <<req-ssr-binding-lola-mismatch-not-kept,Sample refused by third metadata check not retained>> (scope: sample not kept for a later receive and returned to LoLa)
+* <<req-ssr-binding-lola-element-admission,Element admits LoLa metadata once in fixed order>> (scope: first failure at check 3 stops admission, with no later check, TTL evaluation or payload decoding)
+
+| [[case-mt11]]MT11
+| test
+a|
+* Stimulus: compose an element and a LoLa binding on different sides of the transfer, in both directions.
+* Expect: each composition does not build, or is refused before runtime mode with the refusal naming the other part.
+a|
+* <<req-ssr-binding-lola-generation-refused,LoLa binding rejects mismatched metadata-transfer element before runtime>> (scope: the LoLa binding's part, refused or not buildable)
+* <<req-ssr-binding-lola-generation-refusal-named,LoLa binding names mismatched element on generation refusal>> (scope: the LoLa binding's refusal, naming the part)
+* <<req-ssr-binding-lola-generation-refused-by-element,Element rejects mismatched metadata-transfer LoLa binding before runtime>> (scope: the element's part, refused or not buildable)
+* <<req-ssr-binding-lola-generation-refusal-named-by-element,Element names mismatched LoLa binding on generation refusal>> (scope: the element's refusal, naming the part)
+
+| [[case-mt12]]MT12
+| review
+a|
+* Artifact: the generation-compatibility mechanism in the LoLa binding and in the element.
+* Accept when each part, on its own, makes a composition across the transfer fail to build or be refused before runtime mode.
+a|
+* <<req-ssr-binding-lola-generation-refused,LoLa binding rejects mismatched metadata-transfer element before runtime>> (scope: the LoLa binding's mechanism)
+* <<req-ssr-binding-lola-generation-refused-by-element,Element rejects mismatched metadata-transfer LoLa binding before runtime>> (scope: the element's mechanism)
+
+| [[case-mtx1]]MTX1
+| review
+a|
+* Artifact: the LoLa binding-to-element post-envelope-check transfer interface signature and call site.
+* Accept when the transfer call runs only after all LoLa envelope checks pass, and it passes:
+** the frame's metadata extent (distinct from application delivery);
+** the payload length stated by the frame's header; and
+** no byte of, and no slice or pointer into, the frame's payload.
+a|
+* <<req-ssr-binding-lola-handover,LoLa binding passes verified metadata extent to element>>
+* <<req-ssr-binding-lola-handover-payload-length,LoLa binding passes header payload length to element>>
+* <<req-ssr-binding-lola-handover-no-payload-byte,LoLa binding passes no payload bytes during admission>>
+|===
+
+[[sec-ssr-lola-transmit-extents]]
+=== Transmit slot layout and initialized extents
+
+A sender that could write the header or the metadata could change what a reader sees as the frame, so the binding writes every part of a transmit slot except the payload.
+
+.Who fixes, writes and initializes each part of a transmit slot
+[cols="3,3,2,3,3",options="header"]
+|===
+| Part | Layout fixed by | Who can write it | Who establishes that its bytes are initialized | Rule
+
+| Envelope header
+| the binding
+| the binding only
+| the binding
+| <<req-ssr-binding-lola-writes-header,header>>
+
+| Routing hints
+| the binding
+| the binding only
+| the binding
+| <<req-ssr-binding-lola-writes-hints,hints>>
+
+| Metadata
+| the binding reserves space ahead of the fixed payload offset at slot creation for every legal send state without freezing final metadata; before the first consuming operation, it accepts the element's final opaque metadata for any legal final send state and writes it into the envelope
+| the binding only
+| the binding
+| <<req-ssr-binding-lola-envelope-lifetime,metadata space reserved>>; <<req-ssr-binding-lola-final-metadata-accepted,final metadata accepted>>; <<req-ssr-binding-lola-writes-metadata,metadata written>>
+
+| Envelope padding (bytes between the end of the final metadata and the fixed payload offset)
+| the binding
+| the binding only
+| the binding
+| <<req-ssr-binding-lola-writes-padding,envelope padding>>
+
+| Assigned physical payload extent, including internal payload padding and any spare capacity beyond the logical payload length
+| the binding fixes the offset when it creates the slot; the physical extent neither moves nor changes size while the slot is held
+| the sender, through that extent alone
+| the element, for every byte of the assigned physical payload extent it owns
+| <<req-ssr-binding-lola-loan-offset-fixed,offset fixed>>; <<req-ssr-binding-lola-payload-only-exposed,payload only>>; <<req-ssr-binding-lola-payload-extent-stable,extent fixed>>; <<req-ssr-binding-lola-payload-extent-size-stable,size fixed>>; <<req-ssr-binding-lola-extent-operation-after-element,element's fact>>
+
+| Trailing bytes beyond the end of the assigned physical payload extent, to the end of a declared required-initialized extent (only where a path declares one)
+| the binding
+| the binding only
+| the binding
+| <<req-ssr-binding-lola-extent-classes,binding's fact>>
+|===
+
+Envelope padding and internal payload padding or spare capacity are different bytes with different owners.
+Envelope padding lies between the end of the final metadata and the fixed payload offset, outside the assigned physical payload extent; the binding writes it itself and establishes its initialization.
+Internal payload padding and any spare capacity inside the assigned physical payload extent (including on an absent, cleared, present-empty, or shorter-logical-length slot) remain inside the element-owned physical payload extent; the sender writes through that extent and the element establishes that every byte of the extent it owns is initialized.
+
+.Worked layout: a padded 48-byte native value in a 64-byte fixed grant (`48/64`) and consuming-path intersections
+====
+Suppose a LoLa transmit route uses fixed-size transmit slots with a `64`-byte physical payload extent starting at fixed `payload_offset = 128` inside a `200`-byte LoLa sample object (`bytes 0..200`), and the sender requests `48` bytes for a native `+#[repr(C)]+` struct containing `3` bytes of internal struct padding (for example, `u8` at payload offset `0`, internal padding at payload bytes `1..4`, followed by fields filling `4..48`).
+At grant, the binding exposes writable range `[128, 192)` (payload-relative `[0, 64)`).
+Before send, the element writes the `48`-byte value (initializing its internal padding `1..4` and the spare capacity `[48, 64)`), calls `setPayloadLength(48)`, and supplies the final opaque metadata (say `52` bytes at `[72, 124)`), leaving `4` bytes of envelope padding `[124, 128)` ahead of `payload_offset = 128`.
+The transmitted header writes `payload_length = 48` (the published prefix `[0, 48)`), while the initialization partition across the `200`-byte sample object is strictly by current range assignment (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-initialized-extent[range-assignment partition]):
+
+[cols="2,2,2,3,3",options="header"]
+|===
+| Sample byte range | Payload-relative | Owner & who establishes initialization | Intersection with send path (example: declared required extent `0..192`) | Intersection with enabled whole-object send-tracing path (required extent `0..200`)
+
+| `0..72` (header & routing hints)
+| —
+| Binding (complement)
+| Required (`0..72`); binding fact
+| Required (`0..72`); binding fact
+
+| `72..124` (final opaque metadata, `52` bytes)
+| —
+| Binding (complement; copied verbatim from element)
+| Required (`72..124`); binding fact
+| Required (`72..124`); binding fact
+
+| `124..128` (envelope padding, `4` bytes)
+| —
+| Binding (complement)
+| Required (`124..128`); binding fact
+| Required (`124..128`); binding fact
+
+| `128..176` (published `48`-byte native value, incl. internal padding at `129..132`)
+| `[0, 48)`
+| Element (assigned physical payload extent)
+| Required (`128..176`); element fact
+| Required (`128..176`); element fact
+
+| `176..192` (spare capacity beyond logical length `48`)
+| `[48, 64)`
+| Element (still inside assigned physical payload extent; never transferred to binding complement by `setPayloadLength(48)`)
+| Required (`176..192`); element fact
+| Required (`176..192`); element fact
+
+| `192..200` (trailing bytes beyond physical end `64`)
+| `[64, 72)`
+| Binding (complement)
+| Outside send-path required extent (not intersected)
+| Required (`192..200`); binding fact
+|===
+
+If a send path declares no required-initialized extent, its intersection with every row is empty (and <<req-ssr-binding-lola-extent-classes,extent classes>> adds no duty for that path), while an enabled whole-object tracing path still intersects the full `0..200` range as shown in the rightmost column.
+====
+
+Whether a LoLa path needs or delivers initialized bytes depends on LoLa's interface, the event type and the path.
+The binding therefore declares, for each path that its configuration selects, the required-initialized extent (or none) and, for receive paths, the delivered-initialized extent and its basis, and establishes each declaration (<<req-ssr-binding-lola-extents-declared,required extent>>, <<req-ssr-binding-lola-delivered-extent-declared,delivered extent>>, <<req-ssr-binding-lola-delivered-extent-basis-declared,delivered basis>>, <<req-ssr-binding-lola-extents-established,established>>).
+A path handed the whole object range of a sample is declared or excluded by the configuration, never left undeclared, and no declaration is inferred from a name (<<req-ssr-binding-lola-whole-range-path-declared,whole-range path>>, <<req-ssr-binding-lola-extents-not-from-name,not from names>>).
+Where a path has a required-initialized extent, the binding runs that path only once both the binding's and the element's facts for the extent hold (<<req-ssr-binding-lola-extent-classes,extent classes>>, <<req-ssr-binding-lola-extent-operation-after-element,operation after element>>).
+
+[.rule-id]
+~<<req-ssr-binding-lola-envelope-lifetime,[req&#126;ssr-binding-lola-envelope-lifetime&#126;3]>>~
+
+[[req-ssr-binding-lola-envelope-lifetime]]
+[.specitem,oft-sid="req~ssr-binding-lola-envelope-lifetime~3",oft-title="LoLa reserves metadata space for every legal send state at slot creation",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Transmit.*
+At transmit-slot creation, the LoLa binding *MUST* reserve space ahead of the fixed payload offset for the final opaque metadata of every legal send state of that grant.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx1,TX1>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-final-metadata-accepted,[req&#126;ssr-binding-lola-final-metadata-accepted&#126;1]>>~
+
+[[req-ssr-binding-lola-final-metadata-accepted]]
+[.specitem,oft-sid="req~ssr-binding-lola-final-metadata-accepted~1",oft-title="The LoLa binding accepts final opaque metadata before consumption",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+Before the first consuming operation on a transmit slot, the LoLa binding *MUST* accept the element’s final opaque metadata for any legal final send state of that grant, including a permitted change of metadata bytes, length or payload presence after creation. The gap between the end of the final metadata and the fixed payload offset is envelope padding.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx1,TX1>>)
+
+*Rationale.*
+Space reserved at creation leaves the send state open under xref:../../../../../../up-l1/bindings/lola/profile-and-sample-envelope.adoc#dsn-up-transport-lola-envelope-presence[LoLa payload presence and length]. +
+The reserved space precedes the payload position described in xref:../../../../../../up-l1/bindings/lola/profile-and-sample-envelope.adoc#dsn-up-transport-lola-envelope-payload-offset[LoLa header payload offset].
+
+[NOTE]
+====
+*What is fixed at creation vs. committed before send (without metadata parsing).*
+At transmit-slot creation, the binding fixes the envelope's `payload_offset`, reserves a metadata region ahead of `payload_offset` large enough for the route's declared metadata limit, and fixes the physical payload extent `[payload_offset, payload_offset + P_phys)` (which never moves or changes size while held).
+The final opaque metadata bytes, their final byte length (`+<=+` the reserved metadata region), the resulting envelope-padding span `[metadata_end, payload_offset)`, and the final header `payload_length` are *not* frozen at creation: they are settled only when the element commits its final slot state before the first consuming operation.
+When the element transitions a held slot between permitted final states before its first consuming operation—for example, `grantSlot(route, 0)` (absent), `setPayloadLength(0)` (present-empty, metadata naming an encoding identifier), and `clearPayload()` (absent again, metadata naming no encoding identifier) as in xref:../../../../../../up-l1/bindings/lola/profile-and-sample-envelope.adoc#sec-lola-payload-presence[LoLa payload presence]—the element supplies the updated opaque metadata matching its final state before send.
+The binding never parses metadata bytes: it writes the element's final opaque metadata verbatim into the reserved metadata region, fills `[metadata_end, payload_offset)` as envelope padding, and writes header `payload_length` solely from the slot's final state (`0` for absent or present-empty; `n` for present length `n`).
+====
+
+[.rule-id]
+~<<req-ssr-binding-lola-loan-offset-fixed,[req&#126;ssr-binding-lola-loan-offset-fixed&#126;1]>>~
+
+[[req-ssr-binding-lola-loan-offset-fixed]]
+[.specitem,oft-sid="req~ssr-binding-lola-loan-offset-fixed~1",oft-title="On LoLa, the binding fixes the payload's offset when it creates a transmit slot",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Transmit.*
+The LoLa binding *MUST* fix the payload's offset when it creates a transmit slot.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx1,TX1>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-writes-header,[req&#126;ssr-binding-lola-writes-header&#126;1]>>~
+
+[[req-ssr-binding-lola-writes-header]]
+[.specitem,oft-sid="req~ssr-binding-lola-writes-header~1",oft-title="On LoLa, the binding writes a transmit slot's envelope header itself",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Transmit.*
+The LoLa binding *MUST* write the envelope header of a transmit slot itself.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx1,TX1>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-writes-hints,[req&#126;ssr-binding-lola-writes-hints&#126;1]>>~
+
+[[req-ssr-binding-lola-writes-hints]]
+[.specitem,oft-sid="req~ssr-binding-lola-writes-hints~1",oft-title="On LoLa, the binding writes a transmit slot's routing hints itself",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Transmit.*
+The LoLa binding *MUST* write the routing hints of a transmit slot itself.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx1,TX1>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-writes-metadata,[req&#126;ssr-binding-lola-writes-metadata&#126;1]>>~
+
+[[req-ssr-binding-lola-writes-metadata]]
+[.specitem,oft-sid="req~ssr-binding-lola-writes-metadata~1",oft-title="On LoLa, the binding writes a transmit slot's metadata itself",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Transmit.*
+The LoLa binding *MUST* write the metadata of a transmit slot itself.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx1,TX1>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-writes-padding,[req&#126;ssr-binding-lola-writes-padding&#126;2]>>~
+
+[[req-ssr-binding-lola-writes-padding]]
+[.specitem,oft-sid="req~ssr-binding-lola-writes-padding~2",oft-title="On LoLa, the binding writes a transmit slot's envelope padding itself",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Transmit.*
+The LoLa binding *MUST* write the envelope padding between the end of the final metadata and the fixed payload offset of a transmit slot itself (leaving internal payload padding and any spare capacity inside the assigned physical payload extent to the element).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx1,TX1>>)
+Refines:: xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-complement-initialized[Binding complement initialization]
+
+[.rule-id]
+~<<req-ssr-binding-lola-payload-only-exposed,[req&#126;ssr-binding-lola-payload-only-exposed&#126;1]>>~
+
+[[req-ssr-binding-lola-payload-only-exposed]]
+[.specitem,oft-sid="req~ssr-binding-lola-payload-only-exposed~1",oft-title="On LoLa, what a sender is given to write is the payload's extent alone",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Transmit.*
+What the binding gives a sender to write *MUST* be the payload's extent alone.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx1,TX1>>)
+Refines:: xref:../../../../../../up-l1/bindings/lola/slots-and-lifetimes.adoc#req-binding-lola-sender-payload-only[Writable LoLa payload extent]
+
+[.rule-id]
+~<<req-ssr-binding-lola-payload-extent-stable,[req&#126;ssr-binding-lola-payload-extent-stable&#126;1]>>~
+
+[[req-ssr-binding-lola-payload-extent-stable]]
+[.specitem,oft-sid="req~ssr-binding-lola-payload-extent-stable~1",oft-title="On LoLa, a held transmit slot's payload extent does not move",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Transmit.*
+The LoLa binding *MUST NOT* let the payload extent that it gives a sender move while the transmit slot is held (fixed-size transmit slots under xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-fixed-loan-stable[fixed-size slot payload does not move while held] and xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-fixed-loan-size-unchanged[fixed-size slot payload keeps its size while held]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-tx2,TX2>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-payload-extent-size-stable,[req&#126;ssr-binding-lola-payload-extent-size-stable&#126;1]>>~
+
+[[req-ssr-binding-lola-payload-extent-size-stable]]
+[.specitem,oft-sid="req~ssr-binding-lola-payload-extent-size-stable~1",oft-title="On LoLa, a held transmit slot's payload extent does not change its size",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Transmit.*
+The LoLa binding *MUST NOT* let the payload extent that it gives a sender change its size while the transmit slot is held (fixed-size transmit slots under xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-fixed-loan-stable[fixed-size slot payload does not move while held] and xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-fixed-loan-size-unchanged[fixed-size slot payload keeps its size while held]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-tx2,TX2>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-extents-declared,[req&#126;ssr-binding-lola-extents-declared&#126;1]>>~
+
+[[req-ssr-binding-lola-extents-declared]]
+[.specitem,oft-sid="req~ssr-binding-lola-extents-declared~1",oft-title="The LoLa binding declares each selected path's required-initialized extent",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+The LoLa binding *MUST* declare, for each path that its configuration selects, the path's required-initialized extent, or that the path has none (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-required-extent-declared[a binding declares each consuming path's required-initialized extent], xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-required-extent-in-capability[capability declares required-initialized extents per consuming path] and xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-required-extent-truthful[binding declares required-initialized extents truthfully]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-tx3,TX3>>)
+
+*Rationale.*
+
+_Initialized extents._
+Whether a LoLa path needs, or delivers, initialized bytes depends on LoLa's interface, the event type and the path, so the binding declares it for what it selects, and the partition binds only where it declares an extent.
+A path that is handed the whole object range consumes all of it, so it is declared or excluded, and never left undeclared.
+
+[.rule-id]
+~<<req-ssr-binding-lola-delivered-extent-declared,[req&#126;ssr-binding-lola-delivered-extent-declared&#126;1]>>~
+
+[[req-ssr-binding-lola-delivered-extent-declared]]
+[.specitem,oft-sid="req~ssr-binding-lola-delivered-extent-declared~1",oft-title="The LoLa binding declares each selected receive path's delivered-initialized extent",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+The LoLa binding *MUST* declare, for each receive path that its configuration selects, the receive path's delivered-initialized extent, or that the receive path has none (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-delivered-extent-declared[a binding declares each receive path's delivered-initialized extent], xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-delivered-extent-in-capability[binding capability declares delivered-initialized extents] and xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-delivered-extent-truthful[binding declares delivered-initialized extents truthfully]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-tx3,TX3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-delivered-extent-basis-declared,[req&#126;ssr-binding-lola-delivered-extent-basis-declared&#126;1]>>~
+
+[[req-ssr-binding-lola-delivered-extent-basis-declared]]
+[.specitem,oft-sid="req~ssr-binding-lola-delivered-extent-basis-declared~1",oft-title="The LoLa binding declares the basis of each selected receive path's delivered-initialized extent",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+When the LoLa binding declares a receive path's delivered-initialized extent under <<req-ssr-binding-lola-delivered-extent-declared,LoLa binding declares delivered-initialized extent per receive path>>, the LoLa binding *MUST* declare the basis of that delivered-initialized extent with it (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-delivered-extent-basis-named[binding names the basis of delivered-initialized extents]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-tx3,TX3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-extents-established,[req&#126;ssr-binding-lola-extents-established&#126;1]>>~
+
+[[req-ssr-binding-lola-extents-established]]
+[.specitem,oft-sid="req~ssr-binding-lola-extents-established~1",oft-title="The LoLa binding establishes each initialized-extent declaration from LoLa's public interface, the event type and the path",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+The LoLa binding *MUST* establish each declaration of <<req-ssr-binding-lola-extents-declared,LoLa binding declares required-initialized extent per path>>, <<req-ssr-binding-lola-delivered-extent-declared,LoLa binding declares delivered-initialized extent per receive path>> and <<req-ssr-binding-lola-delivered-extent-basis-declared,LoLa binding declares delivered-initialized extent basis per path>> from LoLa's public interface, the event type that it uses and the path itself.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test, review (<<case-tx4,TX4>>, <<case-tx3,TX3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-whole-range-path-declared,[req&#126;ssr-binding-lola-whole-range-path-declared&#126;1]>>~
+
+[[req-ssr-binding-lola-whole-range-path-declared]]
+[.specitem,oft-sid="req~ssr-binding-lola-whole-range-path-declared~1",oft-title="On LoLa, a non-excluded path handed the whole object range of a sample is declared with that range",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+Unless the LoLa binding's configuration excludes the path, the LoLa binding *MUST* declare any path that is handed the whole object range of a sample, such as an enabled send-tracing path, with that whole object range.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test, review (<<case-tx4,TX4>>, <<case-tx3,TX3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-extents-not-from-name,[req&#126;ssr-binding-lola-extents-not-from-name&#126;1]>>~
+
+[[req-ssr-binding-lola-extents-not-from-name]]
+[.specitem,oft-sid="req~ssr-binding-lola-extents-not-from-name~1",oft-title="The LoLa binding infers no initialized-extent declaration from the middleware's name",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+The LoLa binding *MUST NOT* infer a declaration of <<req-ssr-binding-lola-extents-declared,LoLa binding declares required-initialized extent per path>>, <<req-ssr-binding-lola-delivered-extent-declared,LoLa binding declares delivered-initialized extent per receive path>> and <<req-ssr-binding-lola-delivered-extent-basis-declared,LoLa binding declares delivered-initialized extent basis per path>> from the middleware's name.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test, review (<<case-tx4,TX4>>, <<case-tx3,TX3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-extent-classes,[req&#126;ssr-binding-lola-extent-classes&#126;2]>>~
+
+[[req-ssr-binding-lola-extent-classes]]
+[.specitem,oft-sid="req~ssr-binding-lola-extent-classes~2",oft-title="On LoLa, a path with a declared required-initialized extent runs only once the binding's complement-extent fact is recorded",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+Where the LoLa binding declares a required-initialized extent for a path, the binding *MUST* perform a consuming operation of that path only once the binding's own initialized-extent fact holds—that every byte in the binding's complement (header, hints, final metadata, envelope padding and trailing bytes beyond the full assigned physical payload extent to the end of the declared extent) is initialized and recorded as initialized under xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-complement-initialized[binding establishes initialization of its complement bytes] and xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-extent-fact-recorded[each binding records its own initialized-extent fact] (see xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-handoff-waits-binding-fact[binding awaits its own initialized-extent fact]).
+Where the binding declares no required-initialized extent for its selected paths, this clause adds no initialization duty.
+
+The bytes of a declared required-initialized extent are of these classes:
+
+* the header, the hints, the final metadata and the envelope padding between the end of the final metadata and the fixed payload offset: the binding's, which writes them (<<req-ssr-binding-lola-envelope-lifetime,LoLa binding reserves metadata space at slot creation>>, <<req-ssr-binding-lola-loan-offset-fixed,LoLa binding fixes payload offset at slot creation>>, <<req-ssr-binding-lola-writes-header,LoLa binding writes transmit slot envelope header itself>>, <<req-ssr-binding-lola-writes-hints,LoLa binding writes transmit slot routing hints itself>>, <<req-ssr-binding-lola-writes-metadata,LoLa binding writes transmit slot metadata itself>> and <<req-ssr-binding-lola-writes-padding,LoLa binding writes transmit slot envelope padding itself>>);
+* the full assigned physical payload extent (including internal payload padding and any spare capacity beyond the logical payload length on an absent, cleared, present-empty, or shorter-logical-length slot): the element's (partition boundary: xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-extent-initialized[Language Library initializes every owned-extent byte]);
+* the trailing bytes beyond the end of the full assigned physical payload extent, to the end of the declared extent: the binding's.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx5,TX5>>)
+Refines:: xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-handoff-waits-binding-fact[Binding initialization record before consumption] (declared initialization paths) +
+xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-complement-initialized[Binding complement initialization] +
+xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-extent-fact-recorded[Binding initialization record]
+
+*Rationale.*
+The element’s part of the partition is described in xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-extent-initialized[Library-owned extent initialization]. The binding records its own complement separately.
+
+[.rule-id]
+~<<req-ssr-binding-lola-extent-operation-after-element,[req&#126;ssr-binding-lola-extent-operation-after-element&#126;1]>>~
+
+[[req-ssr-binding-lola-extent-operation-after-element]]
+[.specitem,oft-sid="req~ssr-binding-lola-extent-operation-after-element~1",oft-title="On LoLa, a path with a declared required-initialized extent runs only once the element's fact holds",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+Where the LoLa binding declares a required-initialized extent for a path, the binding *MUST* perform an operation of that path only once the element's initialized-extent fact holds—that every byte of the element-owned payload extent is initialized and recorded as initialized under xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-extent-initialized[Language Library initializes every owned-extent byte] and xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-extent-fact-recorded[Language Library records its own initialized-extent fact] (see xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-initialized-extent[binding awaits the Language Library's initialized-extent fact]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-tx5,TX5>>)
+
+[[sec-ssr-lola-transmit-extents-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-tx1]]TX1
+| test
+a|
+* Stimulus: acquire transmit slots for varied metadata and payload sizes—including (1) an exact-capacity grant (`48/48`: `48`-byte request granted a `48`-byte physical payload extent with `setPayloadLength(48)`), (2) a larger fixed-capacity grant (`48/64`: `48`-byte request granted a `64`-byte physical payload extent with `setPayloadLength(48)` — or, if the specific LoLa profile configuration declares a stricter exact-grant restriction, record that explicit restriction alongside `48/48`), (3) a nonzero grant whose payload is written and then cleared via `clearPayload()` before the first consuming operation on the live grant, and (4) three zero-byte requests (untouched absent, `setPayloadLength(0)` present-empty with encoding identifier `0`, and `setPayloadLength(0)` then `clearPayload()` before the first consuming operation on the live grant). Measure the reserved metadata headroom through the route's maximum legal metadata size and the writable payload range *at grant* (before the final send state is settled); on a live grant before the first consuming operation, change legal presence, opaque metadata content, and (where allowed) metadata byte length (if a route configuration declares an explicit fixed metadata-length restriction, demonstrate that restriction while still varying legal opaque metadata contents); then supply final opaque metadata consistent with each slot's final send state before send and measure the recorded payload length, written envelope header (`payload_length` and `payload_offset`), final metadata bytes and length, recomputed envelope padding, and written envelope bytes *at publication*.
+* Expect: at grant, metadata space ahead of the fixed payload offset is reserved through the route's maximum legal metadata size without freezing final metadata bytes or payload presence, and the writable extent handed to the sender equals the exact assigned physical payload extent (`48` in `48/48`, `64` in `48/64`), exposing zero header, hint, metadata, or envelope-padding bytes. Before consumption, the binding accepts the element's final opaque metadata for every legal final send state (including legal changes of presence, opaque content, and permitted byte length). At publication, the fixed payload offset and assigned physical payload extent remain unchanged; the binding itself wrote the envelope header (with `payload_length = 48` for both `48/48` and `48/64` and `0` for cleared/absent/present-empty), routing hints, exact final opaque metadata bytes and length, and recomputed envelope padding (strictly between the end of the final metadata and the fixed payload offset, never overwriting internal payload padding, `[48, 64)` spare capacity, or cleared spare capacity inside the assigned physical payload extent).
+a|
+* <<req-ssr-binding-lola-envelope-lifetime,LoLa binding reserves metadata space at slot creation>>
+* <<req-ssr-binding-lola-final-metadata-accepted,LoLa binding accepts final opaque metadata before consumption>>
+* <<req-ssr-binding-lola-loan-offset-fixed,LoLa binding fixes payload offset at slot creation>>
+* <<req-ssr-binding-lola-writes-header,LoLa binding writes transmit slot envelope header itself>>
+* <<req-ssr-binding-lola-writes-hints,LoLa binding writes transmit slot routing hints itself>>
+* <<req-ssr-binding-lola-writes-metadata,LoLa binding writes transmit slot metadata itself>>
+* <<req-ssr-binding-lola-writes-padding,LoLa binding writes transmit slot envelope padding itself>>
+* <<req-ssr-binding-lola-payload-only-exposed,LoLa sender receives write access to payload extent>>
+
+| [[case-tx2]]TX2
+| review
+a|
+* Artifact: every path by which the binding hands a sender a writable extent, and what ends it.
+* Accept when each path exposes only the payload extent, which neither moves nor changes size while the slot is held.
+a|
+* <<req-ssr-binding-lola-payload-extent-stable,Held LoLa transmit slot payload address stays fixed>>
+* <<req-ssr-binding-lola-payload-extent-size-stable,Held LoLa transmit slot payload size stays fixed>>
+
+| [[case-tx3]]TX3
+| review
+a|
+* Artifact: each initialized-extent declaration, against LoLa's public interface, the event type that the binding uses, and each path that its configuration selects.
+* Accept when every selected path has its declaration (an extent, or none), each matches what the path actually needs or delivers, and none is derived from a name.
+a|
+* <<req-ssr-binding-lola-extents-declared,LoLa binding declares required-initialized extent per path>>
+* <<req-ssr-binding-lola-delivered-extent-declared,LoLa binding declares delivered-initialized extent per receive path>>
+* <<req-ssr-binding-lola-delivered-extent-basis-declared,LoLa binding declares delivered-initialized extent basis per path>>
+* <<req-ssr-binding-lola-extents-established,LoLa binding bases initialized-extent declarations on public interface>>
+* <<req-ssr-binding-lola-whole-range-path-declared,Whole-object-range LoLa sample paths declare full range>>
+* <<req-ssr-binding-lola-extents-not-from-name,LoLa binding never infers initialized extents from name>>
+
+| [[case-tx4]]TX4
+| test
+a|
+* Setup: inspect a configuration with a whole-object-range path such as send tracing (or record configuration evidence if the configuration excludes all whole-object-range paths).
+* Expect: any non-excluded whole-object-range path declares the full sample object range, established from LoLa's public interface, event type and path rather than from the middleware's name.
+a|
+* <<req-ssr-binding-lola-extents-established,LoLa binding bases initialized-extent declarations on public interface>>
+* <<req-ssr-binding-lola-whole-range-path-declared,Whole-object-range LoLa sample paths declare full range>>
+* <<req-ssr-binding-lola-extents-not-from-name,LoLa binding never infers initialized extents from name>>
+
+| [[case-tx5]]TX5
+| test
+a|
+* Setup: for each path that the configuration selects with a declared required-initialized extent, select the LoLa operation that consumes that extent on the path: the send call for a send path that declares one, and the tracing call for an enabled send-tracing path handed the whole object range (which applies also where the send path itself declares no required extent). Instrument byte initialization (header, hints, final metadata, envelope padding, full assigned physical payload extent, and trailing bytes beyond the full assigned physical payload extent) and the two recorded initialized-extent facts (the binding's complement-fact record and the element's physical-payload-extent-fact record) before each selected operation. Where no selected path declares a required-initialized extent, record that declaration and cover it in <<case-tx3,TX3>>.
+* Stimulus, for each selected path: send (a) a supported exact-capacity grant with matching present length on each applicable path and, wherever supported, a 48-byte request granted a 64-byte physical payload extent (verifying `[48, 64)` remains in the element-owned physical payload extent rather than the binding's complement), (b) a cleared nonzero grant, and (c) three zero-byte requests (untouched absent, present-empty, and set-then-cleared); record exact-only restrictions and any unsupported grant shape explicitly, exercise other supported spare ranges where available, and keep test-double results separate from production-path evidence. On each selected path, including exact-only paths, run two independent negative controls where all bytes have already been written, delaying only the binding's recorded complement-extent fact in one and only the element's recorded physical-payload-extent fact in the other.
+* Expect, for each selected path: its consuming operation runs only after both parties have initialized their respective byte classes *and* recorded their initialized-extent facts; delaying either record alone prevents that operation even when the underlying bytes are already written.
+a|
+* <<req-ssr-binding-lola-extent-classes,Declared-extent LoLa path waits for binding complement-extent readiness>> (scope: the path running only once the binding's complement-extent fact holds)
+* <<req-ssr-binding-lola-extent-operation-after-element,Declared-extent LoLa path waits for element readiness>> (scope: the path running only once the element's fact holds)
+|===
+
+[[sec-ssr-lola-receive-views]]
+=== Received sample views and pending returns
+
+A view that outlived its sample would read storage that LoLa can give to another frame.
+The binding gives each view exactly the payload's extent, and releasing the sample ends every view of it (<<req-ssr-binding-lola-view-exact,exact view>>, <<req-ssr-binding-lola-view-lifetime,view ends with sample>>).
+Submitting a sample into a pending return is not physical return: the sample stays charged and held, and its subscription and backing stay retained, until LoLa confirms the return (<<req-ssr-binding-lola-pending-return-held,charged while pending>>, <<req-ssr-binding-lola-pending-return-sample-held,held while pending>>, <<req-ssr-binding-lola-sample-retains-subscription,subscription retained>>, <<req-ssr-binding-lola-sample-retains-backing,backing retained>>).
+
+[.rule-id]
+~<<req-ssr-binding-lola-view-exact,[req&#126;ssr-binding-lola-view-exact&#126;1]>>~
+
+[[req-ssr-binding-lola-view-exact]]
+[.specitem,oft-sid="req~ssr-binding-lola-view-exact~1",oft-title="On LoLa, each view of a received payload covers exactly the payload's extent",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Receive.*
+The binding *MUST* make each view that it gives of a received payload cover exactly the payload's extent.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: test (<<case-rv1,RV1>>)
+Refines:: xref:../../../../../../up-l1/bindings/lola/slots-and-lifetimes.adoc#req-binding-lola-view-start[Checked LoLa receive offset] (present payloads, including empty payloads)
+
+[.rule-id]
+~<<req-ssr-binding-lola-view-lifetime,[req&#126;ssr-binding-lola-view-lifetime&#126;1]>>~
+
+[[req-ssr-binding-lola-view-lifetime]]
+[.specitem,oft-sid="req~ssr-binding-lola-view-lifetime~1",oft-title="On LoLa, no view outlives its sample, and releasing the sample ends every view of it",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Receive.*
+The binding *MUST NOT* let a view outlive the sample that holds it, and releasing the sample ends every view of it (<<sample-and-callback-lifetimes.adoc#req-ssr-binding-lola-sample-lifetime,LoLa subscription never ends while samples remain held>>; xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-live[a held frame's storage stays live], xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-mapped[a held frame's storage stays mapped], xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-one-address[a held frame's storage stays at one address] and xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-drop-returns[lease release returns the frame to the middleware], xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-drop-returns-once[lease release returns the frame at most once] and xref:../../../../../../up-l1/bindings/zerocopy.adoc#req-binding-lending-frame-drop-return-channel[lease release returns the frame through its handler]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: compile-fail, test (where dynamically checked views compile), review (<<case-rv2,RV2>>, <<case-rv3,RV3>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-pending-return-held,[req&#126;ssr-binding-lola-pending-return-held&#126;1]>>~
+
+[[req-ssr-binding-lola-pending-return-held]]
+[.specitem,oft-sid="req~ssr-binding-lola-pending-return-held~1",oft-title="On LoLa, a received sample handed to a pending return stays charged and held, with its subscription and backing, until LoLa has it back",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Receive.*
+Submission into a pending return representation is not physical return: the LoLa binding *MUST* keep a received sample charged until actual return to LoLa completes under the following return and retention rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-pending-return-lifetime[LoLa received-sample lifetime and pending-return cleanup requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-rvp1,RVP1>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-pending-return-sample-held,[req&#126;ssr-binding-lola-pending-return-sample-held&#126;1]>>~
+
+[[req-ssr-binding-lola-pending-return-sample-held]]
+[.specitem,oft-sid="req~ssr-binding-lola-pending-return-sample-held~1",oft-title="On LoLa, a received sample handed to a pending return stays held until actual return to LoLa completes",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Receive.*
+Submission into a pending return representation is not physical return: the LoLa binding *MUST* keep a received sample held until actual return to LoLa completes under the following return and retention rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-pending-return-lifetime[LoLa received-sample lifetime and pending-return cleanup requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-rvp1,RVP1>>)
+
+[.rule-id]
+~<<req-ssr-binding-lola-sample-retains-subscription,[req&#126;ssr-binding-lola-sample-retains-subscription&#126;1]>>~
+
+[[req-ssr-binding-lola-sample-retains-subscription]]
+[.specitem,oft-sid="req~ssr-binding-lola-sample-retains-subscription~1",oft-title="On LoLa, every held, pending or forgotten received sample retains its subscription",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Receive.*
+The LoLa binding *MUST* retain the subscription for every held, pending or forgotten received sample under the following return and retention rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-pending-return-lifetime[LoLa received-sample lifetime and pending-return cleanup requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-rvp1,RVP1>>)
+Refines:: xref:../../../../../../up-l1/bindings/lola/slots-and-lifetimes.adoc#req-binding-lola-subscription-live[Supplying subscription through sample return]
+
+[.rule-id]
+~<<req-ssr-binding-lola-sample-retains-backing,[req&#126;ssr-binding-lola-sample-retains-backing&#126;1]>>~
+
+[[req-ssr-binding-lola-sample-retains-backing]]
+[.specitem,oft-sid="req~ssr-binding-lola-sample-retains-backing~1",oft-title="On LoLa, every held, pending or forgotten received sample retains its backing",oft-needs="impl,utest",oft-tags="SafetyLola"]
+--
+*Receive.*
+The LoLa binding *MUST* retain the backing for every held, pending or forgotten received sample under the following return and retention rules:
+
+* xref:README.adoc#sec-scope-ssr-lola-pending-return-lifetime[LoLa received-sample lifetime and pending-return cleanup requirements]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the LoLa binding
+Verification:: review (<<case-rvp1,RVP1>>)
+
+[[sec-ssr-lola-receive-views-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-rv1]]RV1
+| test
+a|
+* Stimulus: receive frames of varied payload offset and length.
+* Expect: each view's start and length equal the payload's offset and length that the header gives.
+| <<req-ssr-binding-lola-view-exact,Received LoLa payload view covers exact payload extent>>
+
+| [[case-rv2]]RV2
+| compile-fail / test
+a|
+* Stimulus: attempt to read or retain a received payload view after releasing its sample.
+* Expect: statically borrowed views fail to compile with a lifetime/borrow diagnostic (preventing post-release access at compile time); for any dynamically checked view handle API that compiles (runtime test), releasing the sample invalidates the live handle and any post-release access is refused with zero access to released storage. Record API evidence if all view APIs are statically lifetime-bound.
+| <<req-ssr-binding-lola-view-lifetime,LoLa payload view ends upon sample release>>
+
+| [[case-rv3]]RV3
+| review
+a|
+* Artifact: every path by which the binding hands out a view of a received payload, and what ends it.
+* Accept when no view can outlive its sample, and releasing the sample ends every view of it.
+| <<req-ssr-binding-lola-view-lifetime,LoLa payload view ends upon sample release>>
+
+| [[case-rvp1]]RVP1
+| review
+a|
+* Artifact: the LoLa binding's receive-return, pending-return queue, charge-accounting, and subscription/backing lifetime code.
+* Accept when:
+** submitting a received sample to a pending-return representation does not decrement its route charge until LoLa confirms actual return completion;
+** the sample remains marked held until actual return to LoLa completes;
+** the underlying subscription stays retained for every held, pending-return or forgotten received sample;
+** the underlying shared backing stays retained for every held, pending-return or forgotten received sample.
+a|
+* <<req-ssr-binding-lola-pending-return-held,Pending-return LoLa sample stays charged with retained backing>>
+* <<req-ssr-binding-lola-pending-return-sample-held,Pending-return LoLa sample stays held until LoLa return>>
+* <<req-ssr-binding-lola-sample-retains-subscription,Held, pending or forgotten LoLa sample retains subscription>>
+* <<req-ssr-binding-lola-sample-retains-backing,Held, pending or forgotten LoLa sample retains backing>>
+|===

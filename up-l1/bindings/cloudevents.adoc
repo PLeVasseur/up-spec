@@ -1,0 +1,1160 @@
+= CloudEvents
+:toc:
+:sectnums:
+
+// SPDX-FileCopyrightText: 2023 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+A uProtocol Transport Library using https://cloudevents.io/[CloudEvents] maps one `UMessage` to one CloudEvent.
+The event's attributes carry the `UAttributes` fields, and—when a payload is present—the event carries the exact payload octets alongside their `pformat` encoding identifier.
+The https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/formats/protobuf-format.md[Protobuf Event Format] and the https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/formats/json-format.md[JSON Event Format] carry those binary octets in different properties (`binary_data` versus `data_base64`).
+
+== Overview
+
+A CloudEvents protocol binding—such as https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/bindings/http-protocol-binding.md[HTTP] or https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/bindings/mqtt-protocol-binding.md[MQTT]—carries the event envelope.
+For every successful conversion within the mapping's intrinsic domain, the uProtocol mapping preserves the defined `UMessage` field values and presence available at the conversion boundary.
+Two boundaries restrict that preservation: CloudEvents `Integer` attributes cap `UInt32` `ttl` and `permission_level` at `2147483647` (larger values fail conversion with `UCode.OutOfRange` under <<dsn-ce-ttl-plevel-sender-range,integer range>>, subject to Classic `send` precedence), and an implicit-presence proto3 `UAttributes` struct with `ttl == 0` has already lost explicit `ttl` presence before conversion (<<dsn-cloudevents-uattributes-mapping-table,mapping of uAttributes to CloudEvent attributes>>).
+Additional CloudEvents attributes that have no `UMessage` counterpart are allowed alongside either payload state.
+
+.Overview: mapped uProtocol CloudEvents properties and optional payload pair (additional non-uProtocol CloudEvents attributes are allowed)
+[cols="2,3,3,4",options="header"]
+|===
+| `UMessage` payload state | `pformat` attribute | Data property (optional) | Mapped uProtocol properties summary
+
+| Absent
+| Omitted
+| Absent (no `binary_data`, `data_base64`, `data`, `text_data`, or `proto_data`)
+| Among mapped uProtocol properties, the CloudEvent carries `specversion` (`"1.0"`) and the mapped `UAttributes` attributes, omitting `pformat`, `datacontenttype`, `dataschema`, and any data property; additional non-uProtocol CloudEvents attributes may coexist.
+
+| Present (including zero bytes)
+| Present (integer `0`–`65535`)
+| `binary_data` (Protobuf Event Format) or `data_base64` (JSON Event Format)
+| Among mapped uProtocol properties, the CloudEvent carries `specversion` (`"1.0"`), the mapped `UAttributes` attributes, `pformat`, outgoing `datacontenttype` = `"application/octet-stream"`, optional `dataschema` URI, and the opaque payload bytes unchanged; additional non-uProtocol CloudEvents attributes may coexist.
+|===
+
+== uMessage Mapping
+
+The transport maps xref:../../basics/umessage.adoc[message fields] to CloudEvent attributes and optional opaque data.
+Payload presence determines whether the event carries the paired data property and `pformat`.
+
+=== uAttributes Mapping
+
+Attribute presence follows xref:../../basics/uattributes.adoc#uattributes-message-types[UAttributes message-type rules] and the conversion-boundary presence rules defined in <<dsn-cloudevents-uattributes-mapping-table,the attribute mapping item>>.
+
+[NOTE]
+====
+*Distinguishing presence, conversion boundaries, and actors:*
+
+* *Explicitly tracked optional fields:* omitting an optional field is distinct from setting an explicit zero (`commstatus: 0`, `plevel: 0`, `pformat: 0`) or an explicit empty string (`token: ""`, `traceparent: ""`).
+* *Proto3 `ttl` boundary:* in `link:../../up-core-api/uprotocol/v1/uattributes.proto[uattributes.proto]` (`syntax = "proto3"`), `uint32 ttl = 6` has implicit presence. A bridge that tracks explicit `ttl` presence before protobuf serialization preserves the distinction between absent `ttl` and explicit `ttl = 0`; a converter receiving only an implicit-presence proto3 `UAttributes` struct with scalar `0` has already lost presence and therefore omits `ttl`. On receipt, both absent `ttl` and `ttl: 0` are non-expiring wherever zero `ttl` is permitted.
+* *Provider output, wire presence, and effective `commstatus`:* a service provider sets `commstatus` on every RPC Response (`UCode.Ok` on success, closest non-`Ok` code on failure, xref:../../basics/error_model.adoc[Error Model]). On the wire, `commstatus` is an optional explicit-presence Integer attribute carried unchanged when present (including explicit `0` and any unrecognised nonzero integer) and omitted when absent. On receipt of an RPC Response, an omitted `commstatus` resolves to effective `UCode.Ok` (`0`) under xref:../../basics/uattributes.adoc#response-attributes[Response attributes], whereas any present value retains its exact number.
+* *Single-message validation versus responder copy obligations:* single-message validation checks that every valid RPC Response carries `reqid` (UUIDv7) and every valid RPC Request carries `priority` `CS4`–`CS6` and `ttl > 0`. Setting `response.reqid` from `request.id` and copying `priority` and `ttl` from the originating request are responding-service obligations (`ServiceProvider`), kept separate from validating an isolated response (xref:../../basics/uattributes.adoc#response-attributes[Response attributes]).
+* *Authority-only Publish `sink`:* a Publish message permits an absent `sink` or an authority-only `sink` whose four path components are all wildcards, such as `//vcu.vin/FFFF/FFFF/FF/FFFF` or `up://vcu.vin/FFFF/FFFF/FF/FFFF` (xref:../../basics/uattributes.adoc#publish-attributes[Publish message attributes]). A bare authority spelling such as `//vcu.vin` is invalid under xref:../../basics/uri.adoc#uri-definition[URI grammar].
+====
+
+.Quick reference: UAttributes to CloudEvents attributes and governing items
+[cols="2,2,2,4,3",options="header"]
+|===
+| `UAttributes` field (Protobuf name if different) | CE attribute | CE type | Message-type and presence notes | Governing items
+
+| _(none)_ | `specversion` | String | Always `"1.0"` (CloudEvents spec version, not uProtocol version) | <<dsn-cloudevents-uattributes-mapping-table,mapping>>, <<dsn-ce-specversion,specversion>>
+| `type` | `type` | String | Always present; `uprotocol.ce_name` of `UMessageType` (`up-pub.v1`, `up-not.v1`, `up-req.v1`, `up-res.v1`) | <<dsn-cloudevents-uattributes-mapping-table,mapping>>, <<dsn-ce-type-priority-ce-name,type>>
+| `id` | `id` | String | Always present; lowercase hyphenated RFC 9562 UUIDv7 | xref:../../basics/uattributes.adoc#def-umessage-send-validation-set[UUIDv7 format validity], <<dsn-ce-id-reqid-uuid-string,UUID string>>, <<dsn-ce-id-uuid-lowercase,lowercase>>
+| `source` | `source` | Uri-Reference | Always present; full `up:` `URI` or scheme-less `relative-ref` | <<dsn-ce-source-sink-uri,source URI>>, <<dsn-ce-source-uri-form,source form>>
+| `sink` | `sink` | Uri-Reference | Required for Notification, Request, Response; optional authority-only for Publish (e.g., `//vcu.vin/FFFF/FFFF/FF/FFFF`; bare `//vcu.vin` is invalid) | <<dsn-ce-sink-uri,sink URI>>, <<dsn-ce-sink-uri-form,sink form>>
+| `priority` | `priority` | String | Required (`CS4`–`CS6`) on RPC Request and copied by service onto RPC Response; optional on Publish/Notification (omitted when absent; effective `CS1` does not populate wire `priority`) | <<dsn-cloudevents-uattributes-mapping-table,mapping>>, <<dsn-ce-priority-ce-name,priority>>
+| `ttl` | `ttl` | Integer | Milliseconds in `0`–`2147483647`; required `> 0` on RPC Request and copied by service onto RPC Response; conversion-boundary presence for `0` vs absent defined in mapping item | <<dsn-cloudevents-uattributes-mapping-table,mapping>>, <<dsn-ce-ttl-plevel-sender-range,range>>, <<dsn-ce-ttl-expiry,expiry>>
+| `token` | `token` | String | Optional on Request only (subject to authorization policy); present empty string carried as `""`, omitted only when absent | <<dsn-cloudevents-uattributes-mapping-table,mapping>>
+| `permissionLevel` (`permission_level`) | `plevel` | Integer | Optional on Request only; `0`–`2147483647`; explicit `0` preserved | <<dsn-cloudevents-uattributes-mapping-table,mapping>>, <<dsn-ce-ttl-plevel-sender-range,range>>
+| `requestId` (`reqid`) | `reqid` | String | Required on every valid RPC Response (set by service from `request.id`); lowercase hyphenated RFC 9562 UUIDv7; forbidden on other types | xref:../../basics/uattributes.adoc#def-umessage-send-validation-set[UUIDv7 format validity], <<dsn-ce-reqid-uuid-string,reqid string>>, <<dsn-ce-reqid-uuid-lowercase,lowercase>>
+| `commstatus` | `commstatus` | Integer | RPC Response only: service provider sets on output; optional on wire (carries exact `UCode` integer including `0` and unrecognised nonzero numbers); omitted resolves to effective `0` (`Ok`) on receipt | <<dsn-cloudevents-uattributes-mapping-table,mapping>>, <<dsn-ce-commstatus-integer,commstatus>>
+| `traceparent` | `traceparent` | String | Optional on all message types; non-empty values follow W3C Trace Context syntax, and present empty string is carried as `""` (distinct from absent) | <<dsn-cloudevents-uattributes-mapping-table,mapping>>
+| `payloadEncodingId` (`payload_encoding_id`) | `pformat` | Integer | Present if and only if `UMessage.payload` is present; unchanged integer in `0`–`65535` (including `0` and zero-length payloads) | <<dsn-ce-pformat-sender,pformat>>, <<dsn-ce-pformat-receiver-range,range>>
+|===
+
+[.rule-id]
+~<<dsn-cloudevents-uattributes-mapping-table,[dsn&#126;cloudevents-uattributes-mapping-table&#126;2]>>~
+
+[#dsn-cloudevents-uattributes-mapping-table]
+[.specitem,oft-sid="dsn~cloudevents-uattributes-mapping-table~2",oft-needs="impl,utest",oft-title="Mapping of uAttributes to CloudEvent Attributes",oft-tags="TransportLayerImplClassic"]
+--
+The table below defines the mapping of uAttributes to CloudEvent attributes: for each uAttributes property, the CloudEvent attribute that carries its value when that property is present under xref:../../basics/uattributes.adoc#uattributes-message-types[UAttributes message-type rules]. uProtocol Transport Libraries which use CloudEvents for binding to a particular transport protocol *MUST* use this mapping, carrying each present uAttributes property's value in the CloudEvent attribute that the table names for it, and omitting attributes whose corresponding uAttributes property is absent. The inversion of that presence mapping on receipt, according to the receipt clauses of the conversion-boundary presence rules below, is stated separately in <<dsn-ce-presence-inbound-inversion,receiving library inverts the presence mapping>>.
+
+*Conversion-boundary presence rules:*
+
+* *Explicitly tracked optional fields (`sink`, `reqid`, `commstatus`, `token`, `permission_level`, `traceparent`, `payload_encoding_id`):* presence is determined from whether the field is set at the input to the conversion, independent of its value. In particular, for `token` (when admitted on an RPC Request by validation and authorization policy) and `traceparent` (on any message type), a present empty string is emitted as the CloudEvents String value `""` (not omitted) and an absent field omits the attribute; on receipt, a present empty String attribute reconstructs a present empty string and a missing attribute reconstructs an absent field. Carrying an empty `traceparent` (`""`) preserves uProtocol field presence without asserting a valid W3C Trace Context identifier, while any non-empty `traceparent` remains governed by xref:../../basics/uattributes.adoc#dsn-up-attributes-traceparent[traceparent syntax]. Explicit zero values for `commstatus`, `permission_level`, and `payload_encoding_id` are emitted as Integer `0` and reconstructed as present `0`.
+* *`ttl` presence at the conversion boundary:* for an otherwise valid message, emit any positive in-range `ttl` (`1` through `2147483647`). When converting from a representation or bridge that tracks explicit `ttl` presence, emit CloudEvents Integer `0` for an explicitly set `0` and omit `ttl` when absent. When converting strictly from an implicit-presence proto3 `UAttributes` struct whose `uint32 ttl` scalar is `0` (so explicit presence was already lost), omit CloudEvents `ttl` rather than inferring explicit presence. On receipt, both an absent `ttl` and an explicit `ttl: 0` denote a non-expiring message wherever zero `ttl` is permitted (and do not satisfy the positive `ttl > 0` prerequisite of an RPC Request); where the target representation tracks `ttl` presence, receipt preserves the distinction between absent `ttl` and explicit `ttl: 0`.
+
+.Mapping of uAttributes to CloudEvent properties
+[width="100%",cols="15%,15%,70%",options="header",]
+|===
+|uAttributes Property
+|CloudEvent Attribute
+|Description
+
+
+| N/A
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#specversion[`specversion`]
+a|CloudEvents specification version. This is *NOT* the uProtocol version
+
+
+|`type`
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#type[`type`]
+a|Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)].
+
+
+|`id`
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#id[`id`]
+a|Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)].
+
+
+|`source`
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#source-1[source]
+a|Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)].
+
+
+|`sink`
+|`sink`
+a|Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)].
+
+
+|`priority`
+|`priority`
+a|The message's priority as defined by xref:../../basics/upriority.adoc[Message Priority].
+
+
+|`ttl`
+|`ttl`
+a|The amount of time (in milliseconds) after which this message is no longer to be delivered/processed; the duties are stated in <<dsn-ce-ttl-expiry,expired message delivery prohibition>> and <<dsn-ce-ttl-expiry-no-process,expired message processing prohibition>>.
+
+
+|`token`
+|`token`
+a|Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. Emitted verbatim (including `""`) when present; omitted only when absent.
+
+|`permission_level`
+|`plevel`
+a|The service consumer's permission level as defined in xref:../../basics/permissions.adoc#_code_based_access_permissions_caps[Code-Based uEntity Access Permissions (CAPs)].
+
+
+|`reqid`
+|`reqid`
+a|Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)].
+
+|`commstatus`
+|`commstatus`
+a|Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)].
+
+|`traceparent`
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/extensions/distributed-tracing.md#traceparent[traceparent]
+a|Defined in xref:../../basics/uattributes.adoc[uProtocol Attributes (UAttributes)]. Emitted verbatim (including `""`) when present; omitted only when absent.
+
+|`payload_encoding_id`
+|`pformat`
+a|The identifier defined in the
+xref:../../basics/payload_encoding_registry.adoc[payload-encoding registry].
+
+|===
+
+In `UAttributes`, `ttl` and `permission_level` remain `UInt32` values while this CloudEvents mapping admits `0` through `2147483647` for both.
+--
+
+[.rule-id]
+~<<dsn-ce-presence-inbound-inversion,[dsn&#126;ce-presence-inbound-inversion&#126;2]>>~
+
+[#dsn-ce-presence-inbound-inversion]
+[.specitem,oft-sid="dsn~ce-presence-inbound-inversion~2",oft-title="A receiving CloudEvents Transport Library inverts the uAttributes presence mapping",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol converts a received CloudEvent to a `UMessage`, it *MUST* invert the presence mapping of <<dsn-cloudevents-uattributes-mapping-table,mapping of uAttributes to CloudEvent attributes>> according to the receipt clauses of that item's conversion-boundary presence rules, so that a present attribute reconstructs the corresponding uAttributes property as present with the carried value (a present empty String as a present empty string, an explicit Integer `0` as a present `0`, and `id` / `reqid` hyphenated UUID strings parsed case-insensitively per https://www.rfc-editor.org/rfc/rfc9562#section-4[RFC 9562 section 4] and xref:../../basics/uuid.adoc#req-uuid-hex-and-dash-read[hex-and-dash UUID read support], keeping sender lowercase encoding separate from inbound acceptance) and a missing attribute reconstructs that property as absent, with `ttl` following that item's own `ttl` receipt clause.
+--
+
+[.rule-id]
+~<<dsn-cloudevents-umessage-attribute-types,[dsn&#126;cloudevents-umessage-attribute-types&#126;1]>>~
+
+[#dsn-cloudevents-umessage-attribute-types]
+[.specitem,oft-sid="dsn~cloudevents-umessage-attribute-types~1",oft-needs="impl,utest",oft-title="CloudEvent Attribute Types for Mapped uAttributes",oft-tags="TransportLayerImplClassic"]
+--
+When mapping uAttributes to CloudEvent attributes according to <<dsn-cloudevents-uattributes-mapping-table,CloudEvents attribute mapping>> (revision 2), uProtocol Transport Libraries which use CloudEvents for binding to a particular transport protocol *MUST* encode each CloudEvent attribute using the CloudEvents type specified in the table below.
+
+.CloudEvents types for mapped CloudEvent attributes
+[width="100%",cols="50%,50%",options="header",]
+|===
+|CloudEvent Attribute
+|CE Type
+
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#specversion[`specversion`]
+|String
+
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#type[`type`]
+|String
+
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#id[`id`]
+|String
+
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#source-1[source]
+|Uri-Reference
+
+|`sink`
+|Uri-Reference
+
+|`priority`
+|String
+
+|`ttl`
+|Integer
+
+|`token`
+|String
+
+|`plevel`
+|Integer
+
+|`reqid`
+|String
+
+|`commstatus`
+|Integer
+
+|https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/extensions/distributed-tracing.md#traceparent[traceparent]
+|String
+
+|`pformat`
+|Integer
+|===
+--
+
+[.rule-id]
+~<<dsn-ce-specversion,[dsn&#126;ce-specversion&#126;1]>>~
+
+[#dsn-ce-specversion]
+[.specitem,oft-sid="dsn~ce-specversion~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, the CloudEvent attribute https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#specversion[`specversion`] *MUST* be set to `1.0`.
+--
+
+[.rule-id]
+~<<dsn-ce-id-reqid-uuid-string,[dsn&#126;ce-id-reqid-uuid-string&#126;1]>>~
+
+[#dsn-ce-id-reqid-uuid-string]
+[.specitem,oft-sid="dsn~ce-id-reqid-uuid-string~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, the Transport Library *MUST* set the CloudEvent attribute https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#id[`id`], which carries the uAttributes property `id`, to the https://www.rfc-editor.org/rfc/rfc9562#section-4[hyphenated string representation] of the UUID that the uAttributes property `id` holds (source: RFC 9562, section 4 UUID Format).
+--
+
+[.rule-id]
+~<<dsn-ce-id-uuid-lowercase,[dsn&#126;ce-id-uuid-lowercase&#126;1]>>~
+
+[#dsn-ce-id-uuid-lowercase]
+[.specitem,oft-sid="dsn~ce-id-uuid-lowercase~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, the Transport Library *MUST* encode all hexadecimal digits of the CloudEvent attribute https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#id[`id`], which carries the uAttributes property `id`, in lower case (canonical output convention of this uProtocol CloudEvents mapping; https://www.rfc-editor.org/rfc/rfc9562#section-4[RFC 9562 section 4] defines the hyphenated UUID format and accepts mixed-case hexadecimal digits on input).
+--
+
+[.rule-id]
+~<<dsn-ce-reqid-uuid-string,[dsn&#126;ce-reqid-uuid-string&#126;1]>>~
+
+[#dsn-ce-reqid-uuid-string]
+[.specitem,oft-sid="dsn~ce-reqid-uuid-string~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the uAttributes property `reqid` is present (see xref:../../basics/uattributes.adoc#uattributes-message-types[UAttributes message-type rules]), the Transport Library *MUST* set the CloudEvent attribute `reqid` to the https://www.rfc-editor.org/rfc/rfc9562#section-4[hyphenated string representation] of the UUID that `reqid` holds (source: RFC 9562, section 4 UUID Format).
+--
+
+[.rule-id]
+~<<dsn-ce-reqid-uuid-lowercase,[dsn&#126;ce-reqid-uuid-lowercase&#126;1]>>~
+
+[#dsn-ce-reqid-uuid-lowercase]
+[.specitem,oft-sid="dsn~ce-reqid-uuid-lowercase~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the CloudEvent attribute `reqid` is present, the Transport Library *MUST* encode all hexadecimal digits of `reqid` in lower case (canonical output convention of this uProtocol CloudEvents mapping; https://www.rfc-editor.org/rfc/rfc9562#section-4[RFC 9562 section 4] defines the hyphenated UUID format and accepts mixed-case hexadecimal digits on input).
+--
+
+[NOTE]
+====
+*Outbound lowercase duty versus inbound UUID acceptance:* <<dsn-ce-id-uuid-lowercase,id lowercase encoding>> and <<dsn-ce-reqid-uuid-lowercase,reqid lowercase encoding>> govern *outbound* CloudEvent production only. On receipt, a Transport Library parses well-formed hyphenated `id` and `reqid` values case-insensitively per https://www.rfc-editor.org/rfc/rfc9562#section-4[RFC 9562 section 4] and xref:../../basics/uuid.adoc#req-uuid-hex-and-dash-read[hex-and-dash UUID read support] (<<dsn-ce-presence-inbound-inversion,inbound presence inversion>>), subject to UUIDv7 version rules in xref:../../basics/uuid.adoc#uuid-overview[UUID version enforcement]; see <<_inbound-uppercase-uuid,the inbound noncanonical uppercase UUIDv7 example>>.
+====
+
+[.rule-id]
+~<<dsn-ce-type-priority-ce-name,[dsn&#126;ce-type-priority-ce-name&#126;1]>>~
+
+[#dsn-ce-type-priority-ce-name]
+[.specitem,oft-sid="dsn~ce-type-priority-ce-name~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, the CloudEvent attribute https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#type[`type`] *MUST* be set to the value of the `uprotocol.ce_name` option defined for the
+link:../../up-core-api/uprotocol/v1/uattributes.proto[UMessageType enum].
+--
+
+[.rule-id]
+~<<dsn-ce-priority-ce-name,[dsn&#126;ce-priority-ce-name&#126;1]>>~
+
+[#dsn-ce-priority-ce-name]
+[.specitem,oft-sid="dsn~ce-priority-ce-name~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the uAttributes property `priority` is present (not `UPRIORITY_UNSPECIFIED`; see xref:../../basics/uattributes.adoc#uattributes-message-types[UAttributes message-type rules]), the CloudEvent attribute `priority` *MUST* be set to the value of the `uprotocol.ce_name` option defined for the
+link:../../up-core-api/uprotocol/v1/uattributes.proto[UPriority enum] (when `priority` is absent on a Publish or Notification, the CloudEvent attribute `priority` is omitted rather than populated from the effective `CS1` default of xref:../../basics/upriority.adoc#default-priority[default priority]).
+--
+
+[.rule-id]
+~<<dsn-ce-source-sink-uri,[dsn&#126;ce-source-sink-uri&#126;1]>>~
+
+[#dsn-ce-source-sink-uri]
+[.specitem,oft-sid="dsn~ce-source-sink-uri~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, the CloudEvent attribute https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#source-1[source], which carries the uAttributes property `source`, *MUST* be set to a serialization of the URI that the uAttributes property `source` holds.
+--
+
+[.rule-id]
+~<<dsn-ce-source-uri-form,[dsn&#126;ce-source-uri-form&#126;1]>>~
+
+[#dsn-ce-source-uri-form]
+[.specitem,oft-sid="dsn~ce-source-uri-form~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, the serialization to which the CloudEvent attribute https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#source-1[source] is set *MUST* be either a full `URI` with the `up:` scheme (for example, `up://vcu.vin/8001/1/1/8001`) or a scheme-less `relative-ref` (for example, `//vcu.vin/8001/1/1/8001`) conforming to the xref:../../basics/uri.adoc#uri-definition[URI grammar].
+--
+
+[.rule-id]
+~<<dsn-ce-sink-uri,[dsn&#126;ce-sink-uri&#126;1]>>~
+
+[#dsn-ce-sink-uri]
+[.specitem,oft-sid="dsn~ce-sink-uri~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the uAttributes property `sink` is present (see xref:../../basics/uattributes.adoc#uattributes-message-types[UAttributes message-type rules]), the CloudEvent attribute `sink` *MUST* be set to a serialization of the URI that `sink` holds.
+--
+
+[.rule-id]
+~<<dsn-ce-sink-uri-form,[dsn&#126;ce-sink-uri-form&#126;1]>>~
+
+[#dsn-ce-sink-uri-form]
+[.specitem,oft-sid="dsn~ce-sink-uri-form~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the CloudEvent attribute `sink` is present, the serialization to which `sink` is set *MUST* be either a full `URI` with the `up:` scheme or a scheme-less `relative-ref` conforming to the xref:../../basics/uri.adoc#uri-definition[URI grammar].
+--
+
+[.rule-id]
+~<<dsn-ce-commstatus-integer,[dsn&#126;ce-commstatus-integer&#126;1]>>~
+
+[#dsn-ce-commstatus-integer]
+[.specitem,oft-sid="dsn~ce-commstatus-integer~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the uAttributes property `commstatus` is present (see xref:../../basics/uattributes.adoc#uattributes-message-types[UAttributes message-type rules]), the CloudEvent attribute `commstatus`, of CE type Integer, *MUST* be set to the integer value of that link:../../up-core-api/uprotocol/v1/ucode.proto[UCode].
+--
+
+[.rule-id]
+~<<dsn-ce-ttl-plevel-sender-range,[dsn&#126;ce-ttl-plevel-sender-range&#126;1]>>~
+
+[#dsn-ce-ttl-plevel-sender-range]
+[.specitem,oft-sid="dsn~ce-ttl-plevel-sender-range~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, the CloudEvent attributes `ttl` and `plevel`, of CE type Integer, which carry the uAttributes properties `ttl` and `permission_level`, each admit only the values `0` to `2147483647` (source: the CloudEvents specification, version 1.0.2, section Type System, type `Integer`).
+For either attribute, a sender *MUST* fail the conversion of a larger value with `UCode.OutOfRange`.
+The UAttributes `ttl` and `permission_level` stay `UInt32`. This mapping does not carry a larger value; a deployment that needs one cannot select this mapping.
+--
+
+[NOTE]
+====
+*Classic `send` evaluation precedence:* `UCode.OutOfRange` above governs when conversion runs at Classic `send` step 3 (xref:../utransport.adoc#send[Classic `send` evaluation and refusal order], xref:../utransport.adoc#dsn-utransport-send-error-unrepresentable[unrepresentable send error]). Earlier steps take precedence:
+
+* *Invalid `UMessage` (Classic step 1):* an invalid RPC Request carrying `priority = CS1` and `ttl = 2147483648` fails send validation first with `UCode.InvalidArgument`, before mapping runs.
+* *Earlier contractual pre-mapping refusal (Classic step 2):* an otherwise valid message carrying `ttl = 2147483648` (or `permission_level = 2147483648`) that is already refused by a contract check placed before mapping emits that earlier refusal once unchanged.
+* *Valid out-of-domain input (Classic step 3):* a valid message (for example, an RPC Request with `priority = CS4` and `ttl = 2147483648`, or a Publish with `ttl = 2147483648`) not refused earlier fails mapping with `UCode.OutOfRange` and is not handed over.
+====
+
+[.rule-id]
+~<<dsn-ce-ttl-plevel-sender-no-clamp,[dsn&#126;ce-ttl-plevel-sender-no-clamp&#126;1]>>~
+
+[[dsn-ce-ttl-plevel-sender-no-clamp]]
+[.specitem,oft-sid="dsn~ce-ttl-plevel-sender-no-clamp~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, for each of the CloudEvent attributes `ttl` and `plevel`, of CE type Integer, which carry the uAttributes properties `ttl` and `permission_level`, a sender *MUST NOT* clamp a value larger than `2147483647` when it converts the value.
+--
+
+[.rule-id]
+~<<dsn-ce-ttl-plevel-sender-no-wrap,[dsn&#126;ce-ttl-plevel-sender-no-wrap&#126;1]>>~
+
+[[dsn-ce-ttl-plevel-sender-no-wrap]]
+[.specitem,oft-sid="dsn~ce-ttl-plevel-sender-no-wrap~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, for each of the CloudEvent attributes `ttl` and `plevel`, of CE type Integer, which carry the uAttributes properties `ttl` and `permission_level`, a sender *MUST NOT* wrap a value larger than `2147483647` when it converts the value.
+--
+
+[.rule-id]
+~<<dsn-ce-ttl-plevel-sender-no-reinterpret,[dsn&#126;ce-ttl-plevel-sender-no-reinterpret&#126;1]>>~
+
+[[dsn-ce-ttl-plevel-sender-no-reinterpret]]
+[.specitem,oft-sid="dsn~ce-ttl-plevel-sender-no-reinterpret~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, for each of the CloudEvent attributes `ttl` and `plevel`, of CE type Integer, which carry the uAttributes properties `ttl` and `permission_level`, a sender *MUST NOT* reinterpret a value larger than `2147483647` when it converts the value.
+--
+
+[.rule-id]
+~<<dsn-ce-ttl-plevel-receiver-negative,[dsn&#126;ce-ttl-plevel-receiver-negative&#126;1]>>~
+
+[#dsn-ce-ttl-plevel-receiver-negative]
+[.specitem,oft-sid="dsn~ce-ttl-plevel-receiver-negative~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, for each of the CloudEvent attributes `ttl` and `plevel`, of CE type Integer, which carry the uAttributes properties `ttl` and `permission_level`, a receiver *MUST* reject a negative value before it converts the value to `UInt32`.
+--
+
+[.rule-id]
+~<<dsn-ce-ttl-expiry,[dsn&#126;ce-ttl-expiry&#126;1]>>~
+
+[#dsn-ce-ttl-expiry]
+[.specitem,oft-sid="dsn~ce-ttl-expiry~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the CloudEvent attribute `ttl` (carrying `UAttributes.ttl` in milliseconds) is positive (`ttl > 0`) and the message is expired under the xref:../../basics/uattributes.adoc#common-attributes[common TTL expiry predicate] (the receiving transport's current time is strictly after the message's creation time from `id` plus `ttl`, `t_current > t_id + ttl`), that uProtocol Transport Library *MUST* no longer deliver the message (a `ttl` of `0` or an absent `ttl` never expires, and equality `t_current == t_id + ttl` is not expired).
+--
+
+[.rule-id]
+~<<dsn-ce-ttl-expiry-no-process,[dsn&#126;ce-ttl-expiry-no-process&#126;1]>>~
+
+[#dsn-ce-ttl-expiry-no-process]
+[.specitem,oft-sid="dsn~ce-ttl-expiry-no-process~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the CloudEvent attribute `ttl` (carrying `UAttributes.ttl` in milliseconds) is positive (`ttl > 0`) and the message is expired under the xref:../../basics/uattributes.adoc#common-attributes[common TTL expiry predicate] (`t_current > t_id + ttl`, measured from the creation time in `id`), that uProtocol Transport Library *MUST* no longer process the message (a `ttl` of `0` or an absent `ttl` never expires, and equality `t_current == t_id + ttl` is not expired).
+--
+
+[.rule-id]
+~<<dsn-ce-pformat-sender,[dsn&#126;ce-pformat-sender&#126;1]>>~
+
+[#dsn-ce-pformat-sender]
+[.specitem,oft-sid="dsn~ce-pformat-sender~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, the CloudEvent attribute `pformat`, of CE type Integer, carries the uAttributes property `payload_encoding_id`, the identifier defined in the
+xref:../../basics/payload_encoding_registry.adoc[payload-encoding registry].
+`pformat` *MUST* be present if and only if the CloudEvent payload data field
+is present. A payload data field representing a zero-length byte sequence is
+present.
+--
+
+[.rule-id]
+~<<dsn-ce-pformat-sender-unchanged,[dsn&#126;ce-pformat-sender-unchanged&#126;1]>>~
+
+[[dsn-ce-pformat-sender-unchanged]]
+[.specitem,oft-sid="dsn~ce-pformat-sender-unchanged~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the CloudEvent attribute `pformat` is present, `pformat` *MUST* carry the payload-encoding identifier unchanged from the UMessage, including `0` for a contract-defined
+encoding.
+--
+
+[.rule-id]
+~<<dsn-ce-pformat-sender-integer,[dsn&#126;ce-pformat-sender-integer&#126;1]>>~
+
+[[dsn-ce-pformat-sender-integer]]
+[.specitem,oft-sid="dsn~ce-pformat-sender-integer~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, when the CloudEvent attribute `pformat` is present, the value that `pformat` carries *MUST* be an
+integer.
+--
+
+[.rule-id]
+~<<dsn-ce-pformat-receiver-range,[dsn&#126;ce-pformat-receiver-range&#126;1]>>~
+
+[#dsn-ce-pformat-receiver-range]
+[.specitem,oft-sid="dsn~ce-pformat-receiver-range~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol, a receiver *MUST* reject a `pformat` value that is not an integer in the range `0` to `65535`. All other validity and interpretation rules are those of the `payloadEncodingId` attribute.
+--
+
+[#ce-formats]
+=== UMessage.payload Mapping
+
+[#ce-opaque-carriage]
+==== Opaque Payload
+
+On send, a Transport Library carries every present payload (including zero bytes) as opaque binary octets with `datacontenttype` set to `application/octet-stream` (<<dsn-ce-payload-opaque-carriage-datacontenttype,outgoing datacontenttype>>).
+On receipt, valid binary data (`binary_data` or `data_base64`) paired with a valid `pformat` (`0`–`65535`) preserves the exact octets and encoding identifier even when `datacontenttype` differs or is absent (<<dsn-ce-payload-inbound-octets,inbound octets>>, <<dsn-ce-payload-inbound-encoding-id,inbound encoding ID>>).
+Recognizing an identifier never triggers decoding (<<dsn-ce-payload-recognition-no-decode,no decode on recognition>>).
+
+.Inbound payload decision guide
+[cols="3,4,3",options="header"]
+|===
+| Incoming event condition | Outcome | Governing items
+
+| Typed payload (`text_data`, `proto_data`, or JSON `data`) is present | Event is rejected, even if `pformat` names a recognized encoding | <<dsn-ce-payload-inbound-reject-typed-payload,typed payload rejection>>
+| No payload data property and `pformat` is absent | Both `UMessage.payload` and `payload_encoding_id` are omitted | <<dsn-ce-payload-inbound-mapping,absent payload>>, <<dsn-ce-payload-inbound-encoding-absent,absent encoding ID>>
+| No payload data property and `pformat` is present | Event is rejected without erasing `pformat` or fabricating a payload | <<dsn-ce-payload-inbound-rejection,stray pformat>>, <<dsn-ce-payload-inbound-no-erase-pformat,no erase>>, <<dsn-ce-payload-inbound-no-fabricate-payload,no fabricate>>
+| Payload data property is present and `pformat` is absent | Event is rejected regardless of data property type | <<dsn-ce-payload-inbound-reject-missing-pformat,missing pformat>>
+| `pformat` is not an integer in `0`–`65535` | Event is rejected | <<dsn-ce-pformat-receiver-range,pformat range>>
+| Binary payload (`binary_data` or `data_base64`, including zero octets) with valid `pformat` (`0`–`65535`) | Exact binary octets and `pformat` identifier are preserved even if `datacontenttype` differs or is absent (an unfamiliar in-range identifier alone is not a rejection cause) | <<dsn-ce-payload-inbound-octets,inbound octets>>, <<dsn-ce-payload-inbound-encoding-id,inbound encoding ID>>
+|===
+
+[.rule-id]
+~<<dsn-ce-payload-opaque-carriage-absent-data,[dsn&#126;ce-payload-opaque-carriage-absent-data&#126;1]>>~
+
+[[dsn-ce-payload-opaque-carriage-absent-data]]
+[.specitem,oft-sid="dsn~ce-payload-opaque-carriage-absent-data~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When `payload` is absent, the CloudEvent *MUST NOT* contain a payload data property.
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+[.rule-id]
+~<<dsn-ce-payload-opaque-carriage-absent-pformat,[dsn&#126;ce-payload-opaque-carriage-absent-pformat&#126;1]>>~
+
+[[dsn-ce-payload-opaque-carriage-absent-pformat]]
+[.specitem,oft-sid="dsn~ce-payload-opaque-carriage-absent-pformat~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When `payload` is absent, the CloudEvent *MUST NOT* contain `pformat`.
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+[.rule-id]
+~<<dsn-ce-payload-opaque-carriage-absent-datacontenttype,[dsn&#126;ce-payload-opaque-carriage-absent-datacontenttype&#126;1]>>~
+
+[[dsn-ce-payload-opaque-carriage-absent-datacontenttype]]
+[.specitem,oft-sid="dsn~ce-payload-opaque-carriage-absent-datacontenttype~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When `payload` is absent, the CloudEvent *MUST NOT* contain payload-specific `datacontenttype` values.
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+[.rule-id]
+~<<dsn-ce-payload-opaque-carriage-absent-dataschema,[dsn&#126;ce-payload-opaque-carriage-absent-dataschema&#126;1]>>~
+
+[[dsn-ce-payload-opaque-carriage-absent-dataschema]]
+[.specitem,oft-sid="dsn~ce-payload-opaque-carriage-absent-dataschema~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When `payload` is absent, the CloudEvent *MUST NOT* contain payload-specific `dataschema` values.
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+[.rule-id]
+~<<dsn-ce-payload-opaque-carriage-octets,[dsn&#126;ce-payload-opaque-carriage-octets&#126;1]>>~
+
+[[dsn-ce-payload-opaque-carriage-octets]]
+[.specitem,oft-sid="dsn~ce-payload-opaque-carriage-octets~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When `payload` is present (including zero bytes), the CloudEvent *MUST* carry the `payload` octets unchanged in `binary_data` (Protobuf Event Format) or `data_base64` (JSON Event Format).
+--
+
+[.rule-id]
+~<<dsn-ce-payload-opaque-carriage-pformat,[dsn&#126;ce-payload-opaque-carriage-pformat&#126;1]>>~
+
+[[dsn-ce-payload-opaque-carriage-pformat]]
+[.specitem,oft-sid="dsn~ce-payload-opaque-carriage-pformat~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When `payload` is present (including zero bytes), the CloudEvent *MUST* keep the payload-encoding identifier unchanged in `pformat`.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-opaque-carriage-datacontenttype,[dsn&#126;ce-payload-opaque-carriage-datacontenttype&#126;2]>>~
+
+[#dsn-ce-payload-opaque-carriage-datacontenttype]
+[.specitem,oft-sid="dsn~ce-payload-opaque-carriage-datacontenttype~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When sending a `UMessage` with a present `payload` (including zero bytes), a uProtocol Transport Library using CloudEvents *MUST* set the outgoing CloudEvent's `datacontenttype` attribute to `application/octet-stream`.
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+NOTE: This obligation governs outgoing CloudEvents on send. On receipt, a Transport Library still accepts an otherwise valid binary event (`binary_data` or `data_base64`) carrying a valid `pformat` (`0`–`65535`) even when `datacontenttype` is absent or holds another media type (<<dsn-ce-payload-inbound-octets,inbound octets>>, <<dsn-ce-payload-inbound-encoding-id,inbound encoding ID>>); see <<_inbound-binary-without-datacontenttype,the inbound binary event example without `datacontenttype`>>.
+
+[.rule-id]
+~<<dsn-ce-payload-dataschema,[dsn&#126;ce-payload-dataschema&#126;1]>>~
+
+[#dsn-ce-payload-dataschema]
+[.specitem,oft-sid="dsn~ce-payload-dataschema~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present payload, a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol *MAY* name the payload's schema in `dataschema` with a non-empty
+absolute URI as defined by CloudEvents (source: the CloudEvents specification, version 1.0.2, the section on optional attributes, attribute `dataschema`, and section Type System, type `URI`).
+--
+
+[.rule-id]
+~<<dsn-ce-payload-dataschema-not-encoding,[dsn&#126;ce-payload-dataschema-not-encoding&#126;1]>>~
+
+[[dsn-ce-payload-dataschema-not-encoding]]
+[.specitem,oft-sid="dsn~ce-payload-dataschema-not-encoding~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present payload, a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol *MUST NOT* determine the encoding from `dataschema`.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-carriage-no-schema-lookup,[dsn&#126;ce-payload-carriage-no-schema-lookup&#126;1]>>~
+
+[#dsn-ce-payload-carriage-no-schema-lookup]
+[.specitem,oft-sid="dsn~ce-payload-carriage-no-schema-lookup~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present payload, a uProtocol Transport Library that uses CloudEvents for binding to a particular transport protocol *MUST NOT* require a schema lookup to carry that payload.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-no-transformation,[dsn&#126;ce-payload-no-transformation&#126;1]>>~
+
+[[dsn-ce-payload-no-transformation]]
+[.specitem,oft-sid="dsn~ce-payload-no-transformation~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+The binding *MUST NOT* change `pformat`.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-no-relabel,[dsn&#126;ce-payload-no-relabel&#126;1]>>~
+
+[[dsn-ce-payload-no-relabel]]
+[.specitem,oft-sid="dsn~ce-payload-no-relabel~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+The binding *MUST NOT* relabel the payload.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-no-wrap-any,[dsn&#126;ce-payload-no-wrap-any&#126;1]>>~
+
+[[dsn-ce-payload-no-wrap-any]]
+[.specitem,oft-sid="dsn~ce-payload-no-wrap-any~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+The binding *MUST NOT* wrap Protobuf `Any` messages.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-no-unwrap-any,[dsn&#126;ce-payload-no-unwrap-any&#126;1]>>~
+
+[[dsn-ce-payload-no-unwrap-any]]
+[.specitem,oft-sid="dsn~ce-payload-no-unwrap-any~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+The binding *MUST NOT* unwrap Protobuf `Any` messages.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-no-charset-conversion,[dsn&#126;ce-payload-no-charset-conversion&#126;1]>>~
+
+[[dsn-ce-payload-no-charset-conversion]]
+[.specitem,oft-sid="dsn~ce-payload-no-charset-conversion~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+The binding *MUST NOT* convert character encodings.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-no-inspect-data-property,[dsn&#126;ce-payload-no-inspect-data-property&#126;1]>>~
+
+[[dsn-ce-payload-no-inspect-data-property]]
+[.specitem,oft-sid="dsn~ce-payload-no-inspect-data-property~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+The binding *MUST NOT* inspect the payload bytes to choose a data property.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-inbound-mapping,[dsn&#126;ce-payload-inbound-mapping&#126;1]>>~
+
+[#dsn-ce-payload-inbound-mapping]
+[.specitem,oft-sid="dsn~ce-payload-inbound-mapping~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When no payload data property is present and `pformat` is absent, `payload` *MUST* be absent.
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+[.rule-id]
+~<<dsn-ce-payload-inbound-encoding-absent,[dsn&#126;ce-payload-inbound-encoding-absent&#126;1]>>~
+
+[#dsn-ce-payload-inbound-encoding-absent]
+[.specitem,oft-sid="dsn~ce-payload-inbound-encoding-absent~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When no payload data property is present and `pformat` is absent, `payload_encoding_id` *MUST* be absent.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-inbound-octets,[dsn&#126;ce-payload-inbound-octets&#126;1]>>~
+
+[#dsn-ce-payload-inbound-octets]
+[.specitem,oft-sid="dsn~ce-payload-inbound-octets~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When a binary payload (`binary_data` or `data_base64`) is present with a valid `pformat` (`0` to `65535`), `payload` *MUST* contain exactly the octets of that binary payload, even when `datacontenttype` is absent or is not `application/octet-stream` (source: Protobuf Event Format for CloudEvents, Version 1.0.2, section 3 Data; JSON Event Format for CloudEvents, Version 1.0.2, section 3.1.2 Payload Deserialization).
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+[.rule-id]
+~<<dsn-ce-payload-inbound-encoding-id,[dsn&#126;ce-payload-inbound-encoding-id&#126;1]>>~
+
+[#dsn-ce-payload-inbound-encoding-id]
+[.specitem,oft-sid="dsn~ce-payload-inbound-encoding-id~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When a binary payload (`binary_data` or `data_base64`) is present with a valid `pformat` (`0` to `65535`), `payload_encoding_id` *MUST* equal `pformat`, even when `datacontenttype` is absent or is not `application/octet-stream`.
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+[.rule-id]
+~<<dsn-ce-payload-inbound-rejection,[dsn&#126;ce-payload-inbound-rejection&#126;1]>>~
+
+[#dsn-ce-payload-inbound-rejection]
+[.specitem,oft-sid="dsn~ce-payload-inbound-rejection~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When no payload data property is present and `pformat` is present, the binding *MUST* reject the event, even if `pformat` is an integer in the range `0` to `65535`.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-inbound-reject-missing-pformat,[dsn&#126;ce-payload-inbound-reject-missing-pformat&#126;1]>>~
+
+[#dsn-ce-payload-inbound-reject-missing-pformat]
+[.specitem,oft-sid="dsn~ce-payload-inbound-reject-missing-pformat~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When a payload data property is present and `pformat` is absent, the binding *MUST* reject the event, regardless of the data property's type.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-inbound-reject-typed-payload,[dsn&#126;ce-payload-inbound-reject-typed-payload&#126;1]>>~
+
+[#dsn-ce-payload-inbound-reject-typed-payload]
+[.specitem,oft-sid="dsn~ce-payload-inbound-reject-typed-payload~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When a typed payload (`text_data` or `proto_data` in the Protobuf Event Format, or `data` in the JSON Event Format) is present, the binding *MUST* reject the event, even if `pformat` names a recognized encoding.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-inbound-no-erase-pformat,[dsn&#126;ce-payload-inbound-no-erase-pformat&#126;1]>>~
+
+[#dsn-ce-payload-inbound-no-erase-pformat]
+[.specitem,oft-sid="dsn~ce-payload-inbound-no-erase-pformat~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When no payload data property is present and `pformat` is present, the binding *MUST NOT* erase `pformat`.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-inbound-no-fabricate-payload,[dsn&#126;ce-payload-inbound-no-fabricate-payload&#126;1]>>~
+
+[#dsn-ce-payload-inbound-no-fabricate-payload]
+[.specitem,oft-sid="dsn~ce-payload-inbound-no-fabricate-payload~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When no payload data property is present and `pformat` is present, the binding *MUST NOT* fabricate a payload.
+--
+
+[.rule-id]
+~<<dsn-ce-payload-metadata-not-encoding,[dsn&#126;ce-payload-metadata-not-encoding&#126;1]>>~
+
+[[dsn-ce-payload-metadata-not-encoding]]
+[.specitem,oft-sid="dsn~ce-payload-metadata-not-encoding~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+`datacontenttype` *MUST NOT* determine `payload_encoding_id`.
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+[.rule-id]
+~<<dsn-ce-payload-metadata-not-override,[dsn&#126;ce-payload-metadata-not-override&#126;1]>>~
+
+[[dsn-ce-payload-metadata-not-override]]
+[.specitem,oft-sid="dsn~ce-payload-metadata-not-override~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+`datacontenttype` *MUST NOT* override `payload_encoding_id`.
+--
+
+[horizontal]
+Allocated to:: CloudEvents-using uProtocol Transport Library
+
+[.rule-id]
+~<<dsn-ce-payload-recognition-no-decode,[dsn&#126;ce-payload-recognition-no-decode&#126;1]>>~
+
+[#dsn-ce-payload-recognition-no-decode]
+[.specitem,oft-sid="dsn~ce-payload-recognition-no-decode~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+Recognizing the `payload_encoding_id` identifier *MUST NOT* cause the binding to decode the payload.
+--
+
+[NOTE]
+====
+An encoding's registered media type describes its application representation; it is not the media type used to carry its opaque bytes in this mapping.
+
+Preservation applies to the defined `UMessage` payload and `UAttributes`, not to arbitrary extra CloudEvents attributes.
+In particular, `UMessage` has no general field for retaining a `dataschema` URI: forwarding requires no network schema lookup (<<dsn-ce-payload-carriage-no-schema-lookup,no schema lookup>>, <<dsn-ce-payload-recognition-no-decode,no decode on recognition>>), and when an application needs schema context after conversion, that context comes from external sources such as a static service contract or representation interface agreement rather than from the CloudEvents transport.
+====
+
+==== Mapping to CloudEvent Protobuf Format
+
+With no payload, the event omits `pformat`, `datacontenttype`, `dataschema`, and the data property.
+For a present payload, the event carries the exact octets in `binary_data` alongside the unchanged identifier in `pformat` and outgoing `datacontenttype` set to `application/octet-stream`.
+For example, a present empty payload with contract-defined encoding carries an empty `binary_data` field, `pformat` equal to `0`, and `datacontenttype` equal to `application/octet-stream`.
+
+[.rule-id]
+~<<dsn-ce-protobuf-format-rules,[dsn&#126;ce-protobuf-format-rules&#126;1]>>~
+
+[[dsn-ce-protobuf-format-rules]]
+[.specitem,oft-sid="dsn~ce-protobuf-format-rules~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When mapping `UMessage.payload` (link:../../up-core-api/uprotocol/v1/umessage.proto[umessage.proto]) to CloudEvents using the Protobuf Event Format, uProtocol Transport Libraries which use the Protobuf Event Format for the binding to a particular transport protocol *MUST* apply the rules defined in https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/formats/protobuf-format.md[Protobuf Event Format for CloudEvents, Version 1.0.2].
+--
+
+[.rule-id]
+~<<dsn-ce-protobuf-format-mapping,[dsn&#126;ce-protobuf-format-mapping&#126;1]>>~
+
+[[dsn-ce-protobuf-format-mapping]]
+[.specitem,oft-sid="dsn~ce-protobuf-format-mapping~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When the UMessage payload is absent, uProtocol Transport Libraries which use the Protobuf Event Format for the binding to a particular transport protocol *MUST* omit CE `pformat`.
+--
+
+[.rule-id]
+~<<dsn-ce-protobuf-format-absent-datacontenttype,[dsn&#126;ce-protobuf-format-absent-datacontenttype&#126;1]>>~
+
+[[dsn-ce-protobuf-format-absent-datacontenttype]]
+[.specitem,oft-sid="dsn~ce-protobuf-format-absent-datacontenttype~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When the UMessage payload is absent, uProtocol Transport Libraries which use the Protobuf Event Format for the binding to a particular transport protocol *MUST* omit CE `datacontenttype`.
+--
+
+[.rule-id]
+~<<dsn-ce-protobuf-format-absent-dataschema,[dsn&#126;ce-protobuf-format-absent-dataschema&#126;1]>>~
+
+[[dsn-ce-protobuf-format-absent-dataschema]]
+[.specitem,oft-sid="dsn~ce-protobuf-format-absent-dataschema~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When the UMessage payload is absent, uProtocol Transport Libraries which use the Protobuf Event Format for the binding to a particular transport protocol *MUST* omit CE `dataschema`.
+--
+
+[.rule-id]
+~<<dsn-ce-protobuf-format-absent-payload-data,[dsn&#126;ce-protobuf-format-absent-payload-data&#126;1]>>~
+
+[[dsn-ce-protobuf-format-absent-payload-data]]
+[.specitem,oft-sid="dsn~ce-protobuf-format-absent-payload-data~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When the UMessage payload is absent, uProtocol Transport Libraries which use the Protobuf Event Format for the binding to a particular transport protocol *MUST* include no CE payload data property.
+--
+
+[.rule-id]
+~<<dsn-ce-protobuf-format-pformat,[dsn&#126;ce-protobuf-format-pformat&#126;1]>>~
+
+[[dsn-ce-protobuf-format-pformat]]
+[.specitem,oft-sid="dsn~ce-protobuf-format-pformat~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present UMessage payload (including an empty, zero-length payload) carrying any valid payload-encoding identifier (`0` to `65535`), uProtocol Transport Libraries which use the Protobuf Event Format for the binding to a particular transport protocol *MUST* set CE `pformat` to the identifier, unchanged.
+--
+
+[.rule-id]
+~<<dsn-ce-protobuf-format-datacontenttype,[dsn&#126;ce-protobuf-format-datacontenttype&#126;1]>>~
+
+[[dsn-ce-protobuf-format-datacontenttype]]
+[.specitem,oft-sid="dsn~ce-protobuf-format-datacontenttype~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present UMessage payload (including an empty, zero-length payload), uProtocol Transport Libraries which use the Protobuf Event Format for the binding to a particular transport protocol *MUST* set CE `datacontenttype` to `application/octet-stream`.
+--
+
+[.rule-id]
+~<<dsn-ce-protobuf-format-dataschema,[dsn&#126;ce-protobuf-format-dataschema&#126;1]>>~
+
+[[dsn-ce-protobuf-format-dataschema]]
+[.specitem,oft-sid="dsn~ce-protobuf-format-dataschema~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present UMessage payload (including an empty, zero-length payload), uProtocol Transport Libraries which use the Protobuf Event Format for the binding to a particular transport protocol *MAY* set CE `dataschema` to a non-empty absolute URI identifying the schema.
+--
+
+[.rule-id]
+~<<dsn-ce-protobuf-format-payload-data,[dsn&#126;ce-protobuf-format-payload-data&#126;1]>>~
+
+[[dsn-ce-protobuf-format-payload-data]]
+[.specitem,oft-sid="dsn~ce-protobuf-format-payload-data~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present UMessage payload (including an empty, zero-length payload), uProtocol Transport Libraries which use the Protobuf Event Format for the binding to a particular transport protocol *MUST* carry the payload in `binary_data` holding the payload octets unchanged (empty for a zero-length payload).
+--
+
+==== Mapping to CloudEvent JSON Format
+
+With no payload, the event omits `pformat`, `datacontenttype`, `dataschema`, and the data property.
+For a present payload, the event encodes the exact bytes in `data_base64`, preserves the identifier in `pformat`, and sets outgoing `datacontenttype` to `application/octet-stream`.
+The <<_response,empty response example>> shows a present zero-byte payload.
+
+[.rule-id]
+~<<dsn-ce-json-format-rules,[dsn&#126;ce-json-format-rules&#126;1]>>~
+
+[[dsn-ce-json-format-rules]]
+[.specitem,oft-sid="dsn~ce-json-format-rules~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When mapping `UMessage.payload` (link:../../up-core-api/uprotocol/v1/umessage.proto[umessage.proto]) to CloudEvents using the JSON Event Format, uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MUST* apply the rules defined in https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/formats/json-format.md[JSON Event Format for CloudEvents, Version 1.0.2].
+--
+
+[.rule-id]
+~<<dsn-ce-json-format-mapping,[dsn&#126;ce-json-format-mapping&#126;1]>>~
+
+[[dsn-ce-json-format-mapping]]
+[.specitem,oft-sid="dsn~ce-json-format-mapping~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When the UMessage payload is absent, uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MUST* omit CE `pformat`.
+--
+
+[.rule-id]
+~<<dsn-ce-json-format-absent-datacontenttype,[dsn&#126;ce-json-format-absent-datacontenttype&#126;1]>>~
+
+[[dsn-ce-json-format-absent-datacontenttype]]
+[.specitem,oft-sid="dsn~ce-json-format-absent-datacontenttype~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When the UMessage payload is absent, uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MUST* omit CE `datacontenttype`.
+--
+
+[.rule-id]
+~<<dsn-ce-json-format-absent-dataschema,[dsn&#126;ce-json-format-absent-dataschema&#126;1]>>~
+
+[[dsn-ce-json-format-absent-dataschema]]
+[.specitem,oft-sid="dsn~ce-json-format-absent-dataschema~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When the UMessage payload is absent, uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MUST* omit CE `dataschema`.
+--
+
+[.rule-id]
+~<<dsn-ce-json-format-absent-payload-data,[dsn&#126;ce-json-format-absent-payload-data&#126;1]>>~
+
+[[dsn-ce-json-format-absent-payload-data]]
+[.specitem,oft-sid="dsn~ce-json-format-absent-payload-data~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+When the UMessage payload is absent, uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MUST* include no CE payload data property.
+--
+
+[.rule-id]
+~<<dsn-ce-json-format-pformat,[dsn&#126;ce-json-format-pformat&#126;1]>>~
+
+[[dsn-ce-json-format-pformat]]
+[.specitem,oft-sid="dsn~ce-json-format-pformat~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present UMessage payload (including an empty, zero-length payload) carrying any valid payload-encoding identifier (`0` to `65535`), uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MUST* set CE `pformat` to the identifier, unchanged.
+--
+
+[.rule-id]
+~<<dsn-ce-json-format-datacontenttype,[dsn&#126;ce-json-format-datacontenttype&#126;1]>>~
+
+[[dsn-ce-json-format-datacontenttype]]
+[.specitem,oft-sid="dsn~ce-json-format-datacontenttype~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present UMessage payload (including an empty, zero-length payload), uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MUST* set CE `datacontenttype` to `application/octet-stream`.
+--
+
+[.rule-id]
+~<<dsn-ce-json-format-dataschema,[dsn&#126;ce-json-format-dataschema&#126;1]>>~
+
+[[dsn-ce-json-format-dataschema]]
+[.specitem,oft-sid="dsn~ce-json-format-dataschema~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present UMessage payload (including an empty, zero-length payload), uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MAY* set CE `dataschema` to a non-empty absolute URI identifying the schema.
+--
+
+[.rule-id]
+~<<dsn-ce-json-format-payload-data,[dsn&#126;ce-json-format-payload-data&#126;1]>>~
+
+[[dsn-ce-json-format-payload-data]]
+[.specitem,oft-sid="dsn~ce-json-format-payload-data~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present UMessage payload (including an empty, zero-length payload), uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MUST* use `data_base64` as the CE payload data property.
+
+This mapping uses `data_base64` for every present payload—including JSON and
+UTF-8 text payloads—rather than the CloudEvents JSON Event Format's JSON `data`
+property (which receivers reject under <<dsn-ce-payload-inbound-reject-typed-payload,typed payload rejection>>),
+preserving the exact payload octets at the cost of Base64 expansion and
+readability.
+--
+
+[.rule-id]
+~<<dsn-ce-json-format-payload-data-base64,[dsn&#126;ce-json-format-payload-data-base64&#126;1]>>~
+
+[[dsn-ce-json-format-payload-data-base64]]
+[.specitem,oft-sid="dsn~ce-json-format-payload-data-base64~1",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+For a present UMessage payload (including an empty, zero-length payload), uProtocol Transport Libraries which use the JSON Event Format for the binding to a particular transport protocol *MUST* set the CE payload data property value to the Base64 encoding of the payload octets (an empty string for a zero-length payload).
+--
+
+==== Additional Recommendations
+
+[.rule-id]
+~<<dsn-ce-serialize-on-send,[dsn&#126;ce-serialize-on-send&#126;2]>>~
+
+[#dsn-ce-serialize-on-send]
+[.specitem,oft-sid="dsn~ce-serialize-on-send~2",oft-needs="impl,utest",oft-tags="TransportLayerImplClassic"]
+--
+During a xref:../utransport.adoc#send[UTransport `send`] invocation (which accepts a `UMessage`), a CloudEvents-using uProtocol Transport Library *SHOULD* serialize the mapped CloudEvent only after pre-handover validation and refusal checks pass and the event is ready for handoff to the underlying protocol binding (such as HTTP or MQTT), avoiding unnecessary serialization work for messages that are refused before handover or never transmitted.
+--
+
+== Examples
+
+These JSON events use distinct UUIDv7 identifiers and vendor-specific uEntity types (`0x8001`–`0x8003`).
+The Publish bytes spell `open` in UTF-8; its `source` is shown as a scheme-less `relative-ref` (`//vcu.vin/8001/1/1/8001`), and the equivalent full `URI` form (`up://vcu.vin/8001/1/1/8001`) is equally valid.
+Because Publish forbids `reqid` and `commstatus` and has no `sink` here, those three attributes are omitted.
+The Notification carries the JSON text `{"subject":"door.front_left","status":"open"}` with tracked explicit `"ttl": 0`, which means the message does not expire (under the common TTL predicate, only a positive `ttl` expires when `t_current > t_id + ttl`).
+For the RPC, the service accepts an `example.UpdateDoorRequest` with `bool open = 1` packed in `google.protobuf.Any` by the caller.
+The examples show the events at creation time.
+The request sets `open` to `true`. The successful response carries a dedicated empty Protobuf message: its empty `data_base64` string with `pformat: 2` represents a present zero-byte payload, contrasting with the absent-payload response below where `pformat`, `datacontenttype`, and `data_base64` are all omitted.
+
+[#_publish]
+.A Publish message
+====
+[source, json]
+----
+{
+    "specversion": "1.0",
+    "id": "01930000-0000-71e6-9342-ef17e6c3d410",
+    "source": "//vcu.vin/8001/1/1/8001",
+    "type": "up-pub.v1",
+    "priority": "CS1",
+    "ttl": 10000,
+    "pformat": 7,
+    "datacontenttype": "application/octet-stream",
+    "data_base64": "b3Blbg=="
+}
+----
+====
+
+[#_notification]
+.A Notification message (tracked explicit `ttl: 0`)
+====
+[source, json]
+----
+{
+    "specversion": "1.0",
+    "id": "01930000-0001-72de-8af1-b28e620c9164",
+    "source": "//vcu.vin/8001/1/1/8001",
+    "sink": "//vcu.vin/8002/1/1/0",
+    "type": "up-not.v1",
+    "priority": "CS1",
+    "ttl": 0,
+    "pformat": 3,
+    "datacontenttype": "application/octet-stream",
+    "data_base64": "eyJzdWJqZWN0IjoiZG9vci5mcm9udF9sZWZ0Iiwic3RhdHVzIjoib3BlbiJ9"
+}
+----
+====
+
+[#_request]
+.A Request message
+====
+[source, json]
+----
+{
+    "specversion": "1.0",
+    "id": "01930000-0002-75c1-a2f2-86ea96b4c3d0",
+    "source": "//vcu.vin/8003/1/1/0",
+    "sink": "//vcu.vin/8001/1/1/2",
+    "type": "up-req.v1",
+    "priority": "CS4",
+    "ttl": 50000,
+    "pformat": 1,
+    "datacontenttype": "application/octet-stream",
+    "data_base64": "Ci10eXBlLmdvb2dsZWFwaXMuY29tL2V4YW1wbGUuVXBkYXRlRG9vclJlcXVlc3QSAggB"
+}
+----
+====
+
+[#_response]
+.A Response message (explicit `commstatus: 0` and present zero-byte payload)
+====
+[source, json]
+----
+{
+    "specversion": "1.0",
+    "id": "01930000-0003-78af-90b3-5d07ed6a4291",
+    "source": "//vcu.vin/8001/1/1/2",
+    "sink": "//vcu.vin/8003/1/1/0",
+    "type": "up-res.v1",
+    "priority": "CS4",
+    "reqid": "01930000-0002-75c1-a2f2-86ea96b4c3d0",
+    "commstatus": 0,
+    "ttl": 50000,
+    "pformat": 2,
+    "datacontenttype": "application/octet-stream",
+    "data_base64": ""
+}
+----
+====
+
+.A received Response message (mapper/receiver input with omitted `commstatus`, absent payload, and full `URI` form)
+====
+This vector illustrates an inbound CloudEvent handed to a receiver or mapper where `commstatus` is omitted on the wire (resolving to effective `UCode.Ok` (`0`) under xref:../../basics/uattributes.adoc#response-attributes[Response attributes], without implying that a conforming service provider omits `commstatus` on output) and `pformat`, `datacontenttype`, and `data_base64` are omitted because `UMessage.payload` is absent.
+By contrast, an inbound event carrying `"commstatus": 17` retains the exact unrecognised nonzero integer `17` as a failure without defaulting to `0` or converting to `UCode.Unknown` (`2`).
+
+[source, json]
+----
+{
+    "specversion": "1.0",
+    "id": "01930000-0004-79b0-81c4-6e18fe7b5302",
+    "source": "up://vcu.vin/8001/1/1/2",
+    "sink": "up://vcu.vin/8003/1/1/0",
+    "type": "up-res.v1",
+    "priority": "CS4",
+    "reqid": "01930000-0002-75c1-a2f2-86ea96b4c3d0",
+    "ttl": 50000
+}
+----
+====
+
+.Presence witnesses: `ttl` conversion boundary and present-empty optional strings (`token`, `traceparent`)
+====
+* *Three `ttl` witnesses on Publish:*
+  ** *Absent `ttl` (tracked):* omits `"ttl"` on the wire; receiver reconstructs absent `ttl` (non-expiring).
+  ** *Explicit `ttl = 0` (tracked before protobuf):* emits `"ttl": 0` (as in <<_notification,the Notification example above>>); receiver reconstructs explicit `0` where tracked (non-expiring).
+  ** *Implicit-presence proto3 `uint32 ttl = 0` (presence already lost):* omits `"ttl"` (as in the JSON event below); receiver treats omitted `ttl` as non-expiring.
+* *Present-empty versus absent `token` and `traceparent`:* a Request with an admitted empty `token` (`+""+`) and an empty `traceparent` (`+""+`) emits `"token": ""` and `"traceparent": ""`, and receipt reconstructs both as present empty strings; omitting `"token"` or `"traceparent"` reconstructs an absent field.
+
+[source, json]
+----
+{
+    "specversion": "1.0",
+    "id": "01930000-0005-7a11-8b22-4c33df44e511",
+    "source": "//vcu.vin/8001/1/1/8001",
+    "sink": "//vcu.vin/FFFF/FFFF/FF/FFFF",
+    "type": "up-pub.v1",
+    "traceparent": "",
+    "pformat": 7,
+    "datacontenttype": "application/octet-stream",
+    "data_base64": "b3Blbg=="
+}
+----
+
+Here `priority` is unset (so `"priority"` is omitted rather than populated from effective `CS1`), `ttl` is absent or lost-presence proto3 `0` (so `"ttl"` is omitted), `sink` is a valid authority-only Publish `sink` carrying all four wildcard path components (`//vcu.vin/FFFF/FFFF/FF/FFFF`; bare `//vcu.vin` is invalid), and `"traceparent": ""` preserves a present empty `traceparent` distinct from absence.
+====
+
+[#_inbound-binary-without-datacontenttype]
+.An inbound binary event without `datacontenttype` (accepted on receipt)
+====
+Although a sending uProtocol Transport Library sets `datacontenttype` to `"application/octet-stream"` for every present payload (<<dsn-ce-payload-opaque-carriage-datacontenttype,outgoing datacontenttype>>), a receiving Transport Library accepts this binary JSON event even though `datacontenttype` is absent, reconstructing a present one-byte payload (`0x01`) with `payload_encoding_id = 0` (<<dsn-ce-payload-inbound-octets,inbound octets>>, <<dsn-ce-payload-inbound-encoding-id,inbound encoding ID>>):
+
+[source, json]
+----
+{
+    "specversion": "1.0",
+    "id": "01930000-0006-7b20-9c33-5d44ef55f622",
+    "source": "//vcu.vin/8001/1/1/8001",
+    "type": "up-pub.v1",
+    "pformat": 0,
+    "data_base64": "AQ=="
+}
+----
+====
+
+[#_inbound-uppercase-uuid]
+.An inbound event carrying a noncanonical uppercase UUIDv7 (accepted on receipt)
+====
+Although a sending uProtocol Transport Library encodes `id` and `reqid` in lower case (<<dsn-ce-id-uuid-lowercase,id lowercase>>, <<dsn-ce-reqid-uuid-lowercase,reqid lowercase>>), a receiving Transport Library accepts a well-formed RFC 9562 UUIDv7 containing uppercase hexadecimal digits under <<dsn-ce-presence-inbound-inversion,inbound presence inversion>> and xref:../../basics/uuid.adoc#req-uuid-hex-and-dash-read[hex-and-dash UUID read support], reconstructing the exact 128-bit `UUID` (`msb = 0x0193000000077c31`, `lsb = 0xad446e55fa660733`):
+
+[source, json]
+----
+{
+    "specversion": "1.0",
+    "id": "01930000-0007-7C31-AD44-6E55FA660733",
+    "source": "//vcu.vin/8001/1/1/8001",
+    "type": "up-pub.v1"
+}
+----
+====
+
+.Malformed events rejected on receipt
+====
+A receiving CloudEvents binding rejects each of these invalid events:
+
+* *Typed JSON payload:* carries `"data": {"status": "open"}` with `"pformat": 3` instead of `"data_base64"` (rejected under <<dsn-ce-payload-inbound-reject-typed-payload,typed payload rejection>>).
+* *Stray `pformat` without data:* carries `"pformat": 7` with no `data_base64` / `binary_data` property (rejected under <<dsn-ce-payload-inbound-rejection,stray encoding identifier>> without erasing `pformat` or fabricating an empty payload).
+* *Negative integer attribute:* carries `"ttl": -1` or `"plevel": -1` (rejected before conversion to `UInt32` under <<dsn-ce-ttl-plevel-receiver-negative,negative integer rejection>>).
+====

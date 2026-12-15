@@ -1,0 +1,720 @@
+= How strict-mode checks run and the locked build
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Setup-time strict-mode policy checking runs exclusively in initialization mode—at route build for one-route rules, at mode transition for ordinary non-route rules and at group finalization for the surviving-setup rule—using fixed-size copyable findings and caller-provided report storage with zero allocation, blocking, or panics.
+Separately, under the integrator's build-time `strict-build` setting, two compile-time gates run before setup: code naming any state other than *Locked* fails to compile (<<sec-strict-locked-build,the locked build>>), and any unadmitted crate that can tell at build time fails to build (xref:declared-graph-admitted.adoc#req-ssr-strict-declared-graph-check[build observation] and xref:declared-graph-findings.adoc#req-ssr-strict-graph-build-refusal[build refusal], xref:declared-graph-findings.adoc#case-gr7[GR7]–xref:declared-graph-findings.adoc#case-gr8[GR8]).
+Once runtime mode starts, runtime paths never invoke the checker, consult its policy, or emit findings; the choice of initialization-selected runtime behaviour depends only on an immutable setting fixed during initialization, while the chosen operation still consumes its ordinary runtime inputs (for example, the incoming request and the route state read by the strict older-incarnation check).
+
+[[sec-strict-check-execution]]
+Part of xref:README.adoc[Strict mode].
+
+[[sec-strict-check-timing]]
+== When and how checks run
+
+Because each decision needs its findings before it is issued without introducing heap allocation, stalls, or aborts, strict mode first verifies that caller-provided report storage meets the configuration's complete-report capacity bound before running any check, then writes fixed-size copyable findings and reports solely into that caller storage while never allocating, blocking, or panicking.
+
+.Check timing, storage, and execution constraints
+[cols="2,4,3",options="header"]
+|===
+| Property | Constraint | Governing rules
+
+| Setup execution point
+| In active states (*Report*, *Enforce*, and *Locked*—never *Off*), once caller report storage passes capacity preflight, applicable one-route setup checks that can safely run execute at route build (before transition) and runnable non-route checks execute at mode transition except for the surviving-setup check at group finalization (dependent checks whose prerequisite fails are named as skipped; separate from compile-time `strict-build` gates and initialization-selected runtime behaviour).
+| <<req-ssr-strict-init-only,route-build checks>>; <<req-ssr-strict-init-only-transition,non-route checks>>
+
+| Report-storage preflight
+| In *Report*, *Enforce*, and *Locked* (never *Off*), before running any check, strict mode determines the required complete-report capacity (covering all sections, findings, named refusals, skips, and refusal paths) and fails setup immediately with a distinct storage-capacity failure if caller storage is smaller—running zero checks, admitting zero routes, and emitting zero partial report.
+| <<req-ssr-strict-report-capacity-preflight,capacity preflight>>; <<req-ssr-strict-report-capacity-shortage-refused,clean shortage failure>>
+
+| Findings & reports
+| Findings are self-contained fixed-size inline values (`Sized`, no heap-owning pointer or external indirection) implementing Rust `Copy`; for every started run (storage meets required capacity and the first check has started, per the xref:report-findings-and-acks.adoc#req-ssr-strict-report[run boundary]), each executed and prerequisite-skipped check writes its entries solely into caller-provided storage to form the single complete compliance report, even on policy refusal.
+| <<req-ssr-strict-findings-fixed-size,fixed-size findings>>; <<req-ssr-strict-findings-copyable,copyable findings>>; <<req-ssr-strict-reports-caller-storage,caller storage>>; <<req-ssr-strict-reports-check-output-produced,reports written>>
+
+| Runtime-safe execution
+| Zero heap allocation, zero blocking, and zero panics in capacity preflight and in every check.
+| <<req-ssr-strict-check-no-allocation,no allocation>>; <<req-ssr-strict-check-no-blocking,no blocking>>; <<req-ssr-strict-check-no-panic,no panics>>
+|===
+
+[.rule-id]
+~<<req-ssr-strict-init-only,[req&#126;ssr-strict-init-only&#126;1]>>~
+
+[[req-ssr-strict-init-only]]
+[.specitem,oft-sid="req~ssr-strict-init-only~1",oft-title="Strict mode runs each one-route policy check in initialization mode at that route's build",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When checks run.*
+In the active checking states—Report, Enforce, and Locked (never Off under <<states.adoc#req-ssr-strict-off-no-check,Off state runs no checks>>, and separate from compile-time `strict-build` gates)—for each applicable strict-mode setup policy rule that concerns one route and can safely run (<<report-duties-and-warnings.adoc#req-ssr-strict-report-checks-continue,failed checks do not halt safe checks>>), the element's strict mode *MUST* run that rule's policy check in initialization mode at that route's build, before the transition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test, review (<<case-ex1,EX1>>, <<case-ex2,EX2>>)
+
+[.rule-id]
+~<<req-ssr-strict-init-only-transition,[req&#126;ssr-strict-init-only-transition&#126;2]>>~
+
+[[req-ssr-strict-init-only-transition]]
+[.specitem,oft-sid="req~ssr-strict-init-only-transition~2",oft-title="Strict mode runs non-route checks at their initialization decision point",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*When checks run.*
+In the active checking states—Report, Enforce, and Locked (never Off under <<states.adoc#req-ssr-strict-off-no-check,Off state runs no checks>>, and separate from compile-time `strict-build` gates)—for each remaining applicable strict-mode setup policy rule that does not concern one route and can safely run (<<report-duties-and-warnings.adoc#req-ssr-strict-report-checks-continue,failed checks do not halt safe checks>>), the element's strict mode *MUST* run that rule's policy check in initialization mode at its decision point. This point is the individual transition except for <<enforce-capability-and-selections.adoc#req-ssr-strict-rule-setup-alive,the surviving-setup check>>. For that check it is finalization of the calling application’s `+enter_runtime_all+` setup run, after individual outcomes are fixed and immediately before publishing the group result, including partial returns. Its input is the return-state inventory of every setup the application built, including omitted setups and those on untouched memory. Each still-live unentered setup is a separate `forbidden` finding. No such decision point exists without a group call.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test, review (<<case-ex3,EX3>>, <<case-ex4,EX4>>)
+
+[.rule-id]
+~<<req-ssr-strict-findings-fixed-size,[req&#126;ssr-strict-findings-fixed-size&#126;1]>>~
+
+[[req-ssr-strict-findings-fixed-size]]
+[.specitem,oft-sid="req~ssr-strict-findings-fixed-size~1",oft-title="Each strict-mode check's findings are fixed-size values that can be copied",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's strict mode *MUST* represent each strict-mode check's findings as fixed-size (`Sized`), self-contained inline values with no heap-owning pointer or external indirection.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: gate (<<case-ex5,EX5>>)
+
+*Rationale.*
+A self-contained fixed-size inline finding needs no dynamic allocation or external backing buffer to store, so admission findings can be complete at the applicable initialization decision.
+
+[.rule-id]
+~<<req-ssr-strict-findings-copyable,[req&#126;ssr-strict-findings-copyable&#126;1]>>~
+
+[[req-ssr-strict-findings-copyable]]
+[.specitem,oft-sid="req~ssr-strict-findings-copyable~1",oft-title="Each strict-mode check's findings can be copied",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's strict mode *MUST* implement Rust `Copy` on each strict-mode check's finding value types so every finding can be copied by value without ownership transfer.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: gate (<<case-ex6,EX6>>)
+
+*Rationale.*
+A `Copy` finding needs no heap ownership transfer to keep or hand over during initialization.
+
+.Conforming vs. non-conforming finding representations (shape-only)
+====
+This example shows only the representation shape required by the items above; it does not show complete finding content.
+
+* *Conforming:* `#[derive(Clone, Copy)] struct StrictFinding { severity: Severity, code: FindingCode, subject: SubjectId }` where all fields are fixed-size inline scalars or fixed arrays—satisfies both <<req-ssr-strict-findings-fixed-size,fixed-size inline values>> and <<req-ssr-strict-findings-copyable,Copy findings>>.
+* *Non-conforming (fails <<case-ex5,EX5>>):* a struct storing `String`, `Box<str>`, or even `&'static str` (which is `Sized` and `Copy` yet relies on external pointer indirection rather than a self-contained inline representation).
+* *Non-conforming (fails <<case-ex6,EX6>>):* a fixed inline `[u8; 64]` wrapper that omits `Copy`.
+====
+
+.Bounded inline representation of a finding with variable content
+====
+`Copy` alone does not account for content of variable cardinality, such as the detection-bound finding that identifies the route, every failing receive endpoint, each endpoint’s `D`, `L` and `r` with units followed by its finite bound or an explicit no-finite-bound marker, and the reaction budget (xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#req-ssr-detection-bound-finding-names-endpoint[detection-bound finding identifies each failing endpoint]).
+One conforming approach (not a prescribed storage ABI) bounds the cardinality by an explicit, configuration-declared maximum and stores the details inline:
+
+[source,rust]
+----
+const MAX_RECEIVE_ENDPOINTS: usize = 8; // explicit maximum declared for the configuration
+
+#[derive(Clone, Copy)]
+struct EndpointDetail {
+    endpoint: EndpointId,
+    d_ns: u64,
+    l_ns: u64,
+    r_ns: u64,
+    established_bound_ns: Option<u64>, // Some(D + 2L + r + J) or None for no finite bound
+}
+
+#[derive(Clone, Copy)]
+struct DetectionBoundFinding {
+    severity: Severity,
+    code: FindingCode,
+    route: RouteId,
+    reaction_budget_ns: u64,
+    failing_len: u8,                                // 0..=MAX_RECEIVE_ENDPOINTS
+    failing: [EndpointDetail; MAX_RECEIVE_ENDPOINTS], // inline, no indirection
+}
+----
+
+Every route in the configuration declares at most `MAX_RECEIVE_ENDPOINTS` receive endpoints, so every populated finding fits one fixed-size entry whatever endpoint order the declaration uses. This example assumes exact nanosecond inputs, budgets and established bounds representable by `u64`. Only the result is optional.
+Report metadata that is not part of the finding itself (for example, section headers or refusal-path entries) occupies separate entries.
+Capacity preflight counts one entry of this fixed size per possible detection-bound finding, so a populated finding never needs more storage than the preflight established (worked count in <<sec-strict-capacity-unit,capacity unit and conservative bound>>).
+====
+
+[.rule-id]
+~<<req-ssr-strict-report-capacity-preflight,[req&#126;ssr-strict-report-capacity-preflight&#126;2]>>~
+
+[[req-ssr-strict-report-capacity-preflight]]
+[.specitem,oft-sid="req~ssr-strict-report-capacity-preflight~2",oft-title="Before running any check, strict mode establishes the configuration's required complete-report capacity",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In the Report, Enforce, and Locked states, before the first route-build, transition or group-finalization policy check, the element's strict mode *MUST* establish the report storage capacity required for one complete compliance report for that setup configuration, covering all applicable sections, findings, named refusals, prerequisite skips and refusal paths. For a group call the bound includes the final check status and space for a finding and any named refusal for every possible surviving setup in the calling application’s bounded setup inventory, including omitted setups and disjoint memories.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test (<<case-ex7,EX7>>)
+
+[[sec-strict-capacity-unit]]
+[NOTE]
+====
+*Capacity unit and conservative bound.*
+The required capacity `C` is counted in report entries of the configuration's fixed-size entry representation; because every finding is a fixed-size inline value, copied input of variable size (such as several failing endpoints) never changes the size of one entry.
+`C` may be a configuration-specific upper bound computed from declared inputs rather than the exact size of the report that the run will populate, provided it is never smaller than any complete report that the configuration can produce. A conservative `C` can fail a setup whose actual report would have fitted; it never permits a partial report.
+Each executed or prerequisite-skipped check contributes its status entry, each check contributes at most its bounded number of finding entries, and each possible refusal path (a refused route build, a refused transition or a survivor refusal at group finalization) contributes its named-refusal entry.
+
+*Worked count.* A single-transport configuration with no group call declares two routes with eleven applicable one-route checks each and six applicable transition checks, each check able to raise at most one finding, and a report with five section entries:
+`5` section entries + `(2 × 11 + 6) = 28` check-status entries (executed or skipped) + `28` finding entries + `3` refusal-path entries (two route builds, one transition) = `C = 64`.
+With `64` entries the run can start; with `63` entries preflight fails (see the worked boundary example below and <<case-ex7,EX7>>).
+====
+
+[.rule-id]
+~<<req-ssr-strict-report-capacity-shortage-refused,[req&#126;ssr-strict-report-capacity-shortage-refused&#126;1]>>~
+
+[[req-ssr-strict-report-capacity-shortage-refused]]
+[.specitem,oft-sid="req~ssr-strict-report-capacity-shortage-refused~1",oft-title="Where caller report storage is below the required complete-report capacity, strict mode fails setup cleanly before any check starts",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In the Report, Enforce, and Locked states, where the caller-provided report storage is smaller than the capacity that <<req-ssr-strict-report-capacity-preflight,capacity preflight>> establishes, the element's strict mode *MUST* fail setup immediately with a distinct storage-capacity failure, before any policy check starts, so that the failed setup admits no route or transition and leaves no partial, truncated or finding-dropping compliance report.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test (<<case-ex7,EX7>>)
+
+[NOTE]
+====
+*Pre-run boundary separating capacity rejection from a started reporting run.*
+A setup rejected at <<req-ssr-strict-report-capacity-preflight,capacity preflight>> never begins a check run: it executes zero policy checks, admits zero routes or transitions, writes zero partial compliance report, and never truncates or drops findings (<<req-ssr-strict-report-capacity-shortage-refused,clean shortage failure>>), and it allocates nothing, never blocks and never panics (<<req-ssr-strict-check-no-allocation,no allocation>>; <<req-ssr-strict-check-no-blocking,no blocking>>; <<req-ssr-strict-check-no-panic,no panics>>, each of which covers the preflight).
+*Off* remains outside this preflight protocol and emits no report.
+Once caller storage meets or exceeds the required capacity `C`, preflight succeeds and the check run starts when its first check starts (the xref:report-findings-and-acks.adoc#req-ssr-strict-report[run boundary]); from then on it produces exactly one complete compliance report solely in caller storage, even when setup ends in a policy refusal. If setup ends after a successful preflight but before the first check starts, no run has started: zero checks executed, nothing was admitted on the strength of strict-mode checking, and no report is produced (<<case-ex8,EX8(e)>>; <<req-ssr-strict-reports-caller-storage,caller storage>>; <<req-ssr-strict-reports-check-output-produced,check output written>>; <<report-findings-and-acks.adoc#req-ssr-strict-report,strict-mode compliance report>>).
+
+*Worked boundary example (`C` vs. `C - 1`):*
+Suppose a setup configuration's required complete-report capacity is `C = 64` entries across all applicable sections, skips, and refusal paths.
+
+* *Caller supplies `63` entries (`C - 1`):* preflight fails immediately with a storage-capacity failure before check #1 runs; zero checks execute, zero routes are admitted, and zero partial compliance report is written (<<case-ex7,EX7(b)>>).
+* *Caller supplies `64` entries (`C`):* preflight succeeds, the run starts with check #1, checks execute, and—even if an Enforce-state policy refusal occurs—strict mode writes every executed and prerequisite-skipped check's entries solely into caller storage to produce one complete compliance report (<<case-ex7,EX7(a)>>, <<case-ex8,EX8>>).
+====
+
+[.rule-id]
+~<<req-ssr-strict-reports-caller-storage,[req&#126;ssr-strict-reports-caller-storage&#126;2]>>~
+
+[[req-ssr-strict-reports-caller-storage]]
+[.specitem,oft-sid="req~ssr-strict-reports-caller-storage~2",oft-title="Strict mode writes each check's reports solely into caller-provided storage",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+When writing each check's report entries into the setup compliance report for a started run whose storage passed capacity preflight (<<req-ssr-strict-report-capacity-preflight,capacity preflight>>; <<req-ssr-strict-reports-check-output-produced,strict mode writes each check's reports>>), the element's strict mode *MUST* write them solely into storage that the caller provides.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test (<<case-ex7,EX7>>)
+
+[.rule-id]
+~<<req-ssr-strict-reports-check-output-produced,[req&#126;ssr-strict-reports-check-output-produced&#126;3]>>~
+
+[[req-ssr-strict-reports-check-output-produced]]
+[.specitem,oft-sid="req~ssr-strict-reports-check-output-produced~3",oft-title="For every started active-state run, strict mode writes every executed and skipped check's report entries",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In the active checking states (Report, Enforce, and Locked), for every run that has started—caller-provided report storage met the configuration's required complete-report capacity (<<req-ssr-strict-report-capacity-preflight,capacity preflight>>) and the run's first check has started (the xref:report-findings-and-acks.adoc#req-ssr-strict-report[run boundary])—the element's strict mode *MUST* write every executed and prerequisite-skipped check's report entries into that started run's single complete compliance report, including runs that end in a policy refusal (<<report-findings-and-acks.adoc#req-ssr-strict-report,strict-mode compliance report>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test (<<case-ex8,EX8>>)
+
+[.rule-id]
+~<<req-ssr-strict-no-report-before-first-check,[req&#126;ssr-strict-no-report-before-first-check&#126;1]>>~
+
+[[req-ssr-strict-no-report-before-first-check]]
+[.specitem,oft-sid="req~ssr-strict-no-report-before-first-check~1",oft-title="A successful preflight alone produces no report",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+In Report, Enforce and Locked, if setup ends after successful <<req-ssr-strict-report-capacity-preflight,capacity preflight>> and before its first policy check starts, the element's strict mode *MUST NOT* emit any compliance report, complete or partial.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test (<<case-ex8,EX8>>)
+
+[.rule-id]
+~<<req-ssr-strict-check-no-allocation,[req&#126;ssr-strict-check-no-allocation&#126;2]>>~
+
+[[req-ssr-strict-check-no-allocation]]
+[.specitem,oft-sid="req~ssr-strict-check-no-allocation~2",oft-title="No strict-mode checking, from capacity preflight through the last check, allocates",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's strict mode *MUST NOT* let its checking, from the capacity preflight through the last policy check, allocate.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test (<<case-ex7,EX7>>, <<case-ex9,EX9>>)
+
+[.rule-id]
+~<<req-ssr-strict-check-no-blocking,[req&#126;ssr-strict-check-no-blocking&#126;2]>>~
+
+[[req-ssr-strict-check-no-blocking]]
+[.specitem,oft-sid="req~ssr-strict-check-no-blocking~2",oft-title="No strict-mode checking, from capacity preflight through the last check, blocks",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's strict mode *MUST NOT* let its checking, from the capacity preflight through the last policy check, block.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test, review (<<case-ex7,EX7>>, <<case-ex10,EX10>>)
+
+*Rationale.*
+A check that could block would hold initialization on a condition outside strict mode, so its findings could not be relied on to be complete at the applicable initialization decision.
+
+[.rule-id]
+~<<req-ssr-strict-check-no-panic,[req&#126;ssr-strict-check-no-panic&#126;2]>>~
+
+[[req-ssr-strict-check-no-panic]]
+[.specitem,oft-sid="req~ssr-strict-check-no-panic~2",oft-title="No strict-mode checking, from capacity preflight through the last check, panics",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's strict mode *MUST NOT* let its checking, from the capacity preflight through the last policy check, panic.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test, review (<<case-ex7,EX7>>, <<case-ex11,EX11>>)
+
+*Rationale.*
+A check that could panic would end initialization without its findings, so its findings could not be relied on to be complete at the applicable initialization decision.
+
+[[sec-strict-check-timing-verification]]
+=== Verification cases
+
+[cols="2,1,14,4",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-ex1]]EX1
+| test
+a|
+* *Stimulus:* In Report, Enforce, and Locked (with an Off control confirming zero policy checks execute), trigger each applicable one-route setup policy rule (with a conforming control per rule) during route construction before transition, plus a prerequisite-failure case where a dependent check cannot safely run.
+* *Expected:* Each runnable one-route rule executes at route build in initialization mode, and its timed execution is recorded: the triggered variant emits the expected finding, the conforming control produces a passed check entry with zero findings, and any check blocked by a failed prerequisite is named as skipped while independent checks still run; in Off zero policy checks execute.
+a|
+* <<req-ssr-strict-init-only,One-route policy checks run at route build>>
+
+| [[case-ex2]]EX2
+| review
+a|
+* *Artifact:* Route-builder and strict-mode dispatch call sites for every one-route setup policy rule.
+* *Accept when:* Every applicable one-route setup rule executes exclusively in initialization mode during that route's build in Report, Enforce, and Locked (never in Off, and separate from compile-time `strict-build` gates), recording skipped dependent checks when a prerequisite fails.
+a|
+* <<req-ssr-strict-init-only,One-route policy checks run at route build>>
+
+| [[case-ex3]]EX3
+| test
+a|
+* *Stimulus:* In Report, Enforce, and Locked (with an Off control confirming zero policy checks execute), trigger each applicable ordinary non-route setup policy rule (with a conforming control per rule) at mode transition, plus a prerequisite-failure case where a dependent check cannot safely run.
+* *Expected:* Each runnable ordinary non-route rule executes at the transition in initialization mode, and its timed execution is recorded: the triggered variant emits the expected finding, the conforming control produces a passed check entry with zero findings, and any check blocked by a failed prerequisite is named as skipped while independent checks still run; in Off zero policy checks execute. Replay <<enforce-capability-and-selections.adoc#case-ec7,EC7>> separately and expect the surviving-setup check only at group finalization, never at an individual transition.
+a|
+* <<req-ssr-strict-init-only-transition,Non-route initialization decision points>>
+
+| [[case-ex4]]EX4
+| review
+a|
+* *Artifact:* Mode-transition and strict-mode dispatch call sites for every non-route setup policy rule. Include the group-return paths and the application-wide inventory of built setups.
+* *Accept when:* Every runnable ordinary non-route setup rule executes in initialization mode at the transition in Report, Enforce, and Locked (never in Off, and separate from compile-time `strict-build` gates), recording skipped dependent checks when a prerequisite fails. Only the surviving-setup check runs at group finalization, exactly once on a runnable active call, including partial returns. No runtime path checks or mutates a completed transition.
+a|
+* <<req-ssr-strict-init-only-transition,Non-route initialization decision points>>
+
+| [[case-ex5]]EX5
+| gate
+a|
+* *Stimulus:* Compile static `Sized` and `core::mem::size_of` assertions for every strict-mode finding type, inspect all field types independently of `Copy` and runtime allocation tracing (<<case-ex9,EX9>>), and run negative-control probes including a heap-owning `String`/`Box<str>` field and a static string slice (`&'static str`, which is `Sized` and `Copy` yet carries external pointer indirection).
+* *Expected:* Every finding type has a statically known fixed size and a self-contained inline representation with zero heap-owning pointers and zero external indirection; both negative controls (including `&'static str`) fail the gate.
+a|
+* <<req-ssr-strict-findings-fixed-size,Strict-mode findings are fixed-size values>>
+
+| [[case-ex6]]EX6
+| gate
+a|
+* *Stimulus:* Compile static `Copy` trait-bound assertions for every strict-mode finding type independently of size and field-indirection checks.
+* *Expected:* Every finding type implements `Copy` so findings can be copied by value without ownership transfer.
+a|
+* <<req-ssr-strict-findings-copyable,Each strict-mode check's findings can be copied>>
+
+| [[case-ex7]]EX7
+| test
+a|
+* *Stimulus:* For a configuration whose required complete-report capacity is `C`, run setup in Report, Enforce (without `strict-build`), and Locked (under `strict-build`) with (a) caller-provided report storage of size `C`—in Report on an admitted run and on a run whose finding strict mode reports without refusal, and in Enforce and Locked on an admitted run and on a policy-refusal run—and (b) caller-provided storage of size `C - 1` (exactly one entry short of `C`), plus an `Off` control confirming `Off` runs neither capacity preflight nor reporting. Trace the preflight path of (b) with the allocation observers of <<case-ex9,EX9>>, a blocking-primitive monitor and a panic hook. Repeat with group calls including the maximum number of live unentered setups across touched and disjoint memories.
+* *Expected:* In (a), preflight succeeds, checks execute, and every check's entries are written solely into caller-provided storage using zero strict-mode-allocated storage (yielding one complete report even on policy refusal); in (b), capacity preflight fails setup immediately with a distinct storage-capacity failure before any check starts—asserting zero checks ran, zero routes admitted, zero partial compliance report produced, zero allocation, zero waiting, zero panics, and zero silent truncation or dropped findings. At full group capacity inspect the final check status, every survivor finding and each applicable named refusal. One entry short fails before any check or admission, including a call with no earlier policy check.
+a|
+* <<req-ssr-strict-report-capacity-preflight,Caller report-storage capacity preflight>> (scope: capacity `C` established before any check)
+* <<req-ssr-strict-report-capacity-shortage-refused,Storage below capacity fails setup cleanly>> (scope: (b) distinct failure, zero checks, zero admission, zero partial or truncated report)
+* <<req-ssr-strict-reports-caller-storage,Strict mode writes reports solely into caller-provided storage>>
+* <<req-ssr-strict-check-no-allocation,No strict-mode checking allocates>> (scope: zero allocation on the preflight path of (b))
+* <<req-ssr-strict-check-no-blocking,No strict-mode checking blocks>> (scope: zero waiting on the preflight path of (b))
+* <<req-ssr-strict-check-no-panic,No strict-mode checking panics>> (scope: zero panics on the preflight path of (b))
+
+| [[case-ex8]]EX8
+| test
+a|
+* *Stimulus:* With caller-provided storage of size `>= C`, execute route-build and transition checks across a clean pass, a finding, an Enforce/Locked policy refusal, and a prerequisite-skipped check on representative configurations in Report, Enforce, and Locked (plus an Off control).
+* *Expected:* Every started active-state run writes every executed and prerequisite-skipped check's entries into the setup's single complete compliance report without omissions, policy refusals included; in Off zero report is emitted.
+* *Boundary variant (e):* With storage `>= C`, use a test double that ends setup after preflight succeeds but before the first check starts. Expect zero executed checks, no compliance report and no partial report, matching the run boundary of xref:report-findings-and-acks.adoc#req-ssr-strict-report[strict-mode compliance report]. Run at both `C` and `C + 1` under <<req-ssr-strict-no-report-before-first-check,pre-check report prohibition>>.
+a|
+* <<req-ssr-strict-reports-check-output-produced,Strict mode writes each check's reports>>
+* <<req-ssr-strict-no-report-before-first-check,No report before check one>> (variant (e))
+
+| [[case-ex9]]EX9
+| test
+a|
+* *Stimulus:* Run setup and transition in Report and Enforce (without `strict-build`) and in Locked (under `strict-build`) on an otherwise allocation-free configuration with allocation observers on both the Rust global allocator and C allocator across all threads (plus a positive control confirming observers fire) on each target platform under test, with caller storage of size `C` and, separately, `C - 1` so that capacity preflight both passes and fails.
+* *Expected:* Zero allocations occur from strict-mode checking, capacity preflight included, (pass criterion for <<req-ssr-strict-check-no-allocation,no allocation>>); record any observed deallocations separately as diagnostic evidence confirming strict mode frees no caller-owned storage unexpectedly.
+a|
+* <<req-ssr-strict-check-no-allocation,No strict-mode checking allocates>>
+
+| [[case-ex10]]EX10
+| review
+a|
+* *Artifact:* All code paths of the strict-policy checker, capacity preflight and its storage-capacity failure path included.
+* *Accept when:* No path calls any blocking synchronization, I/O, or wait primitive.
+a|
+* <<req-ssr-strict-check-no-blocking,No strict-mode checking blocks>>
+
+| [[case-ex11]]EX11
+| review
+a|
+* *Artifact:* All code paths of the strict-policy checker, capacity preflight and its storage-capacity failure path included.
+* *Accept when:* No path can panic (no panicking indexing, unwraps, asserts, or unchecked arithmetic).
+a|
+* <<req-ssr-strict-check-no-panic,No strict-mode checking panics>>
+|===
+
+[[sec-strict-runtime-paths]]
+== Runtime paths stay outside strict mode
+
+Once runtime mode starts, strict-mode policy evaluation is finished: runtime paths never run the checker, consult its policy, or emit findings.
+Strict mode can still select a runtime behaviour explicitly required by another item through a setting fixed at initialization; for the selection decision, that runtime path reads only the fixed setting (while continuing to read ordinary operation inputs and route state under their governing runtime rules), obeys all runtime constraints, and never reopens initialization.
+
+.Runtime isolation and initialization-selected behaviour
+[cols="2,4,3",options="header"]
+|===
+| Boundary | Rule | Governing rules
+
+| Runtime exclusion
+| Runtime paths never run the checker, consult the strict-mode policy, or produce strict-mode findings.
+| <<req-ssr-strict-no-runtime-checker,no runtime checker>>; <<req-ssr-strict-no-runtime-policy-consult,no policy consult>>; <<req-ssr-strict-no-runtime-findings,no runtime findings>>
+
+| Init-selected runtime behaviour
+| Can select another item's required runtime behaviour via a setting fixed during initialization; for the selection decision, runtime reads only that fixed setting (ordinary operation inputs remain permitted) and never reopens initialization.
+| <<req-ssr-strict-init-selected-behaviour,init-selected behaviour>>; <<req-ssr-strict-init-selected-reads-fixed-only,reads fixed setting only>>; <<req-ssr-strict-init-selected-no-reopen-init,no reopen init>>
+|===
+
+[.rule-id]
+~<<req-ssr-strict-no-runtime-checker,[req&#126;ssr-strict-no-runtime-checker&#126;1]>>~
+
+[[req-ssr-strict-no-runtime-checker]]
+[.specitem,oft-sid="req~ssr-strict-no-runtime-checker~1",oft-title="Runtime paths neither execute the strict-policy checker, nor consult its policy, nor produce its findings",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's strict mode *MUST NOT* let runtime paths execute the strict-policy checker.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: review (<<case-rt1,RT1>>)
+
+*Rationale.*
+Initialization completes each admission decision and finalizes group results outside the runtime paths, so runtime paths do not execute policy checking.
+
+[.rule-id]
+~<<req-ssr-strict-no-runtime-policy-consult,[req&#126;ssr-strict-no-runtime-policy-consult&#126;1]>>~
+
+[[req-ssr-strict-no-runtime-policy-consult]]
+[.specitem,oft-sid="req~ssr-strict-no-runtime-policy-consult~1",oft-title="Runtime paths do not consult the strict-mode policy",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's strict mode *MUST NOT* let runtime paths consult its strict-mode policy.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: review (<<case-rt2,RT2>>)
+
+*Rationale.*
+Policy consultation belongs strictly to initialization so runtime paths stay free of configuration-policy reads.
+
+[.rule-id]
+~<<req-ssr-strict-no-runtime-findings,[req&#126;ssr-strict-no-runtime-findings&#126;1]>>~
+
+[[req-ssr-strict-no-runtime-findings]]
+[.specitem,oft-sid="req~ssr-strict-no-runtime-findings~1",oft-title="Runtime paths do not produce strict-mode findings",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's strict mode *MUST NOT* let runtime paths produce strict-mode findings.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: review (<<case-rt3,RT3>>)
+
+*Rationale.*
+All strict-mode findings are produced during initialization before entering runtime mode.
+
+[.rule-id]
+~<<req-ssr-strict-init-selected-behaviour,[req&#126;ssr-strict-init-selected-behaviour&#126;1]>>~
+
+[[req-ssr-strict-init-selected-behaviour]]
+[.specitem,oft-sid="req~ssr-strict-init-selected-behaviour~1",oft-title="A setting fixed during initialization may select runtime behaviour that another item explicitly requires",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+The element's strict mode *MAY* select, through a setting fixed during initialization, runtime behaviour that another item explicitly requires.
+Runtime paths do not consult the strict policy (<<req-ssr-strict-no-runtime-policy-consult,runtime paths do not consult the strict-mode policy>>), and behaviour so selected remains subject to every requirement that binds runtime paths.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: review (<<case-rt4,RT4>>)
+
+*Rationale.*
+The admitted configuration can still select a runtime behaviour that another item requires, which then runs under that item's own rules.
+
+.An initialization-selected runtime behaviour
+====
+The strict older-incarnation refusal of xref:../../../requirements/up-rust/up-l1/wires/e2e/native-protection-and-sets.adoc#req-ssr-e2e-older-incarnation-refused[strict older-incarnation check refuses requests behind newest adoption] applies on an ASIL RPC request route that selects the E2E wire and is initialized with strict mode in its Enforce or Locked state.
+That state at initialization is the fixed setting that selects it, and the refusal runs in runtime mode under the runtime no-heap and bounded-work requirements.
+E2E receive semantics can differ between configurations.
+====
+
+[.rule-id]
+~<<req-ssr-strict-init-selected-reads-fixed-only,[req&#126;ssr-strict-init-selected-reads-fixed-only&#126;1]>>~
+
+[[req-ssr-strict-init-selected-reads-fixed-only]]
+[.specitem,oft-sid="req~ssr-strict-init-selected-reads-fixed-only~1",oft-title="Initialization-selected runtime behaviour reads only its fixed initialization setting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Where the element's strict mode selects runtime behaviour through a setting fixed during initialization (<<req-ssr-strict-init-selected-behaviour,fixed initialization setting selects required runtime behaviour>>), it *MUST* ensure that, for the selection decision, the runtime path reads only that fixed setting (without consulting the strict-mode policy; ordinary runtime operation inputs and route state remain read under their governing rules).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: review (<<case-rt5,RT5>>)
+
+[.rule-id]
+~<<req-ssr-strict-init-selected-no-reopen-init,[req&#126;ssr-strict-init-selected-no-reopen-init&#126;1]>>~
+
+[[req-ssr-strict-init-selected-no-reopen-init]]
+[.specitem,oft-sid="req~ssr-strict-init-selected-no-reopen-init~1",oft-title="Initialization-selected runtime behaviour does not reopen initialization",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+Where the element's strict mode selects runtime behaviour through a setting fixed during initialization (<<req-ssr-strict-init-selected-behaviour,fixed initialization setting selects required runtime behaviour>>), it *MUST NOT* allow that runtime path to reopen initialization.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: review (<<case-rt6,RT6>>)
+
+*Rationale.*
+Once runtime mode begins, initialization stays closed so no runtime path can re-enter setup or policy checking.
+
+[[sec-strict-runtime-paths-verification]]
+=== Verification cases
+
+[cols="2,1,14,4",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-rt1]]RT1
+| review
+a|
+* *Artifact:* All runtime send, receive, invoke, and forwarding call graphs.
+* *Accept when:* No runtime path invokes the strict-policy checker.
+a|
+* <<req-ssr-strict-no-runtime-checker,Runtime paths do not run the strict checker>>
+
+| [[case-rt2]]RT2
+| review
+a|
+* *Artifact:* All runtime paths and shared state reads after mode transition.
+* *Accept when:* No runtime path reads or consults the strict-mode policy object.
+a|
+* <<req-ssr-strict-no-runtime-policy-consult,Runtime paths do not consult the strict-mode policy>>
+
+| [[case-rt3]]RT3
+| review
+a|
+* *Artifact:* All runtime error/event paths and strict-mode finding constructors.
+* *Accept when:* No runtime path constructs or emits strict-mode findings.
+a|
+* <<req-ssr-strict-no-runtime-findings,Runtime paths do not produce strict-mode findings>>
+
+| [[case-rt4]]RT4
+| review
+a|
+* *Artifact:* Every runtime behaviour selected by an initialization-fixed setting (such as strict E2E older-incarnation refusal).
+* *Accept when:* The behaviour is clearly distinguished from policy checking and obeys every runtime requirement (no heap, bounded work).
+a|
+* <<req-ssr-strict-init-selected-behaviour,Fixed initialization setting can select runtime behaviour>>
+
+| [[case-rt5]]RT5
+| review
+a|
+* *Artifact:* Implementation of every initialization-selected runtime branch.
+* *Accept when:* For the strict-mode selection decision, each branch depends solely on the immutable setting fixed during initialization without inspecting policy structures (ordinary runtime operation inputs and route state, such as incoming requests and newest adopted sender incarnations, remain read under their governing rules).
+a|
+* <<req-ssr-strict-init-selected-reads-fixed-only,Initialization-selected runtime behaviour reads fixed setting>>
+
+| [[case-rt6]]RT6
+| review
+a|
+* *Artifact:* Control flow of every initialization-selected runtime path.
+* *Accept when:* No path reopens initialization mode or re-enters setup or policy checking.
+a|
+* <<req-ssr-strict-init-selected-no-reopen-init,Initialization-selected runtime behaviour does not reopen initialization>>
+|===
+
+[[sec-strict-locked-build]]
+== The locked build
+
+Locking strict mode in the integrator's build configuration prevents downstream code, convenience dependencies, or deployment inputs from disarming enforcement: only the *Locked* state compiles, conflicting deployment-data state requests are refused at setup, and every transport carries a strict-mode policy.
+
+.Locked-build guarantees under `strict-build`
+[cols="2,4,3",options="header"]
+|===
+| Aspect | Guarantee | Governing rule
+
+| Compile-time lock
+| Only the Locked state (which applies every Enforce-state rule) is selectable; code naming Off, Report, or Enforce fails to compile.
+| <<req-ssr-strict-lock,only Locked compiles>>
+
+| Build-only control
+| Set exclusively by the integrator's build configuration; runtime or deployment inputs cannot clear it.
+| <<req-ssr-strict-lock-integrator-build-only,integrator build only>>
+
+| Deployment data & transports
+| Deployment data naming another state is refused at setup; every transport carries a strict-mode policy.
+| <<req-ssr-strict-lock-deployment-data-refused,conflicting state refused>>; <<req-ssr-strict-lock-policy-every-transport,policy on every transport>>
+|===
+
+[.rule-id]
+~<<req-ssr-strict-lock,[req&#126;ssr-strict-lock&#126;1]>>~
+
+[[req-ssr-strict-lock]]
+[.specitem,oft-sid="req~ssr-strict-lock~1",oft-title="Under the strict-build setting, strict mode allows only the Locked state",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Only Locked.*
+Under the strict-build setting (<<req-ssr-strict-lock-integrator-build-only,only integrator build configuration sets strict-build>>), the element's strict mode *MUST* allow only the Locked state (which applies every Enforce-state rule, <<states.adoc#req-ssr-strict-states,strict-mode operating states>>), so that code naming any other strict-mode state—Off, Report, or Enforce—fails to compile.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: gate (<<case-lk1,LK1>>)
+
+[.rule-id]
+~<<req-ssr-strict-lock-integrator-build-only,[req&#126;ssr-strict-lock-integrator-build-only&#126;1]>>~
+
+[[req-ssr-strict-lock-integrator-build-only]]
+[.specitem,oft-sid="req~ssr-strict-lock-integrator-build-only~1",oft-title="Only the integrator's build configuration sets the strict-build setting",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*The strict-build setting.*
+The element's strict mode *MUST* restrict the strict-build setting to a build-time setting of the element that only the integrator's build configuration sets.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: gate, test (<<case-lk2,LK2>>, <<case-lk3,LK3>>)
+
+[.rule-id]
+~<<req-ssr-strict-lock-deployment-data-refused,[req&#126;ssr-strict-lock-deployment-data-refused&#126;1]>>~
+
+[[req-ssr-strict-lock-deployment-data-refused]]
+[.specitem,oft-sid="req~ssr-strict-lock-deployment-data-refused~1",oft-title="Under the strict-build setting, deployment data naming another strict-mode state is refused at setup",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Only Locked.*
+Under the strict-build setting (<<req-ssr-strict-lock,strict-build permits only Locked, applying Enforce rules>>), the element's strict mode *MUST* refuse at setup any deployment data that names a strict-mode state other than the Locked state (<<states.adoc#req-ssr-strict-states,strict-mode operating states>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test (<<case-lk4,LK4>>)
+
+*Rationale.*
+Requiring deployment data to agree with the `Locked` state fixed by the build (refusing `Off`, `Report`, and explicit `Enforce` alike) keeps deployment inputs consistent with the locked build and prevents silent state drift at setup.
+
+[.rule-id]
+~<<req-ssr-strict-lock-policy-every-transport,[req&#126;ssr-strict-lock-policy-every-transport&#126;1]>>~
+
+[[req-ssr-strict-lock-policy-every-transport]]
+[.specitem,oft-sid="req~ssr-strict-lock-policy-every-transport~1",oft-title="Under the strict-build setting, every transport carries a strict-mode policy",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Only Locked.*
+Under the strict-build setting, strict mode *MUST* ensure that every transport carries a strict-mode policy.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element's strict mode
+Verification:: test (<<case-lk5,LK5>>)
+
+[[sec-strict-locked-build-verification]]
+=== Verification cases
+
+[cols="2,1,14,4",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-lk1]]LK1
+| gate
+a|
+* *Stimulus:* Compile separate probes naming Off, Report, or Enforce under the `strict-build` setting, alongside a positive control selecting Locked.
+* *Expected:* Probes naming Off, Report, or Enforce fail to compile; the Locked control compiles.
+a|
+* <<req-ssr-strict-lock,Strict-build permits only Locked, applying Enforce rules>>
+
+| [[case-lk2]]LK2
+| gate
+a|
+* *Stimulus:* Inspect build configuration definitions for `strict-build`.
+* *Expected:* The setting is controllable solely through the integrator's build-time configuration.
+a|
+* <<req-ssr-strict-lock-integrator-build-only,Only integrator build configuration sets strict-build>>
+
+| [[case-lk3]]LK3
+| test
+a|
+* *Stimulus:* Supply runtime API calls or deployment inputs attempting to clear or override `strict-build` in a locked build.
+* *Expected:* The locked setting remains active and cannot be cleared or overridden.
+a|
+* <<req-ssr-strict-lock-integrator-build-only,Only integrator build configuration sets strict-build>>
+
+| [[case-lk4]]LK4
+| test
+a|
+* *Stimulus:* Supply deployment data naming Off, Report, or Enforce in a build with `strict-build` set.
+* *Expected:* Setup refuses the deployment data.
+a|
+* <<req-ssr-strict-lock-deployment-data-refused,Strict-build refuses conflicting deployment strict-mode state>>
+
+| [[case-lk5]]LK5
+| test
+a|
+* *Stimulus:* Build multiple transports under `strict-build` and inspect each constructed transport.
+* *Expected:* Every transport carries a strict-mode policy.
+a|
+* <<req-ssr-strict-lock-policy-every-transport,Strict-build requires strict-mode policy on every transport>>
+|===

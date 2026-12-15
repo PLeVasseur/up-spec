@@ -1,0 +1,785 @@
+= Mode phase boundary and lifetime types
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Every Zero-Copy and Owned transport separates its lifecycle into two distinct, non-generic types: an initialization mode for declaring, preparing and changing routes, roles and capacities, and a runtime mode for carrying traffic.
+Once a transport enters runtime mode, setup operations are unavailable through both the transport and any handle activated from it; before the transition, initialization-mode values carry no traffic and traffic handles are obtainable only by activation.
+Statically typed languages enforce mode-type separation at compile time (and languages with compile-time move consumption also prevent reusing the moved initialization variable itself after transition); whenever any surviving initialization-mode alias or separately derived or cloned handle can outlive the transition—in every dynamically typed language, every reference-aliasing statically typed language, and any move-consuming statically typed API that allows a surviving alias or derived handle—the Language Library refuses every stale setup call immediately at call time with a named error and zero state change, while dynamically typed languages also ship static type-checker declarations and refuse direct handle construction.
+
+This chapter is part of xref:README.adoc[resources and memory providers].
+
+[[sec-mode-types]]
+== Mode lifecycle and enforcement summary
+
+*Textual transition summary (and multi-transport sealing note — informative).*
+A single transport starts in *Initialization mode* (declaring and changing routes, wires, QoS, peers and capacities), passes through *Transition checks* (forcing lazy state and verifying every route's heap class, policy and Class 2 permit), and either returns *Transition refused* (naming route and reason) or enters *Runtime mode* (traffic only via activated handles; no setup API on the runtime transport or handles).
+On a single transport, startup memory seals once its last live setup enters runtime mode; when multiple transports share startup memory, a xref:startup-capacities.adoc#sec-sealing-transition[multi-transport transition] seals the startup memory of every setup it takes even if the transition fails while another uninvolved setup remains alive.
+After transition, compile-time move consumption rejects reuse of the *moved initialization variable itself* in move-consuming statically typed languages; wherever any *surviving alias or separately derived or cloned initialization handle* remains usable—including in reference-aliasing statically typed languages, dynamically typed languages, or any move-consuming statically typed API that permits such an alias—the Language Library refuses every stale setup call immediately at call time with a named error and zero change to transport, route, role, handle or resource state.
+
+.Single-transport mode transition (visual diagram — informative; selected checks only)
+[#transport-mode-transition]
+[mermaid]
+ifdef::env-github[[source,mermaid]]
+----
+stateDiagram-v2
+    state "Initialization mode" as Init
+    state "Transition checks" as Checks
+    state "Transition refused" as Refused
+    state "Runtime mode" as Runtime
+    [*] --> Init
+    Init : declare, prepare and change routes, roles, wires, QoS, peers and capacities
+    Init --> Checks : transition requested
+    Checks : lazy state forced or kept off the runtime path, except enumerated middleware first use
+    Checks : heap class declared for each route; policy present for every used Class 2 or Class 3 part
+    Checks : valid named permit present for every used Class 2 part, whatever the route maximum
+    Checks : native route declares no wire, provider or binding-code allocation, and a Class 2 permit covers only named middleware operations
+    Checks : serialized route declares its allocation
+    Checks --> Refused : a route fails a check
+    Refused : refusal names the route and the reason
+    Checks --> Runtime : every route passes
+    Runtime : traffic only through handles activated from setup
+    Runtime : single transport seals its startup memory when its last live setup enters
+    Runtime --> Runtime : setup offered by no runtime API; stale init alias refused with named error and no change (where any alias can survive)
+----
+
+The diagram shows selected checks only; the governing conditions are in the linked items.
+Permit checks apply to each used part that states Class 2—a binding for each route it serves, a wire for each direction the route uses, an allocation provider for each route that uses it—so a route whose derived class is Class 3 still checks every Class 2 participant's permit, and an unused wire direction needs no permit (xref:heap-classes-and-permits.adoc#req-sdk-heap-class2-permit[Class 2 permit attachment or reference]; xref:heap-refusals-and-reports.adoc#req-sdk-heap-missing-class-refused[incomplete heap class, policy, permit or dependency refused]).
+The conditions under which first use inside a runtime-created middleware object is admitted are in xref:heap-classes-and-permits.adoc#sec-lazy-state[lazy state].
+
+The informative summary below maps each phase-boundary misuse to its governing rules across statically and dynamically typed languages.
+
+.Phase-boundary misuse outcomes by language kind
+[cols="3,2,3,3",options="header"]
+|===
+| Misuse attempted | Statically typed language | Dynamically typed language | Rule
+
+| Declare, prepare or change setup through a runtime-mode transport or an activated handle
+| No setup API offered; does not compile
+| No setup API offered; named static type checker reports an error
+| <<req-sdk-mode-no-setup-api,no runtime setup API>>; <<req-sdk-mode-no-setup-api-via-activated-handle,no handle setup API>>; <<req-sdk-mode-setup-api-no-compile,static setup rejection>>; <<req-sdk-mode-setup-api-type-checked,dynamic setup type check>>
+
+| Reuse the moved initialization-mode variable itself after transition
+| Does not compile in languages with compile-time move consumption; refused at call time with a named error and no state change in reference-aliasing languages
+| Refused at call time with a named error and no state change
+| <<req-sdk-mode-stale-init-setup-refused,stale init setup refusal>>; <<req-sdk-mode-stale-init-setup-refusal-named,named stale-setup error>>; <<req-sdk-mode-stale-init-setup-refusal-no-change,stale-setup no change>>
+
+| Call a setup operation through any surviving stale initialization-mode alias or separately derived/cloned handle after transition
+| Refused immediately at call time with a named error and no state change in every language and API where an alias or handle can survive (including any move-consuming API exposing a separately derived or cloned handle; compile-fail-only coverage in <<case-mrs3,MRS3>> is reserved strictly to APIs proven by review to leave zero surviving aliases)
+| Refused immediately at call time with a named error and no state change
+| <<req-sdk-mode-stale-init-setup-refused,stale init setup refusal>>; <<req-sdk-mode-stale-init-setup-refusal-named,named stale-setup error>>; <<req-sdk-mode-stale-init-setup-refusal-no-change,stale-setup no change>>
+
+| Call send, receive, publish, notify, invoke, respond, wait or forward on an initialization-mode value
+| No traffic operation provided; does not compile
+| No traffic operation provided; named static type checker reports an error
+| <<req-sdk-mode-no-traffic-before-runtime,no init traffic operations>>; <<req-sdk-mode-init-traffic-no-compile,static init traffic rejection>>; <<req-sdk-mode-init-traffic-type-checked,dynamic init traffic type check>>
+
+| Obtain or construct a traffic-carrying handle other than by activating its setup against a runtime-mode transport
+| Does not compile
+| Named static type checker reports an error; direct constructor or factory call is refused at the call with a named error and no state change
+| <<req-sdk-mode-traffic-by-activation,activation-only traffic handles>>; <<req-sdk-mode-traffic-handle-no-compile,static unactivated handle rejection>>; <<req-sdk-mode-traffic-handle-type-checked,dynamic unactivated handle check>>; <<req-sdk-mode-forged-traffic-handle-refused,forged handle refusal>>; <<req-sdk-mode-forged-traffic-handle-refusal-named,named forged-handle error>>; <<req-sdk-mode-forged-traffic-handle-refusal-no-change,forged-handle no change>>
+|===
+
+[NOTE]
+====
+*Why moved-variable reuse and surviving aliases have separate rows.*
+Consuming an initialization-mode variable at transition consumes the original initialization value, so in a language with compile-time move consumption, reusing that consumed value is a compile-time error; this is distinct from using an alias saved before transition, because consuming the value does not automatically invalidate a handle that was cloned or derived from the setup before transition.
+Whenever an API allows any such alias or handle to survive transition, call-time refusal with a named error and zero state change applies regardless of language kind; <<case-mrs3,MRS3>> permits compile-fail-only evidence only after review proves no usable alias can survive, paired with a positive compile-pass transition control.
+====
+
+[[sec-mode-distinct-types]]
+== Distinct types for each mode
+
+Each Zero-Copy transport and each Owned transport exposes two distinct, concrete (non-generic) mode types: one for initialization mode and one for runtime mode.
+Giving each mode its own type lets a compiler or static type checker reject setup after the transition and traffic before it.
+Keeping each mode type non-generic—together with <<req-sdk-mode-same-types,same transport types>>—means two runtime transports of the same family (for example, two Owned runtime transports, one built directly in code and one from deployment data) share one identical concrete type and can sit in a single homogeneous list without type-parameter proliferation.
+
+[.rule-id]
+~<<req-sdk-mode-two-types,[req&#126;sdk-mode-two-types&#126;1]>>~
+
+[[req-sdk-mode-two-types]]
+[.specitem,oft-sid="req~sdk-mode-two-types~1",oft-title="Initialization and runtime have distinct types",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* make the initialization mode and the runtime mode of each Zero-Copy and each Owned transport each a distinct type.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mdt1,MDT1>>)
+
+Non-generic mode types ensure that transports of the same family and mode constructed via different paths share one concrete type and can sit in a single homogeneous list.
+
+[.rule-id]
+~<<req-sdk-mode-two-modes,[req&#126;sdk-mode-two-modes&#126;1]>>~
+
+[[req-sdk-mode-two-modes]]
+[.specitem,oft-sid="req~sdk-mode-two-modes~1",oft-title="Each Zero-Copy and Owned transport has an initialization mode and a runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* give each Zero-Copy and each Owned transport an initialization mode and a runtime mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mdt1,MDT1>>)
+
+[.rule-id]
+~<<req-sdk-mode-non-generic-types,[req&#126;sdk-mode-non-generic-types&#126;1]>>~
+
+[[req-sdk-mode-non-generic-types]]
+[.specitem,oft-sid="req~sdk-mode-non-generic-types~1",oft-title="Zero-Copy transport initialization mode type is non-generic",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* give each Zero-Copy transport a non-generic type for its initialization mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mdt1,MDT1>>)
+
+[.rule-id]
+~<<req-sdk-mode-lending-runtime-non-generic,[req&#126;sdk-mode-lending-runtime-non-generic&#126;1]>>~
+
+[[req-sdk-mode-lending-runtime-non-generic]]
+[.specitem,oft-sid="req~sdk-mode-lending-runtime-non-generic~1",oft-title="Zero-Copy transport runtime mode type is non-generic",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* give each Zero-Copy transport a non-generic type for its runtime mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mdt1,MDT1>>)
+
+[.rule-id]
+~<<req-sdk-mode-handoff-init-non-generic,[req&#126;sdk-mode-handoff-init-non-generic&#126;1]>>~
+
+[[req-sdk-mode-handoff-init-non-generic]]
+[.specitem,oft-sid="req~sdk-mode-handoff-init-non-generic~1",oft-title="Owned transport initialization mode type is non-generic",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* give each Owned transport a non-generic type for its initialization mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mdt1,MDT1>>)
+
+[.rule-id]
+~<<req-sdk-mode-handoff-runtime-non-generic,[req&#126;sdk-mode-handoff-runtime-non-generic&#126;1]>>~
+
+[[req-sdk-mode-handoff-runtime-non-generic]]
+[.specitem,oft-sid="req~sdk-mode-handoff-runtime-non-generic~1",oft-title="Owned transport runtime mode type is non-generic",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* give each Owned transport a non-generic type for its runtime mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mdt1,MDT1>>)
+
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-mdt1]]MDT1
+| test
+a|
+* *Setup:* Construct one Zero-Copy transport and one Owned transport and transition each to runtime mode.
+* *Expected observation:* Inspecting the public type declarations of the initialization-mode and runtime-mode types for Zero-Copy and Owned transports (or equivalent API metadata where the language has no declarations) shows that each transport exposes an initialization-mode type and a runtime-mode type, that the two mode types are distinct (a value of one is rejected where the other is required), and that each mode type is non-generic. For this check, a type is _non-generic_ when its public declaration has zero type parameters, counting parameters that callers never write because they are defaulted or inferred; introspecting the concrete type of a returned value alone is not sufficient.
+* *Negative control:* A fixture mode type that declares one type parameter, defaulted or inferred so that no caller supplies it, is reported as generic by the same check.
+a|
+* <<req-sdk-mode-two-types,Initialization and runtime have distinct types>>
+* <<req-sdk-mode-two-modes,Zero-Copy and Owned transports have two modes>>
+* <<req-sdk-mode-non-generic-types,Zero-Copy init mode type>>
+* <<req-sdk-mode-lending-runtime-non-generic,Zero-Copy runtime mode type>>
+* <<req-sdk-mode-handoff-init-non-generic,Non-generic Owned init mode>>
+* <<req-sdk-mode-handoff-runtime-non-generic,Owned runtime mode type>>
+|===
+
+[[sec-mode-vocabulary]]
+== Shared vocabulary
+
+The definition items below (the keyword-free definition-bearing `req~` items reviewed under <<case-mvr1,MVR1>> and <<case-mvr2,MVR2>>, together with the execution-terms `def~` item) establish the transport, binding, wire, frame, Pluggable-Wire and execution terms shared across these chapters without allocating standalone duties or overriding any requirement's specific actor boundary.
+
+.Core transport, delivery, wire and execution terms
+[cols="2,4,3",options="header"]
+|===
+| Distinction | Meaning | Defining item
+
+| Binding vs middleware vs binding code
+| A binding adapts the Language Library's Zero-Copy or Owned runtime contract to one middleware; binding code is the binding's own code (not the middleware's), and a binding is not part of the Language Library.
+| <<req-sdk-shared-vocabulary,shared transport vocabulary>>
+
+| Zero-Copy vs Owned binding
+| A Zero-Copy binding can give a reader shared memory written by a writer; an Owned binding hands the Language Library a private copy.
+| <<req-sdk-shared-vocabulary,shared transport vocabulary>>
+
+| Push vs pull delivery
+| Push delivers arriving frames via a call made by the binding; pull queues arriving frames under the route's QoS and overflow policy for the Language Library to take.
+| <<req-sdk-shared-vocabulary,shared transport vocabulary>>
+
+| Pulled, retained and borrowed frames
+| A pulled frame is taken by pull; a retained frame is kept by the Language Library until its lease is released (pulled or handed off to keep); a borrowed frame is valid only for the duration of the delivery call.
+| <<req-sdk-shared-vocabulary,shared transport vocabulary>>
+
+| Native vs serialized wire; ordinary vs sequenced
+| A native wire carries a native in-memory representation; a serialized wire encodes and decodes bytes in a stated format. A sequenced wire deliberately changes encoding between encodes; all others are ordinary wires.
+| <<req-sdk-shared-vocabulary,shared transport vocabulary>>
+
+| Pluggable-Wire route & package aggregation
+| A route declared on a two-mode transport whose wire is chosen as a separate part at setup, with single-owner frame storage and decoded values; its form is fixed by its declared wire and binding. Splitting a Language Library across modules or packages does not waive duties allocated to it for operations it offers, without altering omittable-operation availability or per-requirement actor boundaries.
+| <<req-sdk-owned-frame-vocabulary,Pluggable-Wire vocabulary>>
+
+| Static vs dynamic language; abnormal end; teardown; non-releasing holder
+| Distinguishes build-time type-checked toolchains from dynamically typed ones, unwinding/exceptions from process end, language-run value cleanup, and leaked/unended resource owners.
+| <<def-sdk-resources-execution-terms,execution and lifetime terms>>
+|===
+
+[.rule-id]
+~<<req-sdk-shared-vocabulary,[req&#126;sdk-shared-vocabulary&#126;1]>>~
+
+[[req-sdk-shared-vocabulary]]
+[.specitem,oft-sid="req~sdk-shared-vocabulary~1",oft-title="Definition: Shared transport, binding, wire and route vocabulary",oft-needs="uman",oft-tags="FrameLanguageLibrary"]
+--
+*Definition — Shared transport, binding, wire and route vocabulary.*
+These definitions establish the common transport, binding, wire and route vocabulary shared across the Language Library resource, mode and memory-provider requirements (see <<req-sdk-owned-frame-vocabulary,Pluggable-Wire vocabulary>>); they allocate no new duties, preserve every part's separate actor boundary and bind no classic protocol implementation:
+
+* *Binding, middleware and binding code.* A _binding_ is a transport adapter written against the Language Library's Zero-Copy or Owned runtime contract to adapt the Language Library to one _middleware_ (the communication software that the binding adapts the Language Library to). _Binding code_ is the binding's own code; the middleware's code is not binding code. A transport implementation not written against that runtime contract is not a binding, an in-memory test double is a test fixture and not a binding (belonging to the family whose runtime contract it implements), and a binding is not part of the Language Library.
+* *Zero-Copy and Owned.* A _Zero-Copy_ binding is one on which a reader can be given shared memory that a writer wrote; an _Owned_ binding is one that hands the Language Library a private copy. These are the two families of bindings.
+* *Push, pull, received frames and envelopes.* A binding serves each receive route either by _push_ (handing each frame to the Language Library in a call that the binding makes, a _delivery_) or by _pull_ (keeping arriving frames in a queue of its own or of its middleware under the route's QoS, its overflow policy included, for the Language Library to take in a call that the Language Library makes); one binding can serve some routes by push and others by pull. A _pulled_ frame is one that the Language Library took by pull; a _retained_ frame is a received frame that the Language Library keeps after the call that gave it until the frame's lease is released (a pulled frame, or a frame that a delivery passes to the Language Library to keep); a _borrowed_ frame is one that a delivery gives the Language Library to use for the duration of that call only. A frame's _envelope_ is the form in which a binding carries the frame through its middleware—the parts that make up that form, such as a header, the frame's metadata and its payload, their order and where each lies.
+* *Wire and wire kinds.* A _wire_ is the part written against the Language Library's wire interface through which a route writes a payload into the storage that carries its frame and reads a payload that has arrived; a codec not written against that interface is not a wire. A _serialized_ wire encodes a value into the bytes of a format and decodes such bytes into a value; the _native_ wire carries a native representation (the value of a native type as it lies in memory). A _sequenced_ wire deliberately changes its encoding from one encode to the next; every other wire is an _ordinary_ wire.
+* *Route.* A _route_ is a configured message flow declared on a transport with setup-fixed wire, storage, resource, QoS and integrity attributes: a _native_ route is one whose wire carries a native type in place, and a _serialized_ route is one whose wire carries an encoding of the value in one stated format.
+
+*What a transport is.*
+A _transport_ is what the Language Library builds over one binding.
+Routes and roles are declared on it in _initialization mode_, and the handles that carry traffic are activated from it in _runtime mode_.
+A _Zero-Copy transport_ is one whose binding is a Zero-Copy binding, and an _Owned transport_ one whose binding is an Owned binding.
+--
+
+[horizontal]
+Allocated to:: a binding and its middleware, binding code, a wire, a route, a transport and its modes, received frames and their envelopes, as the subjects of the definitions; this item gives no actor a duty
+Verification:: review (<<case-mvr2,MVR2>>)
+
+[.rule-id]
+~<<req-sdk-owned-frame-vocabulary,[req&#126;sdk-owned-frame-vocabulary&#126;1]>>~
+
+[[req-sdk-owned-frame-vocabulary]]
+[.specitem,oft-sid="req~sdk-owned-frame-vocabulary~1",oft-title="Definition: Pluggable-Wire routes, the parts of a Language Library, and shared specification vocabulary",oft-needs="uman",oft-tags="FrameLanguageLibrary,MemoryProvider,SchedulerIntegration"]
+--
+*Definition — Pluggable-Wire routes, Language Library packaging, and shared specification vocabulary.*
+This item establishes vocabulary and packaging definitions only; it allocates no standalone duties, does not make omittable features mandatory, and preserves every requirement's own actor allocation and applicability conditions.
+
+*Pluggable-Wire routes.*
+A Pluggable-Wire route is a route that an application declares on a transport that has an initialization mode and a runtime mode, as <<req-sdk-shared-vocabulary,Shared transport, binding, wire and route vocabulary>> states.
+On such a route, the storage that carries a frame, and each value decoded from a frame, has one owner at a time (xref:../ownership.adoc#req-sdk-owned-frame-one-owner[frame storage has one owner] and xref:../ownership.adoc#req-sdk-owned-frame-one-owner-decoded-value[one owner of a decoded value]).
+The name "Pluggable-Wire" states that the route's wire is a part of its own, chosen at setup.
+It names no release generation, and it does not say that a payload is copied or serialized.
+A route's form is fixed at setup by what the route declares rather than by a name — native or serialized as its wire decides, and Zero-Copy or Owned as its binding decides (<<req-sdk-shared-vocabulary,shared transport, binding, wire and route vocabulary>>) — and each form keeps the guarantees that its own items state.
+
+*Parts and package aggregation.*
+Splitting a Language Library (xref:../../languages.adoc[Language Libraries]) that offers Pluggable-Wire routes across multiple modules, packages or libraries never waives a requirement allocated to the Language Library for an operation or feature that it offers: for package-aggregation purposes, the Language Library is treated as one logical unit across whichever of its modules, packages or libraries implements an offered operation.
+This package-aggregation definition is distinct from both *operation availability* (which operations a library or application chooses to include or omit—for example, an application can omit application-role operations, asynchronous operations or a host-allocator heap memory source while keeping synchronous or polled traffic operations, the two modes and the setup checks) and *actor qualification* (each individual requirement governs only the specific actor and applicability condition it states, leaving separate actors—such as a binding, a wire, a memory provider, a scheduler integration or an adapter shipped by the Language Library or supplied by another party—bound only by the items allocated to them).
+
+*Shared specification vocabulary.*
+These resource chapters define the common terms used across Pluggable-Wire routes and the parts of a Language Library (indexed in xref:README.adoc#sec-words[shared vocabulary index]): a transport, its initialization and runtime modes, a binding and its middleware, a wire, a native or serialized route, Zero-Copy and Owned bindings, and received frames and envelopes are defined in <<req-sdk-shared-vocabulary,shared transport, binding, wire and route vocabulary>> (with distinct mode types in <<req-sdk-mode-two-types,initialization and runtime have distinct types>>); the ownership of frame storage and of decoded values is stated in xref:../ownership.adoc[Ownership of Frame Storage and Decoded Values]; startup memory and regions are defined in xref:startup-memory.adoc#sec-startup-regions[startup placement and regions]; memory providers in xref:memory-providers.adoc#req-sdk-owned-frame-provider-selection[Pluggable-Wire provider selection]; heap classes in xref:heap-classes-and-permits.adoc#req-sdk-heap-declared[route heap class]; declared five-part policies in xref:heap-policies.adoc#sec-policy-evidence-states[policy evidence states and actor index] (which links the wire, binding and provider policy sections); stronger resource guarantees in xref:resource-guarantees.adoc#req-sdk-guarantee-four-kinds[the four stronger resource guarantees]; and a platform backend is a target-platform support component selected under xref:../configurations.adoc#req-sdk-owned-frame-extension-public[public selection].
+These definitions apply to every Language Library, with each Language Library's own parts, modes and handles fulfilling the corresponding roles, and with a heap class, a route's declared policy, a native route and a guarantee that a route requires by name keeping their meaning for every Language Library.
+--
+
+[horizontal]
+Allocated to:: Pluggable-Wire routes, the parts of a Language Library and the shared vocabulary, as the subject of its definitions (definition-bearing `req~` item; states no standalone duty)
+Verification:: review (<<case-mvr1,MVR1>>)
+
+*Rationale.*
+Giving each mode its own type lets the compiler of a statically typed language, or the static type checker of a dynamically typed language, report setup after the transition and traffic before it (<<req-sdk-mode-no-setup-at-runtime,no setup declaration through a transport at runtime>> and its companion items).
+A change after the transition would need the work of initialization to be checked and given storage.
+Traffic before the transition would run before every route is admitted and its storage placed, which is what the transition checks.
+A Language Library, a memory provider, a scheduler integration and an adapter can be built and released apart, by different parties, and applications combine them in many ways.
+The neutral specification chapters own the shared vocabulary—such as transport, binding, wire, region, heap class, declared policy, native route and named guarantee—so every Language Library uses one consistent set of terms with its own parts, modes and handles fulfilling those roles.
+Keeping heap classes, declared policies, native routes and guarantees required by name anchored to the same neutral setup definitions ensures those terms keep one consistent meaning across every Language Library.
+
+[.rule-id]
+~<<def-sdk-resources-execution-terms,[def&#126;sdk-resources-execution-terms&#126;1]>>~
+
+[[def-sdk-resources-execution-terms]]
+[.specitem,oft-sid="def~sdk-resources-execution-terms~1",oft-title="Definitions of statically and dynamically typed languages, abnormal termination, teardown code and non-releasing holders",oft-tags="FrameLanguageLibrary"]
+--
+These definitions apply across the resource, mode, startup-memory, heap-class and memory-provider chapters.
+
+* [[term-statically-and-dynamically-typed-language]]*Statically typed language* and *dynamically typed language*: a _statically typed language_ is one whose standard toolchain checks the types of a program before the program runs and stops the build on a type error. Every other language is a _dynamically typed language_.
+* [[term-abnormal-termination]]*Abnormal termination*: an operation _terminates abnormally_ when it leaves other than by returning to its caller and without ending the process, for example by unwinding or by an exception that propagates out of it; ending the process, by abort or otherwise, is a _process end_ and is stated separately.
+* [[term-teardown-code]]*Teardown code*: code that the language runs when a value ends, whether the value is destroyed, dropped, closed, disposed of or finalized.
+* [[term-holder-that-never-releases]]*A holder that never releases*: an owner of a block or another resource that is never ended, so that the release that ending it would perform never runs (for example, because the owner is leaked or deliberately never destroyed); it still holds what it owned.
+--
+
+[NOTE]
+====
+Pluggable-Wire routes share one ownership rule—one owner at a time for frame storage and decoded values—whether they are native or serialized, and they are named for their wire, the part that decides that form.
+====
+
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-mvr1]]MVR1
+| review
+a|
+* *Artifact:* The Language Library's Pluggable-Wire route API definitions, type signatures and documentation cross-checked against the Shared vocabulary section.
+* *Accept when:* Every Pluggable-Wire route API is defined exclusively on transports exposing both an initialization mode and a runtime mode, and uses the term Pluggable-Wire for a route whose wire is a setup-chosen part, independently of any release generation (an API that also carries a version or release name is not rejected for that reason; the check fails only where the term is used to denote a release generation rather than the setup-chosen wire).
+* *One-owner check:* The assignment of every frame-carrying storage region and every decoded value to one owner at a time is checked against the cited ownership items (xref:../ownership.adoc#req-sdk-owned-frame-one-owner[frame storage has one owner] and xref:../ownership.adoc#req-sdk-owned-frame-one-owner-decoded-value[one owner of a decoded value]), which carry that duty; this definition item adds none.
+a|
+* <<req-sdk-owned-frame-vocabulary,Pluggable-Wire vocabulary>>
+
+| [[case-mvr2]]MVR2
+| review
+a|
+* *Artifact:* Each Language Library statement and allocation that names a transport, a Zero-Copy or Owned transport, a binding, a wire, a route, push or pull delivery, frame retention or an envelope.
+* *Accept when:* Every use matches the shared vocabulary and transport clauses consistently.
+a|
+* <<req-sdk-shared-vocabulary,Shared transport, binding, wire and route vocabulary>>
+|===
+
+[[sec-mode-runtime-setup]]
+== Transport types and setup in runtime mode
+
+Transports built directly in code and transports built from deployment data share the same static types so they can be held in one homogeneous collection.
+Once a transport enters runtime mode, it runs only what setup admitted and placed: neither the runtime-mode transport nor any handle activated from it offers or allows declaring, preparing or changing any setup-fixed route attribute.
+Statically typed languages reject setup calls on runtime-mode transports and activated handles at compile time (and languages with compile-time move consumption also reject reuse of the moved initialization variable itself at compile time).
+In every language and API where a stale initialization-mode alias or separately derived or cloned handle can survive transition—every dynamically typed language, every reference-aliasing statically typed language, and any move-consuming statically typed API permitting a surviving alias or derived handle—the Language Library refuses every stale setup call immediately at call time with a named error and zero state change (with dynamically typed languages also shipping static type-checker declarations for runtime-mode misuse).
+
+[.rule-id]
+~<<req-sdk-mode-same-types,[req&#126;sdk-mode-same-types&#126;1]>>~
+
+[[req-sdk-mode-same-types]]
+[.specitem,oft-sid="req~sdk-mode-same-types~1",oft-title="Both construction paths use the same transport types",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* give a transport built directly in code and one built from deployment data the same types, so that transports chosen at run time can sit in one list.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mrs1,MRS1>>)
+
+[.rule-id]
+~<<req-sdk-mode-no-setup-at-runtime,[req&#126;sdk-mode-no-setup-at-runtime&#126;1]>>~
+
+[[req-sdk-mode-no-setup-at-runtime]]
+[.specitem,oft-sid="req~sdk-mode-no-setup-at-runtime~1",oft-title="Declaring setup through a transport is impossible in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a transport is in runtime mode, the Language Library *MUST NOT* make it possible to declare a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute, through the transport.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mrs4,MRS4>>)
+
+[.rule-id]
+~<<req-sdk-mode-no-prepare-at-runtime,[req&#126;sdk-mode-no-prepare-at-runtime&#126;1]>>~
+
+[[req-sdk-mode-no-prepare-at-runtime]]
+[.specitem,oft-sid="req~sdk-mode-no-prepare-at-runtime~1",oft-title="Preparing setup through a transport is impossible in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a transport is in runtime mode, the Language Library *MUST NOT* make it possible to prepare a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute, through the transport.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mrs4,MRS4>>)
+
+[.rule-id]
+~<<req-sdk-mode-no-change-at-runtime,[req&#126;sdk-mode-no-change-at-runtime&#126;1]>>~
+
+[[req-sdk-mode-no-change-at-runtime]]
+[.specitem,oft-sid="req~sdk-mode-no-change-at-runtime~1",oft-title="Changing setup through a transport is impossible in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a transport is in runtime mode, the Language Library *MUST NOT* make it possible to change a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute, through the transport.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mrs4,MRS4>>)
+
+[.rule-id]
+~<<req-sdk-mode-no-setup-at-runtime-via-activated-handle,[req&#126;sdk-mode-no-setup-at-runtime-via-activated-handle&#126;1]>>~
+
+[[req-sdk-mode-no-setup-at-runtime-via-activated-handle]]
+[.specitem,oft-sid="req~sdk-mode-no-setup-at-runtime-via-activated-handle~1",oft-title="Declaring setup through a handle activated from a transport is impossible in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a transport is in runtime mode, the Language Library *MUST NOT* make it possible to declare a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute, through any handle activated from the transport.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mrs4,MRS4>>)
+
+[.rule-id]
+~<<req-sdk-mode-no-prepare-at-runtime-via-activated-handle,[req&#126;sdk-mode-no-prepare-at-runtime-via-activated-handle&#126;1]>>~
+
+[[req-sdk-mode-no-prepare-at-runtime-via-activated-handle]]
+[.specitem,oft-sid="req~sdk-mode-no-prepare-at-runtime-via-activated-handle~1",oft-title="Preparing setup through a handle activated from a transport is impossible in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a transport is in runtime mode, the Language Library *MUST NOT* make it possible to prepare a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute, through any handle activated from the transport.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mrs4,MRS4>>)
+
+[.rule-id]
+~<<req-sdk-mode-no-change-at-runtime-via-activated-handle,[req&#126;sdk-mode-no-change-at-runtime-via-activated-handle&#126;1]>>~
+
+[[req-sdk-mode-no-change-at-runtime-via-activated-handle]]
+[.specitem,oft-sid="req~sdk-mode-no-change-at-runtime-via-activated-handle~1",oft-title="Changing setup through a handle activated from a transport is impossible in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a transport is in runtime mode, the Language Library *MUST NOT* make it possible to change a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute, through any handle activated from the transport.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mrs4,MRS4>>)
+
+[.rule-id]
+~<<req-sdk-mode-no-setup-api,[req&#126;sdk-mode-no-setup-api&#126;1]>>~
+
+[[req-sdk-mode-no-setup-api]]
+[.specitem,oft-sid="req~sdk-mode-no-setup-api~1",oft-title="No setup API through a transport in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a transport is in runtime mode, the Language Library *MUST NOT* offer in its API an operation to declare, prepare or change a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute through that transport.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mrs4,MRS4>>)
+
+[.rule-id]
+~<<req-sdk-mode-no-setup-api-via-activated-handle,[req&#126;sdk-mode-no-setup-api-via-activated-handle&#126;1]>>~
+
+[[req-sdk-mode-no-setup-api-via-activated-handle]]
+[.specitem,oft-sid="req~sdk-mode-no-setup-api-via-activated-handle~1",oft-title="No setup API through a handle activated from a transport in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once a transport is in runtime mode, the Language Library *MUST NOT* offer in its API an operation to declare, prepare or change a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute through any handle activated from that transport.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mrs4,MRS4>>)
+
+[.rule-id]
+~<<req-sdk-mode-setup-api-no-compile,[req&#126;sdk-mode-setup-api-no-compile&#126;1]>>~
+
+[[req-sdk-mode-setup-api-no-compile]]
+[.specitem,oft-sid="req~sdk-mode-setup-api-no-compile~1",oft-title="In a statically typed language, a use of a setup operation through a transport in runtime mode does not compile",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+In a statically typed language, once a transport is in runtime mode, for an operation to declare, prepare or change a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute through that transport or through any handle activated from it, the Language Library *MUST NOT* let a use of such an operation compile.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail (<<case-mrs2,MRS2>>)
+
+*Rationale.*
+A statically typed language can reject this misuse before the program runs, so every Language Library in such a language rejects it there and no runtime check replaces that rejection.
+
+[.rule-id]
+~<<req-sdk-mode-setup-api-type-checked,[req&#126;sdk-mode-setup-api-type-checked&#126;1]>>~
+
+[[req-sdk-mode-setup-api-type-checked]]
+[.specitem,oft-sid="req~sdk-mode-setup-api-type-checked~1",oft-title="In a dynamically typed language, the type checker reports a setup operation through a transport in runtime mode",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+In a dynamically typed language, the Language Library *MUST* ship type declarations under which the static type checker that the Language Library's documentation names for that language reports as an error each use of an operation to declare, prepare or change a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute through a transport in runtime mode or through any handle activated from it.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mrs5,MRS5>>)
+
+*Rationale.*
+A dynamically typed language has no required build-time type error that stops the build for this misuse, so the Language Library ships type declarations enabling the named static type checker to report the misuse before the program runs.
+
+[.rule-id]
+~<<req-sdk-mode-stale-init-setup-refused,[req&#126;sdk-mode-stale-init-setup-refused&#126;1]>>~
+
+[[req-sdk-mode-stale-init-setup-refused]]
+[.specitem,oft-sid="req~sdk-mode-stale-init-setup-refused~1",oft-title="A setup operation through a surviving stale initialization-mode alias is refused at the call",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+In any language where caller code can retain an alias to an initialization-mode value after its transport has made the transition to runtime mode (every dynamically typed language, every reference-aliasing statically typed language, and any move-consuming statically typed language whose API permits a surviving alias or separately derived or cloned handle), where caller code calls an operation to declare, prepare or change a route, role, wire, QoS setting, peer list, capacity or any other setup-fixed route attribute through that stale initialization-mode alias, the Language Library *MUST* refuse that call when it is made.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test, review (<<case-mrs3,MRS3>>)
+
+*Rationale.*
+In dynamically typed languages—and in statically typed languages with ordinary reference aliasing or APIs exposing separately derived or cloned handles—distinct mode types alone do not invalidate an alias saved before the transition, so the stale call cannot be ruled out by the type checker alone and is refused at the call with no state change.
+Compile-time move consumption prevents reuse of the moved value itself only; the runtime refusal branch is excluded solely where review proves no usable alias or handle can survive transition.
+
+[.rule-id]
+~<<req-sdk-mode-stale-init-setup-refusal-named,[req&#126;sdk-mode-stale-init-setup-refusal-named&#126;1]>>~
+
+[[req-sdk-mode-stale-init-setup-refusal-named]]
+[.specitem,oft-sid="req~sdk-mode-stale-init-setup-refusal-named~1",oft-title="A refused setup operation through a stale initialization-mode value reports a named error",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Where the Language Library refuses a call under <<req-sdk-mode-stale-init-setup-refused,refuse setup through a surviving initialization alias>>, it *MUST* report the refusal to the caller as a named error.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test, review (<<case-mrs3,MRS3>>)
+
+[.rule-id]
+~<<req-sdk-mode-stale-init-setup-refusal-no-change,[req&#126;sdk-mode-stale-init-setup-refusal-no-change&#126;1]>>~
+
+[[req-sdk-mode-stale-init-setup-refusal-no-change]]
+[.specitem,oft-sid="req~sdk-mode-stale-init-setup-refusal-no-change~1",oft-title="A refused setup operation through a stale initialization-mode value changes nothing",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Where the Language Library refuses a call under <<req-sdk-mode-stale-init-setup-refused,refuse setup through a surviving initialization alias>>, it *MUST NOT* change any transport, route, role, handle or resource state in handling that call.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test, review (<<case-mrs3,MRS3>>)
+
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-mrs1]]MRS1
+| test
+a|
+* *Setup and stimulus:* For one transport family (Zero-Copy or Owned), build one initialization-mode transport directly in code and one from deployment data with the same parameters, and check that the two initialization-mode values have the same type. Transition both to runtime mode, store the two runtime-mode transports in one homogeneous list, activate a setup against each list element, and send through each resulting traffic handle (an initialization-mode value offers no send under <<req-sdk-mode-no-traffic-before-runtime,no init traffic operations>>, and traffic handles come only from activation under <<req-sdk-mode-traffic-by-activation,activation-only traffic handles>>).
+* *Expected observation:* Like values of the same family and mode have the same static type on both construction paths, the two runtime-mode transports sit in one list without conversion, and the send through each activated handle completes through its transport.
+a|
+* <<req-sdk-mode-same-types,Same transport types>>
+
+| [[case-mrs2]]MRS2
+| compile-fail
+a|
+* *Fixtures:* Compile-fail fixtures, one per setup operation (declare, prepare and change route, role, wire, QoS setting, peer list and capacity) and per receiver (a runtime-mode transport, and a handle activated from it); each fixture contains exactly one invalid expression, and is otherwise well typed.
+* *Controls:* For each fixture, a well-typed control that makes the same setup call on an initialization-mode transport compiles cleanly.
+* *Expected observation:* Every control compiles, and every fixture fails to compile with a diagnostic located at its one invalid expression that reports the setup operation as unavailable on that receiver; a failure at any other location, or for another reason, does not count.
+a|
+* <<req-sdk-mode-setup-api-no-compile,Static language rejects setup on runtime transport>>
+
+| [[case-mrs3]]MRS3
+| compile-fail, test, review
+a|
+* *test* (whenever any usable alias can survive transition, including dynamically typed languages, reference-aliasing statically typed languages, and any move-consuming API that permits a saved alias or separately derived or cloned handle to the same setup)
+** Save an alias to an initialization-mode value (`saved = init`, or a handle saved independently of the moved variable), transition `init` to runtime mode (`runtime = transition(init)`), snapshot transport, route, role, handle and resource state after the successful transition, then invoke each setup operation on the surviving alias; expect every runtime setup call through that alias to be refused immediately with a named error and to leave the post-call state snapshot identical to the pre-call baseline.
+* *compile-fail* (move-consuming statically typed languages where the review below excludes all surviving aliases)
+** Do not create `saved = init` before `transition(init)` (which would move `init` before the transition call and fail for the wrong reason). Instead, run two fixtures: (1) a *positive compile-pass control* executing `runtime = transition(init)` alone to verify that transition compiles cleanly and consumes `init`, and (2) a *compile-fail fixture* executing the same compiling `runtime = transition(init)` followed by a subsequent setup call on the moved `init` value; expect the control to compile cleanly and the follow-on setup fixture to fail to compile specifically with a moved-value / use-after-move diagnostic on the post-transition setup call (demonstrating that the moved variable cannot be reused).
+* *review* (required before taking the move-only branch)
+** Artifact: initialization-mode type definitions, constructors, clone/copy/handle-derivation APIs and transition signature. Accept when construction or type-system evidence excludes all surviving aliases (including handles saved independently of the moved variable) after `transition(init)`.
+a|
+* <<req-sdk-mode-stale-init-setup-refused,Refuse setup through a surviving initialization alias>>
+* <<req-sdk-mode-stale-init-setup-refusal-named,Refused stale-setup call returns named error>>
+* <<req-sdk-mode-stale-init-setup-refusal-no-change,Refused stale-setup call changes nothing>>
+
+| [[case-mrs4]]MRS4
+| compile-fail, test
+a|
+* *compile-fail* (statically typed language)
+** Attempt declare, prepare, change and setup-API calls through a runtime-mode transport and through an activated handle; expect every fixture to fail to compile.
+* *test* (dynamically typed language)
+** Inspect and invoke the runtime-mode transport and activated-handle APIs for declare, prepare and change operations; expect no such API to be offered or executable.
+a|
+* <<req-sdk-mode-no-setup-at-runtime,No setup declaration through a transport at runtime>>
+* <<req-sdk-mode-no-prepare-at-runtime,No setup preparation through a transport at runtime>>
+* <<req-sdk-mode-no-change-at-runtime,No setup change through a transport at runtime>>
+* <<req-sdk-mode-no-setup-at-runtime-via-activated-handle,No handle setup at runtime>>
+* <<req-sdk-mode-no-prepare-at-runtime-via-activated-handle,No handle prepare at runtime>>
+* <<req-sdk-mode-no-change-at-runtime-via-activated-handle,No handle change at runtime>>
+* <<req-sdk-mode-no-setup-api,No setup API on runtime-mode transport>>
+* <<req-sdk-mode-no-setup-api-via-activated-handle,No setup API on activated traffic handle>>
+
+| [[case-mrs5]]MRS5
+| test
+a|
+* *Stimulus:* Run the named static type checker for a dynamically typed language over caller code containing each setup operation invoked through a runtime-mode transport and through a handle activated from it.
+* *Expected observation:* Every use is reported as an error.
+a|
+* <<req-sdk-mode-setup-api-type-checked,Dynamic type checker flags setup on runtime transport>>
+|===
+
+[[sec-mode-traffic-activation]]
+== Traffic only after activation
+
+Initialization-mode values provide no traffic operations (send, receive, publish, notify, invoke, respond, wait or forward), and traffic-carrying handles come only from activating a setup against a transport in runtime mode.
+Because traffic handles come only from activation against a runtime-mode transport, no message flows on a route before the transition checks have admitted it.
+
+[.rule-id]
+~<<req-sdk-mode-no-traffic-before-runtime,[req&#126;sdk-mode-no-traffic-before-runtime&#126;1]>>~
+
+[[req-sdk-mode-no-traffic-before-runtime]]
+[.specitem,oft-sid="req~sdk-mode-no-traffic-before-runtime~1",oft-title="Initialization values offer no traffic operations",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST NOT* provide a send, receive, publish, notify, invoke, respond, wait or forward operation on an initialization-mode value.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mta3,MTA3>>)
+
+[.rule-id]
+~<<req-sdk-mode-init-traffic-no-compile,[req&#126;sdk-mode-init-traffic-no-compile&#126;1]>>~
+
+[[req-sdk-mode-init-traffic-no-compile]]
+[.specitem,oft-sid="req~sdk-mode-init-traffic-no-compile~1",oft-title="In a statically typed language, a traffic operation used on an initialization-mode value does not compile",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+In a statically typed language, where code uses a send, receive, publish, notify, invoke, respond, wait or forward operation on an initialization-mode value, the Language Library *MUST NOT* let that misuse compile.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail (<<case-mta1,MTA1>>)
+
+[.rule-id]
+~<<req-sdk-mode-init-traffic-type-checked,[req&#126;sdk-mode-init-traffic-type-checked&#126;1]>>~
+
+[[req-sdk-mode-init-traffic-type-checked]]
+[.specitem,oft-sid="req~sdk-mode-init-traffic-type-checked~1",oft-title="In a dynamically typed language, the type checker reports a traffic operation used on an initialization-mode value",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+In a dynamically typed language, the Language Library *MUST* ship type declarations under which the static type checker that the Language Library's documentation names for that language reports as an error each use in caller code of a send, receive, publish, notify, invoke, respond, wait or forward operation on an initialization-mode value.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mta4,MTA4>>)
+
+[.rule-id]
+~<<req-sdk-mode-traffic-by-activation,[req&#126;sdk-mode-traffic-by-activation&#126;1]>>~
+
+[[req-sdk-mode-traffic-by-activation]]
+[.specitem,oft-sid="req~sdk-mode-traffic-by-activation~1",oft-title="Traffic handles are obtained only by activation",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* make a handle that can carry traffic obtainable only by activating its setup against a transport in runtime mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail, test (<<case-mta3,MTA3>>)
+
+[.rule-id]
+~<<req-sdk-mode-traffic-handle-no-compile,[req&#126;sdk-mode-traffic-handle-no-compile&#126;1]>>~
+
+[[req-sdk-mode-traffic-handle-no-compile]]
+[.specitem,oft-sid="req~sdk-mode-traffic-handle-no-compile~1",oft-title="In a statically typed language, code that attempts to obtain a traffic handle other than by activation does not compile",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+In a statically typed language, the Language Library *MUST NOT* let code compile that attempts to obtain a handle that can carry traffic other than by activating its setup against a transport in runtime mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: compile-fail (<<case-mta1,MTA1>>)
+
+[.rule-id]
+~<<req-sdk-mode-traffic-handle-type-checked,[req&#126;sdk-mode-traffic-handle-type-checked&#126;1]>>~
+
+[[req-sdk-mode-traffic-handle-type-checked]]
+[.specitem,oft-sid="req~sdk-mode-traffic-handle-type-checked~1",oft-title="In a dynamically typed language, the type checker reports an attempt to obtain a traffic handle other than by activation",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+In a dynamically typed language, the Language Library *MUST* ship type declarations under which the static type checker that the Language Library's documentation names for that language reports as an error each attempt in caller code to obtain a handle that can carry traffic other than by activating its setup against a transport in runtime mode.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mta4,MTA4>>)
+
+[.rule-id]
+~<<req-sdk-mode-forged-traffic-handle-refused,[req&#126;sdk-mode-forged-traffic-handle-refused&#126;1]>>~
+
+[[req-sdk-mode-forged-traffic-handle-refused]]
+[.specitem,oft-sid="req~sdk-mode-forged-traffic-handle-refused~1",oft-title="In a dynamically typed language, constructing a traffic handle other than by activation is refused at the call",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+In a dynamically typed language, where caller code calls a constructor or factory of a handle type that can carry traffic other than through the activation of its setup against a transport in runtime mode, the Language Library *MUST* refuse that call when it is made.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mta2,MTA2>>)
+
+*Rationale.*
+A dynamically typed language cannot keep caller code from naming a handle type, so a handle made other than by activation is refused when caller code tries to make it.
+
+[.rule-id]
+~<<req-sdk-mode-forged-traffic-handle-refusal-named,[req&#126;sdk-mode-forged-traffic-handle-refusal-named&#126;1]>>~
+
+[[req-sdk-mode-forged-traffic-handle-refusal-named]]
+[.specitem,oft-sid="req~sdk-mode-forged-traffic-handle-refusal-named~1",oft-title="A refused construction of a traffic handle other than by activation reports a named error",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Where the Language Library refuses a call under <<req-sdk-mode-forged-traffic-handle-refused,dynamic language refuses forged traffic handle construction>>, it *MUST* report the refusal to the caller as a named error.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mta2,MTA2>>)
+
+[.rule-id]
+~<<req-sdk-mode-forged-traffic-handle-refusal-no-change,[req&#126;sdk-mode-forged-traffic-handle-refusal-no-change&#126;1]>>~
+
+[[req-sdk-mode-forged-traffic-handle-refusal-no-change]]
+[.specitem,oft-sid="req~sdk-mode-forged-traffic-handle-refusal-no-change~1",oft-title="A refused construction of a traffic handle other than by activation changes nothing",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Where the Language Library refuses a call under <<req-sdk-mode-forged-traffic-handle-refused,dynamic language refuses forged traffic handle construction>>, it *MUST NOT* change any transport, route, role, handle or resource state in handling that call.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test (<<case-mta2,MTA2>>)
+
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-mta1]]MTA1
+| compile-fail
+a|
+* *Fixtures:* Compile-fail fixtures, each containing exactly one invalid expression and otherwise well typed: one per traffic operation (send, receive, publish, notify, invoke, respond, wait and forward) called on an initialization-mode value, and one constructing a traffic-carrying handle without activating its setup against a runtime-mode transport.
+* *Controls:* For each fixture, a well-typed control compiles cleanly: the same traffic operation through a handle activated against a runtime-mode transport, and a handle obtained by activating its setup.
+* *Expected observation:* Every control compiles, and every fixture fails to compile with a diagnostic located at its one invalid expression that reports the operation or construction as unavailable; a failure at any other location, or for another reason, does not count.
+a|
+* <<req-sdk-mode-init-traffic-no-compile,Static language rejects traffic on initialization value>>
+* <<req-sdk-mode-traffic-handle-no-compile,Static language rejects unactivated traffic handle construction>>
+
+| [[case-mta2]]MTA2
+| test
+a|
+* *Setup and stimulus:* In a dynamically typed language, using a transport binding (or in-memory test double fixture) under the Language Library, snapshot transport, route, role, handle and resource state, then call each constructor or factory of a traffic-carrying handle type that caller code can invoke directly, including any callable non-public entry point, bypassing activation.
+* *Expected observation:* Every call is refused immediately with a named error, and the post-call state snapshot is identical to the pre-call baseline.
+a|
+* <<req-sdk-mode-forged-traffic-handle-refused,Dynamic language refuses forged traffic handle construction>>
+* <<req-sdk-mode-forged-traffic-handle-refusal-named,Refused forged traffic handle returns named error>>
+* <<req-sdk-mode-forged-traffic-handle-refusal-no-change,Refused forged traffic handle changes nothing>>
+
+| [[case-mta3]]MTA3
+| compile-fail, test
+a|
+* *compile-fail* (statically typed language)
+** Attempt traffic operations on an initialization-mode value and obtaining traffic handles outside activation; expect every fixture to fail to compile.
+* *test* (dynamically typed language)
+** Inspect and invoke initialization-mode values for traffic operations and attempt to obtain traffic handles outside activation; expect no traffic operations to exist on initialization values and handles to be obtainable only through activation.
+a|
+* <<req-sdk-mode-no-traffic-before-runtime,Initialization values offer no traffic operations>>
+* <<req-sdk-mode-traffic-by-activation,Traffic handles are obtained only by activation>>
+
+| [[case-mta4]]MTA4
+| test
+a|
+* *Stimulus:* Run the named static type checker for a dynamically typed language over caller code calling traffic operations on an initialization-mode value or attempting to obtain a traffic handle outside activation.
+* *Expected observation:* Every attempt is reported as an error.
+a|
+* <<req-sdk-mode-init-traffic-type-checked,Dynamic type checker flags traffic on init value>>
+* <<req-sdk-mode-traffic-handle-type-checked,Dynamic type checker flags unactivated traffic handle>>
+|===

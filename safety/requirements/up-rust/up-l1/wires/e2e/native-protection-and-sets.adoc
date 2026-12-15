@@ -1,0 +1,1002 @@
+= Native protection composition, strict older-incarnation refusal, and shared scopes
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+When the E2E wire wraps the native wire, the composition keeps zero-copy, in-place native semantics while adding E2E header and CRC protection over only the non-CRC header fields and the inner type's trusted meaningful spans.
+This chapter specifies the protected-native layout, alignment, shape-selector, CRC-exclusion, and in-place view rules, defines the strict older-incarnation refusal rule for ASIL RPC request routes in Enforce or Locked strict mode, and hosts shared E2E requirement scopes.
+
+Part of xref:README.adoc[E2E wire safety requirements].
+
+== End-to-end protection wire
+
+[[sec-e2e-native-protection-composition]]
+=== Native protection composition: layout, shape selector, in-place view and CRC
+
+On a protected-native route, each frame carries a single private-use payload encoding identifier for the composition (never a second identifier for the inner value) and uses the unchanged 32- or 48-byte E2E header formats.
+Setup enforces alignment `A` and verified meaningful-span coverage, the element initializes any inner alignment gap `H..I` before sending, a documented shape selector branches between Value and header-only frames, the CRC excludes padding and alignment gaps, and receivers obtain a checked read-only view in place with zero encoding, decoding, or copying.
+
+A protected-native frame is best read as three layers: the E2E header, an optional gap up to the value's alignment, and the value itself, laid out in the very storage that the binding lends.
+Two questions recur on this page, and each has one answer:
+
+* *Who initializes a byte?* Whoever owns it when it is sent. The element initializes the gap and every byte of its writable grant; the binding initializes its complement, including bytes that the element physically surrendered. The frame's logical length P moves no byte from one owner to the other.
+* *What does the shape selector decide?* Only a branch: which pre-CRC checks the element runs, and which CRC input and candidate rows the E2E wire uses. A frame has a verified shape only once the E2E wire's full row check passes.
+
+*Layout symbols:* `H` is the E2E header length (`32` bytes on topics, `48` bytes on RPC requests and responses); `A` is the inner native type's alignment (also the route's declared payload alignment); `N` is the inner native type's size; `I` is `H` rounded up to a multiple of `A` (producing an inner alignment gap `[H, I)` whenever `A` does not divide `H`); `E = I + N` is the Value frame's outer extent; and `P` is the payload length declared in the frame's physical header (see <<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>).
+For example, a zero-sized response type with `(H, A, N) = (48, 64, 0)` has `I = 64` and `E = 64` (a Value response occupies `64` bytes with initialized gap `[48, 64)`, while a Control or Failed response occupies `H = 48` bytes), whereas `(H, A, N) = (48, 1, 0)` has `I = E = H = 48` so the `(result, status)` header fields disambiguate Value from Control/Failed.
+
+[NOTE]
+====
+*Worked example: two header-only RPC sends from 64 bytes of storage.*
+Take a header-only RPC response (`Control` or `Failed`), `(H, A, N) = (48, 1, 0)`, so `P = H = 48`, sent on a binding whose underlying transmit slot holds 64 bytes.
+
+* On a binding with fixed 64-byte slots where shortening to 48 is unavailable, the element requests a fresh transmit slot of 48 bytes (<<protected-native-responses.adoc#req-ssr-e2e-header-only-fresh-loan,Zero-Copy requests fresh H-byte slots when unshortenable>>), receives the fixed 64-byte grant, and records `P = 48`. Bytes `[48,64)` remain retained in the element's writable grant, so the element initializes them before the send; recording `P` surrendered nothing.
+* On a binding whose held 64-byte slot the element shortens to 48 bytes before sending, bytes `[48,64)` are physically surrendered from the element's grant into the binding's complement, and the binding zeroes every surrendered byte before sending (<<protected-native-responses.adoc#req-ssr-e2e-header-only-surrendered-zeroed,Shortened header-only slots zero surrendered bytes before send>>).
+
+In neither case do bytes `[48,64)` enter the CRC: a header-only frame's CRC input is the method-header prefix `[0,40)`.
+====
+
+*The element's native steps before branch selection,* in their numbered order (xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-checks-ordered[native composition checks run in numbered order]):
+
+. Composition check 1 establishes stable, legal access to the outer extent (xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-stable-access[stable access], xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-legal-access[legal access]).
+. Composition check 2 checks the outer extent against the route's admitted set (xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-outer-extent[outer extent checked against route's admitted set]): topic and request routes admit only `P = E`, while response routes admit `P = E` or `P = H`. Any other `P` is refused as `native shape`, and no later check runs.
+. Only then does composition check 3, the shape selector, choose the branch (xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-shape-selector[shape selector]).
+
+.Native protection composition mechanics and decision rules
+[cols="2,4,3",options="header"]
+|===
+| Mechanism | Required behavior | Governing rules
+
+| Composition identity, headers, and alignment
+| Carries one private-use encoding ID with no second inner ID, uses unchanged 32/48-byte headers whose length field equals the outer extent, refuses mismatched route payload alignment by name at setup, and initializes any inner alignment gap `[H, I)` before sending.
+| <<req-ssr-e2e-native-identifier,Composition encoding ID>>; <<req-ssr-e2e-native-no-second-identifier,no second ID>>; <<req-ssr-e2e-native-identifier-private-use,private-use ID>>; <<req-ssr-e2e-native-header,unchanged headers>>; <<req-ssr-e2e-native-length-field,outer extent in length>>; <<req-ssr-e2e-native-outer-extent-sent,outer extent sent>>; <<req-ssr-e2e-native-alignment-refused,alignment mismatch refused>>; <<req-ssr-e2e-native-alignment-refusal-names-route,refusal names route>>; <<req-ssr-e2e-native-gap-initialized,gap initialized>>
+
+| Shape selector — topic and request routes
+| Admits only `P = E` at the extent gate and selects only the value branch, without reading result or status even where `P = E = H` (a zero-sized topic value has no such fields; a request with invalid method fields still takes the value branch and is then refused as corrupt).
+| <<req-ssr-e2e-native-shape-selector,Value branch>>; <<req-ssr-e2e-native-shape-selector-topic-request-value,topic/request value only>>; <<req-ssr-e2e-native-shape-selector-documented,documented inputs>>; <<req-ssr-e2e-native-shape-selector-no-other-inputs,no other inputs>>
+
+| Shape selector — response routes
+| Admits `P` in `{E, H}`: selects the value branch when `P = E != H`, the header-only branch when `P = H != E`, and when `P = E = H` dispatches strictly on `(result, status)` (value branch for a Value pair; header-only for every other pair)—depending solely on `P`, those header fields when `P = E = H`, and constants `(E, H, N, A)`.
+| <<req-ssr-e2e-native-shape-selector,Value branch>>; <<req-ssr-e2e-native-shape-selector-header-only,header-only branch>>; <<req-ssr-e2e-native-shape-selector-equal-value,equal-extent Value>>; <<req-ssr-e2e-native-shape-selector-equal-header-only,equal-extent non-Value>>; <<req-ssr-e2e-native-shape-selector-documented,documented inputs>>; <<req-ssr-e2e-native-shape-selector-no-other-inputs,no other inputs>>
+
+| Meaningful-span CRC and setup coverage gate
+| Hashes non-CRC header fields before trusted meaningful spans, excluding native padding, alignment gaps, safe callbacks, and frame-carried span lists; types lacking established coverage fail protected-native setup (naming route and type) while remaining admissible as ordinary native types.
+| <<req-ssr-e2e-native-crc-coverage,Header and span CRC>>; <<req-ssr-e2e-native-crc-covers-meaningful-spans,meaningful spans>>; <<req-ssr-e2e-native-crc-header-before-spans,header before spans>>; <<req-ssr-e2e-native-crc-excludes-padding,padding excluded>>; <<req-ssr-e2e-native-crc-excludes-gap,gap excluded>>; <<req-ssr-e2e-native-crc-no-safe-callback,no safe callbacks>>; <<req-ssr-e2e-native-crc-no-frame-span-list,no frame span lists>>; <<req-ssr-e2e-native-coverage-refused,unestablished coverage refused>>; <<req-ssr-e2e-native-coverage-refusal-names-route,names route>>; <<req-ssr-e2e-native-coverage-refusal-names-type,names type>>; <<req-ssr-e2e-native-coverage-refused-stays-native,stays native elsewhere>>
+
+| In-place initialization and checked read-only view
+| Initializes the native value at most once directly in final storage at offset `I`; receiver exposes only a checked, read-only view bound to retained frame ownership with zero encoding, zero decoding, and zero value copies.
+| <<req-ssr-e2e-native-in-place,In-place view>>; <<req-ssr-e2e-native-init-at-most-once,init at most once>>; <<req-ssr-e2e-native-init-final-storage,init at offset I>>; <<req-ssr-e2e-native-checked-view,checked view>>; <<req-ssr-e2e-native-view-read-only,read-only view>>; <<req-ssr-e2e-native-view-retained-ownership,retained ownership>>; <<req-ssr-e2e-native-no-encoding,no encoding>>; <<req-ssr-e2e-native-no-decoding,no decoding>>; <<req-ssr-e2e-native-no-copy,no copy>>
+|===
+
+[.rule-id]
+~<<req-ssr-e2e-native-identifier,[req&#126;ssr-e2e-native-identifier&#126;1]>>~
+
+[[req-ssr-e2e-native-identifier]]
+[.specitem,oft-sid="req~ssr-e2e-native-identifier~1",oft-title="Under the native protection composition, each frame carries the composition's own payload encoding identifier",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition — Identity.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* make the composition's frames carry the composition's own payload encoding identifier, which is the E2E wire's encoding on that route.
+
+The route stays a native route: its native agreement names that identifier, the inner value has no second identifier on the wire (<<req-ssr-e2e-native-no-second-identifier,protected-native inner values carry no second wire identifier>>), and the value's type, complete layout and ABI are agreed and compared as on any native route:
+
+* All requirements in xref:../../../../../../up-l1/wires/native/layout-and-abi.adoc[native layout and ABI agreement] except xref:../../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-agreement-abi-matched[Reader view only after matching ABI], xref:../../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-checks-own[Library makes each agreement check itself], xref:../../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-agreement-fixed[A native route's agreement is fixed at setup] through xref:../../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-unagreed-type-named[Unagreed type refusal names the type], xref:../../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-unestablished-frame-counted[Unestablished-writer refusals are counted] through xref:../../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-unestablishable-route-named[Unestablishable writer refusal names route], and xref:../../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-computed-value-argument-stated[Computed-value comparison argument is stated] through xref:../../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-incomplete-comparison-refused[Incomplete layout comparison is refused].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-npc1,NPC1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-no-second-identifier,[req&#126;ssr-e2e-native-no-second-identifier&#126;1]>>~
+
+[[req-ssr-e2e-native-no-second-identifier]]
+[.specitem,oft-sid="req~ssr-e2e-native-no-second-identifier~1",oft-title="Under the native protection composition, the inner value has no second identifier on the wire",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST NOT* give the inner value a second identifier on the wire.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-npc1,NPC1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-identifier-private-use,[req&#126;ssr-e2e-native-identifier-private-use&#126;1]>>~
+
+[[req-ssr-e2e-native-identifier-private-use]]
+[.specitem,oft-sid="req~ssr-e2e-native-identifier-private-use~1",oft-title="Under the native protection composition, the E2E wire states the composition's payload encoding identifier from the private-use range",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* state the composition's own payload encoding identifier from the private-use range.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-npc1,NPC1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-header,[req&#126;ssr-e2e-native-header&#126;1]>>~
+
+[[req-ssr-e2e-native-header]]
+[.specitem,oft-sid="req~ssr-e2e-native-header~1",oft-title="Under the native protection composition, the two E2E header formats are used unchanged",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* use, in the composition, the two header formats of xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-header-format[the E2E header has one documented format], xref:../../../../../../up-l1/wires/e2e/headers-and-records.adoc#req-wire-e2e-header-format-method[RPC routes use a fixed 48-byte method header] unchanged, 32 bytes on a topic and 48 on an RPC route.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-npc1,NPC1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-length-field,[req&#126;ssr-e2e-native-length-field&#126;1]>>~
+
+[[req-ssr-e2e-native-length-field]]
+[.specitem,oft-sid="req~ssr-e2e-native-length-field~1",oft-title="Under the native protection composition, the E2E header's length field gives the whole protected extent of the frame",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* make the header's length field give the whole protected extent of the frame.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-npc1,NPC1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-outer-extent-sent,[req&#126;ssr-e2e-native-outer-extent-sent&#126;1]>>~
+
+[[req-ssr-e2e-native-outer-extent-sent]]
+[.specitem,oft-sid="req~ssr-e2e-native-outer-extent-sent~1",oft-title="Under the native protection composition, the element gives the outer extent as the payload length of each frame that it sends",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element *MUST* give the outer extent as the payload length of each frame that it sends, so that the frame's physical header declares it; P is the payload length that a frame's physical header declares.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for giving the outer extent as the payload length of each frame that it sends under the native protection composition
+Verification:: test (<<case-np2,NP2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-alignment-refused,[req&#126;ssr-e2e-native-alignment-refused&#126;1]>>~
+
+[[req-ssr-e2e-native-alignment-refused]]
+[.specitem,oft-sid="req~ssr-e2e-native-alignment-refused~1",oft-title="A route that selects the native protection composition and declares a payload alignment other than the inner type's alignment is refused at setup",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+The element *MUST* refuse at setup a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition") and declares a payload alignment other than the inner type's alignment A.
+
+The route's declared payload alignment is A so that its binding places the outer payload at a multiple of A in every mapping. For a value, the element also checks the inner value's actual address (xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-inner-address[invalid inner value address refused as native shape], xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-inner-address-numeric[inner value address computed as numeric value] and xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-inner-address-checked-arithmetic[inner value address uses checked arithmetic]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for refusing at setup a route that selects the native protection composition and declares a payload alignment other than A
+Verification:: test (<<case-np3,NP3>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-alignment-refusal-names-route,[req&#126;ssr-e2e-native-alignment-refusal-names-route&#126;1]>>~
+
+[[req-ssr-e2e-native-alignment-refusal-names-route]]
+[.specitem,oft-sid="req~ssr-e2e-native-alignment-refusal-names-route~1",oft-title="A setup refusal for a native protection composition route declaring a payload alignment other than A names the route",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+When the element refuses at setup a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition") and declares a payload alignment other than A, the element *MUST* name the route in that refusal.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for naming the route when refusing at setup a route that selects the native protection composition and declares a payload alignment other than A
+Verification:: test (<<case-np4,NP4>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-gap-initialized,[req&#126;ssr-e2e-native-gap-initialized&#126;2]>>~
+
+[[req-ssr-e2e-native-gap-initialized]]
+[.specitem,oft-sid="req~ssr-e2e-native-gap-initialized~2",oft-title="Under the native protection composition, the element initializes the inner alignment gap of each value-carrying frame before sending",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), for each value-carrying frame whose inner alignment gap, the half-open interval `[H,I)`, is nonempty, the element *MUST* initialize the bytes from H to I before sending.
+
+The gap is nonempty only where A does not divide H (geometry of <<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"); the CRC excludes it and its bytes carry no meaning (xref:../../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-extent-initialized[native sample bytes initialized before binding use] and xref:../../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-extent-other-bytes-by-own-code[remaining native sample bytes initialized by library code], "Sending").
+A header-only response has no inner gap.
+
+Outside the gap, who initializes a byte follows who currently owns it, not the frame's logical length:
+
+* the element establishes initialization of every byte still in its writable grant, through the end of that grant, including bytes beyond P that it has not physically surrendered (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-producer-extent-initialized[producer establishes initialization of its writable extent]);
+* the binding establishes initialization of its complement, which includes every byte that an actual physical shortening of the slot surrendered (xref:../../../../../../up-l1/bindings/common.adoc#req-binding-lending-complement-initialized[binding establishes initialization of its complement bytes]).
+
+Recording a payload length P surrenders no byte (xref:../../../../../../up-l1/bindings/zerocopy.adoc#def-binding-zerocopy-payload-extent-vs-length[physical payload extent and recorded payload length]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for initializing the inner alignment gap from H to I of each value-carrying frame that contains one, under the native protection composition
+Verification:: test (<<case-np2,NP2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-shape-selector,[req&#126;ssr-e2e-native-shape-selector&#126;2]>>~
+
+[[req-ssr-e2e-native-shape-selector]]
+[.specitem,oft-sid="req~ssr-e2e-native-shape-selector~2",oft-title="Under the native protection composition, the shape selector gives the value branch or the header-only branch by a documented function of the frame's payload length, fields and the composition's constants",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), where P is E and E is not H, the E2E wire's shape selector *MUST* give the value branch.
+
+A branch is not a verified shape.
+In the element's evaluation, before the element gives the frame to the E2E wire, the branch decides only which of the element's checks run before the CRC:
+
+* In xref:../../integrity/native-protection-composition.adoc[native protection composition]: xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-order[Composition checks 1 to 3 run per frame] through xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-value-branch-checks[Value-branch composition check navigation index] (its navigation index entry adds no check), xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-checks-ordered[Native composition checks run in numbered order] through xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-checks-before-e2e[Native composition checks precede E2E wire check], xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-no-check-after-refusal[Refused frame skips all later composition checks], and xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-shape-selector[Shape selector selects value or header-only checks] through xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-header-only-no-view[On the header-only branch, no view is formed].
+
+The E2E wire recomputes the branch from the bytes it acquired.
+In its own evaluation the branch decides the CRC's input and, on an RPC route, which rows of the shape table are candidates for the frame; it does not name the row.
+The element has already admitted the outer extent P (an inadmissible P is refused as `native shape` before the E2E wire runs). The E2E wire names a frame `Value`, `Control` or `Failed` only after the embedded header Length against P and the CRC pass and, on an RPC route only, a request's method fields (its Source ID equal to its Data ID), the message type, the complete result, status and refusal-kind tuple against the branch's candidate row or rows, and the reserved octets `[33,40)` also pass; it refuses as corrupt a frame for which any of them fails (xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-native-corruption-checks[native composition refuses corruption-class failures as corrupt], "Under the native protection composition").
+For example, a header-only response of message type 3 with a valid CRC and zero reserved octets is `Failed` for `(result, status, kind) = (1, 10, 0)`, a final `Control` for `(2, 10, 6)` and corrupt for `(2, 10, 0)`, although all three take the same branch.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np5,NP5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-shape-selector-header-only,[req&#126;ssr-e2e-native-shape-selector-header-only&#126;2]>>~
+
+[[req-ssr-e2e-native-shape-selector-header-only]]
+[.specitem,oft-sid="req~ssr-e2e-native-shape-selector-header-only~2",oft-title="On a response route under the native protection composition, the shape selector gives the header-only branch for an admitted response where P is H and H is not E",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a response route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), for an admitted response where P is H and H is not E, the E2E wire's shape selector *MUST* give the header-only branch.
+An outer extent P outside a route's admitted set (including `P = H != E` on a topic or request route, where only `P = E` is admitted) is refused earlier as `native shape` at composition check 2 before the shape selector runs (xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-outer-extent[outer extent checked against route's admitted set]); every admitted topic or request frame takes only the value branch (<<req-ssr-e2e-native-shape-selector-topic-request-value,topic and request routes select only value branch>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np5,NP5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-shape-selector-equal-value,[req&#126;ssr-e2e-native-shape-selector-equal-value&#126;1]>>~
+
+[[req-ssr-e2e-native-shape-selector-equal-value]]
+[.specitem,oft-sid="req~ssr-e2e-native-shape-selector-equal-value~1",oft-title="Where P, E and H are equal on a response route, the shape selector gives the value branch for a Value's pair",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a response route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), where P, E and H are equal and the result and status fields inside the H bytes read as a Value's pair (<<protected-native-responses.adoc#req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>, "Shapes of a protected native response"), the E2E wire's shape selector *MUST* give the value branch.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np5,NP5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-shape-selector-equal-header-only,[req&#126;ssr-e2e-native-shape-selector-equal-header-only&#126;1]>>~
+
+[[req-ssr-e2e-native-shape-selector-equal-header-only]]
+[.specitem,oft-sid="req~ssr-e2e-native-shape-selector-equal-header-only~1",oft-title="Where P, E and H are equal on a response route, the shape selector gives the header-only branch for every pair other than a Value's pair",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a response route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), where P, E and H are equal and the result and status fields inside the H bytes do not read as a Value's pair (<<protected-native-responses.adoc#req-ssr-e2e-native-response-shape-value-extent,Protected-native Value responses have outer extent E>>, "Shapes of a protected native response"), the E2E wire's shape selector *MUST* give the header-only branch.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np5,NP5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-shape-selector-topic-request-value,[req&#126;ssr-e2e-native-shape-selector-topic-request-value&#126;1]>>~
+
+[[req-ssr-e2e-native-shape-selector-topic-request-value]]
+[.specitem,oft-sid="req~ssr-e2e-native-shape-selector-topic-request-value~1",oft-title="On a topic's or a request's route under the native protection composition, the shape selector gives only the value branch",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a topic's or a request's route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire's shape selector *MUST* give only the value branch.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np5,NP5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-shape-selector-documented,[req&#126;ssr-e2e-native-shape-selector-documented&#126;1]>>~
+
+[[req-ssr-e2e-native-shape-selector-documented]]
+[.specitem,oft-sid="req~ssr-e2e-native-shape-selector-documented~1",oft-title="The shape selector is documented as a function of P, the two equal-extent fields and the composition's constants",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire's supplier *MUST* document the E2E wire's shape selector as a function of P, of the result and status fields only on a response route where P, E and H are equal, and of the composition's constants E, H, N and A.
+That document states that the route's kind is fixed at construction: on a topic's or a request's route the selector never reads result or status (a topic has no such fields, and a zero-sized topic value with P = E = H still takes the value branch), and a request with invalid method fields still takes the value branch, where those fields are then refused as corrupt.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire's supplier
+Verification:: test (<<case-np5,NP5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-shape-selector-no-other-inputs,[req&#126;ssr-e2e-native-shape-selector-no-other-inputs&#126;1]>>~
+
+[[req-ssr-e2e-native-shape-selector-no-other-inputs]]
+[.specitem,oft-sid="req~ssr-e2e-native-shape-selector-no-other-inputs~1",oft-title="The shape selector depends on no inputs other than P, the two equal-extent fields and the composition's constants",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire's shape selector *MUST NOT* depend on any input other than P, the result and status fields on a response route where P, E and H are equal, and the composition's constants E, H, N and A.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np5,NP5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-crc-coverage,[req&#126;ssr-e2e-native-crc-coverage&#126;1]>>~
+
+[[req-ssr-e2e-native-crc-coverage]]
+[.specitem,oft-sid="req~ssr-e2e-native-crc-coverage~1",oft-title="Under the native protection composition, the CRC covers the header fields other than the CRC, then the inner value's meaningful spans",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire's CRC *MUST* cover the header fields other than the CRC.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np6,NP6>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-crc-covers-meaningful-spans,[req&#126;ssr-e2e-native-crc-covers-meaningful-spans&#126;1]>>~
+
+[[req-ssr-e2e-native-crc-covers-meaningful-spans]]
+[.specitem,oft-sid="req~ssr-e2e-native-crc-covers-meaningful-spans~1",oft-title="Under the native protection composition, the CRC covers the inner value's meaningful spans",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire's CRC *MUST* cover the inner value's meaningful spans: ranges of the type that its supplier controls, ordered, not overlapping and always initialized, tied to the complete type, layout, ABI and protection identity, which together cover every meaningful field, recursively (xref:../../../../../../up-l1/wires/e2e-profile-v1/native-profile-v1.adoc#req-wire-e2e-native-span-record[native type definition provides a fixed span record] and xref:../../../../../../up-l1/wires/e2e-profile-v1/native-profile-v1.adoc#req-wire-e2e-native-span-exact[span record covers exactly the always-initialized meaningful bytes]).
+For a 16-byte record with a `+u8+` at 0 and a `+u64+` at 8, the spans are the bytes from 0 to 1 and from 8 to 16.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np6,NP6>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-crc-header-before-spans,[req&#126;ssr-e2e-native-crc-header-before-spans&#126;1]>>~
+
+[[req-ssr-e2e-native-crc-header-before-spans]]
+[.specitem,oft-sid="req~ssr-e2e-native-crc-header-before-spans~1",oft-title="Under the native protection composition, the CRC covers the header fields before the meaningful spans",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), when computing the CRC over the header fields other than the CRC and the inner value's meaningful spans, the E2E wire's CRC *MUST* process the header fields other than the CRC (<<req-ssr-e2e-native-crc-coverage,protected-native CRC covers non-CRC header and meaningful spans>>) before the inner value's meaningful spans (<<req-ssr-e2e-native-crc-covers-meaningful-spans,protected-native CRC covers the inner value's meaningful spans>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np6,NP6>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-crc-excludes-padding,[req&#126;ssr-e2e-native-crc-excludes-padding&#126;1]>>~
+
+[[req-ssr-e2e-native-crc-excludes-padding]]
+[.specitem,oft-sid="req~ssr-e2e-native-crc-excludes-padding~1",oft-title="Under the native protection composition, the CRC excludes native padding",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST NOT* include native padding in the CRC input.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np6,NP6>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-crc-excludes-gap,[req&#126;ssr-e2e-native-crc-excludes-gap&#126;1]>>~
+
+[[req-ssr-e2e-native-crc-excludes-gap]]
+[.specitem,oft-sid="req~ssr-e2e-native-crc-excludes-gap~1",oft-title="Under the native protection composition, the CRC excludes the inner alignment gap",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST NOT* include the inner alignment gap in the CRC input.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np6,NP6>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-crc-no-safe-callback,[req&#126;ssr-e2e-native-crc-no-safe-callback&#126;1]>>~
+
+[[req-ssr-e2e-native-crc-no-safe-callback]]
+[.specitem,oft-sid="req~ssr-e2e-native-crc-no-safe-callback~1",oft-title="Under the native protection composition, no safe callback supplies the meaningful spans",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST NOT* obtain the inner value's meaningful spans from a safe callback.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np6,NP6>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-crc-no-frame-span-list,[req&#126;ssr-e2e-native-crc-no-frame-span-list&#126;1]>>~
+
+[[req-ssr-e2e-native-crc-no-frame-span-list]]
+[.specitem,oft-sid="req~ssr-e2e-native-crc-no-frame-span-list~1",oft-title="Under the native protection composition, no span list carried in a frame supplies the meaningful spans",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST NOT* obtain the inner value's meaningful spans from a span list that a frame carries.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-np6,NP6>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-coverage-refused,[req&#126;ssr-e2e-native-coverage-refused&#126;1]>>~
+
+[[req-ssr-e2e-native-coverage-refused]]
+[.specitem,oft-sid="req~ssr-e2e-native-coverage-refused~1",oft-title="A route that selects the native protection composition for a type whose complete coverage cannot be established is refused at setup",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element *MUST* refuse at setup a route that selects the native protection composition for a type, a union among them, for which the element cannot establish complete coverage.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, for refusing at setup a route that selects the native protection composition for a type whose complete coverage it cannot establish
+Verification:: test (<<case-np7,NP7>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-coverage-refusal-names-route,[req&#126;ssr-e2e-native-coverage-refusal-names-route&#126;1]>>~
+
+[[req-ssr-e2e-native-coverage-refusal-names-route]]
+[.specitem,oft-sid="req~ssr-e2e-native-coverage-refusal-names-route~1",oft-title="A setup refusal for unestablished native coverage names the route",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+When the element refuses a route at setup under <<req-ssr-e2e-native-coverage-refused,types lacking established native coverage fail protected-native setup>>, the element *MUST* name the route in the refusal.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, as for <<req-ssr-e2e-native-coverage-refused,Native coverage refusal at setup>>
+Verification:: test (<<case-np7,NP7>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-coverage-refusal-names-type,[req&#126;ssr-e2e-native-coverage-refusal-names-type&#126;1]>>~
+
+[[req-ssr-e2e-native-coverage-refusal-names-type]]
+[.specitem,oft-sid="req~ssr-e2e-native-coverage-refusal-names-type~1",oft-title="A setup refusal for unestablished native coverage names the type",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+When the element refuses a route at setup under <<req-ssr-e2e-native-coverage-refused,types lacking established native coverage fail protected-native setup>>, the element *MUST* name the type in the refusal.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, as for <<req-ssr-e2e-native-coverage-refused,Native coverage refusal at setup>>
+Verification:: test (<<case-np7,NP7>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-coverage-refused-stays-native,[req&#126;ssr-e2e-native-coverage-refused-stays-native&#126;1]>>~
+
+[[req-ssr-e2e-native-coverage-refused-stays-native]]
+[.specitem,oft-sid="req~ssr-e2e-native-coverage-refused-stays-native~1",oft-title="A type refused for unestablished native coverage stays a native type on routes not selecting the composition",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+*The native protection composition.*
+When the element refuses a route at setup under <<req-ssr-e2e-native-coverage-refused,types lacking established native coverage fail protected-native setup>> for a type, a union among them, for which complete coverage cannot be established, the element *MUST* keep that type as a native type for every route that does not select the native protection composition.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element, as for <<req-ssr-e2e-native-coverage-refused,Native coverage refusal at setup>>
+Verification:: test (<<case-np7,NP7>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-in-place,[req&#126;ssr-e2e-native-in-place&#126;1]>>~
+
+[[req-ssr-e2e-native-in-place]]
+[.specitem,oft-sid="req~ssr-e2e-native-in-place~1",oft-title="Under the native protection composition, the value is initialized once in its final storage and read through a checked, read-only view, with no encoding, decoding or copy",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element *MUST* have the value initialized (xref:../../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-in-place[native payload written once in its carrying storage]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-npc2,NPC2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-init-at-most-once,[req&#126;ssr-e2e-native-init-at-most-once&#126;1]>>~
+
+[[req-ssr-e2e-native-init-at-most-once]]
+[.specitem,oft-sid="req~ssr-e2e-native-init-at-most-once~1",oft-title="Under the native protection composition, the value is initialized at most once",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element *MUST* have the value initialized at most once (xref:../../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-in-place[native payload written once in its carrying storage]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-npc2,NPC2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-init-final-storage,[req&#126;ssr-e2e-native-init-final-storage&#126;1]>>~
+
+[[req-ssr-e2e-native-init-final-storage]]
+[.specitem,oft-sid="req~ssr-e2e-native-init-final-storage~1",oft-title="Under the native protection composition, the value is initialized directly in its final storage at I",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element *MUST* have the value initialized directly in its final storage at I (xref:../../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-in-place[native payload written once in its carrying storage]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-npc2,NPC2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-checked-view,[req&#126;ssr-e2e-native-checked-view&#126;1]>>~
+
+[[req-ssr-e2e-native-checked-view]]
+[.specitem,oft-sid="req~ssr-e2e-native-checked-view~1",oft-title="Under the native protection composition, the value is read only through a checked view",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element *MUST* expose the value to the receiver only through a checked view (xref:../../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-receive-view[native receiver gets a checked, typed view] and xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-view-on-value[post-E2E view formed only for a Value], xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-view-checks-passed[post-E2E view requires passed value-branch checks], xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-view-zero-size[zero-size Value view has size zero post-E2E] and xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-view-checked-address[zero-size view formed at checked address post-E2E]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-npc2,NPC2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-view-read-only,[req&#126;ssr-e2e-native-view-read-only&#126;1]>>~
+
+[[req-ssr-e2e-native-view-read-only]]
+[.specitem,oft-sid="req~ssr-e2e-native-view-read-only~1",oft-title="Under the native protection composition, the view through which the value is read is read-only",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element *MUST* expose the value to the receiver only through a read-only view (xref:../../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-view-read-only[nothing can be written through a native view]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-npc2,NPC2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-view-retained-ownership,[req&#126;ssr-e2e-native-view-retained-ownership&#126;1]>>~
+
+[[req-ssr-e2e-native-view-retained-ownership]]
+[.specitem,oft-sid="req~ssr-e2e-native-view-retained-ownership~1",oft-title="Under the native protection composition, any view of the value stays inside the frame's retained ownership",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the element *MUST* confine any view of the value inside the frame's retained ownership (xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-view-on-value[post-E2E view formed only for a Value], xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-view-checks-passed[post-E2E view requires passed value-branch checks], xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-view-zero-size[zero-size Value view has size zero post-E2E] and xref:../../integrity/native-protection-composition.adoc#req-ssr-integrity-composition-view-checked-address[zero-size view formed at checked address post-E2E]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test, heap-window (<<case-npc2,NPC2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-no-encoding,[req&#126;ssr-e2e-native-no-encoding&#126;1]>>~
+
+[[req-ssr-e2e-native-no-encoding]]
+[.specitem,oft-sid="req~ssr-e2e-native-no-encoding~1",oft-title="Under the native protection composition, the composition makes no encoding of the value",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* ensure that the selected native protection composition makes no encoding of the value.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test, heap-window (<<case-npc2,NPC2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-no-decoding,[req&#126;ssr-e2e-native-no-decoding&#126;1]>>~
+
+[[req-ssr-e2e-native-no-decoding]]
+[.specitem,oft-sid="req~ssr-e2e-native-no-decoding~1",oft-title="Under the native protection composition, the composition makes no decoding of the value",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* ensure that the selected native protection composition makes no decoding of the value.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test, heap-window (<<case-npc2,NPC2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-native-no-copy,[req&#126;ssr-e2e-native-no-copy&#126;1]>>~
+
+[[req-ssr-e2e-native-no-copy]]
+[.specitem,oft-sid="req~ssr-e2e-native-no-copy~1",oft-title="Under the native protection composition, the composition makes no copy of the value",oft-needs="impl,utest",oft-tags="SafetyE2eWire,SafetyUpRustCore"]
+--
+On a route that selects the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the E2E wire *MUST* ensure that the selected native protection composition makes no copy of the value.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test, heap-window (<<case-npc2,NPC2>>)
+
+[[sec-e2e-native-protection-composition-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-np2]]NP2
+| test
+a|
+* Exercise `+(H, A, N) -> (I, E)+` geometry and gap initialization across six triples:
+** `+(32, 8, 16) -> (32, 48)+` and `+(48, 8, 16) -> (48, 64)+` (no gap);
+** `+(32, 64, 64) -> (64, 128)+` and `+(48, 64, 64) -> (64, 128)+` (value-carrying frames initialize gaps `32..64` and `48..64` respectively);
+** `+(48, 64, 0) -> (64, 64)+` (Value response initializes gap `48..64` excluded from CRC; Control/Failed response emits outer extent `48` with no gap); and
+** `+(48, 1, 0) -> (48, 48)+` (no gap).
+* Expect every sent frame's physical header payload length `P` to equal the outer extent and every value-carrying gap `H..I` to be initialized before sending.
+* *Tail ownership, two header-only RPC sends:* With `(H, A, N) = (48, 64, 0)`, send a Control response (`P = H = 48`) on two bindings and distinguish retained bytes from surrendered bytes in `[48,64)` before the binding consumes the slot. On a binding with fixed 64-byte slots (shortening unavailable), start with a fresh slot request for `48` bytes (receiving a fixed 64-byte grant and recording `P = 48`) and expect the element to have initialized the retained bytes `[48,64)` that stay in its grant (cf. <<protected-native-responses.adoc#case-nr13,NR13>>). On a binding that shortens a held 64-byte slot to `48` before the send, expect the binding to zero every surrendered byte in `[48,64)` before send (per <<protected-native-responses.adoc#req-ssr-e2e-header-only-surrendered-zeroed,Shortened header-only slots zero surrendered bytes before send>> and <<protected-native-responses.adoc#case-nr12,NR12>>). In both runs expect `[48,64)` outside the CRC input, and contrast a Value response of the same type, whose inner alignment gap `[48,64)` the element initializes.
+a|
+* <<req-ssr-e2e-native-outer-extent-sent,Protected-native sends pass outer extent as payload length>>
+* <<req-ssr-e2e-native-gap-initialized,Protected-native element initializes inner alignment gaps before sending>>
+
+| [[case-np3]]NP3
+| test
+a|
+* Declare a protected-native route for an inner type of alignment `A` with a route payload alignment other than `A`; expect the element to refuse the route at setup.
+a|
+* <<req-ssr-e2e-native-alignment-refused,Protected-native routes with mismatched payload alignment fail setup>>
+
+| [[case-np4]]NP4
+| test
+a|
+* Trigger the alignment-mismatch refusal of <<case-np3,NP3>> and inspect the returned setup error; expect the refusal to identify the offending route by name.
+a|
+* <<req-ssr-e2e-native-alignment-refusal-names-route,Protected-native alignment mismatch refusal names the route>>
+
+| [[case-np5]]NP5
+| test
+a|
+* Exercise the shape selector across every admitted extent: topic/request routes (`P = E`, always value branch), and response routes (`P = E != H`, `P = H != E`, and `P = E = H` carrying Value and non-Value `(result, status)` pairs).
+* Expect the value branch for `P = E != H`, for every admitted topic or request frame, and for a Value `(result, status)` pair on a response route with `P = E = H`; expect the header-only branch on a response route for `P = H != E` and for every non-Value `(result, status)` pair at `P = E = H`.
+* *Equal-size topic:* On a topic route for a zero-sized type with `A` dividing `H = 32` (so `P = E = H = 32`), expect the value branch; the selector reads no result or status field, which a topic header does not have (on a topic frame, octets 29–31 are stored CRC octets).
+* *Malformed request:* On a request route, send a frame that passes the element's prechecks, with `P = E` and an invalid result, status or refusal-kind byte and a recomputed valid CRC; expect the value branch to be selected and the frame then refused as corrupt by the row check, never routed to the header-only branch.
+* *Response guard at `P = E = H`:* On a route with `P = E = H = 48`, probe a request-route frame and a response-route frame with the same bytes; expect the request route's selector to read neither the result nor the status field (zero reads) and to take the value branch, and the response route's selector to read them.
+* *Branch is not shape:* On a response route, with message type 3, a valid CRC and zero reserved octets, send header-only frames with `(result, status, kind)` of `(1, 10, 0)`, `(2, 10, 6)`, `(3, 10, 6)` and `(2, 10, 0)`, once at `P = H < E` and once at `P = H = E`; expect `Failed`, final `Control`, advisory `Control` and corrupt respectively, with the branch the same in every run. Then change one reserved octet in `[33,40)` and recompute the CRC; expect corrupt.
+* Inspect the supplier's documented selector specification to confirm it is defined solely over `P`, `(result, status)` when `P = E = H`, and `(E, H, N, A)`. While holding those permitted inputs fixed, vary unrelated frame fields (counter, incarnation, reserved bytes, payload bytes) and call context, confirming the branch never changes, and review the selector implementation to verify no other input or dependency is read.
+a|
+* <<req-ssr-e2e-native-shape-selector,Protected-native shape selector chooses value or header-only branch>>
+* <<req-ssr-e2e-native-shape-selector-header-only,Shape selector picks header-only when P equals H>>
+* <<req-ssr-e2e-native-shape-selector-equal-value,Equal-extent Value pairs select the value branch>>
+* <<req-ssr-e2e-native-shape-selector-equal-header-only,Equal-extent non-Value pairs select the header-only branch>>
+* <<req-ssr-e2e-native-shape-selector-topic-request-value,Topic and request routes select only value branch>>
+* <<req-ssr-e2e-native-shape-selector-documented,Shape selector documents dependence on P, fields, constants>>
+* <<req-ssr-e2e-native-shape-selector-no-other-inputs,Shape selector depends solely on documented selector inputs>>
+
+| [[case-np6]]NP6
+| test
+a|
+* *Padding exclusion and header-then-spans oracle:* Use the 16-byte record (`+u8+` at `[0,1)`, `+u64+` at `[8,16)`, padding `[1,8)`) populated with distinct discriminating field bytes—for example `0x01` at `[0,1)` and `0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09` in address order at `[8,16)`. Independently compute the reference CRC-64/XZ over the non-CRC header fields followed in order by `[0,1)` then `[8,16)` and also over the same header fields followed in reversed span order `[8,16)` then `[0,1)`, verifying that the two reference CRCs differ before testing the implementation. Assert exact equality between the wire's CRC and the in-order reference CRC. Mutate padding bytes `[1,8)` and expect the CRC to stay identical. As a discriminating control, mutate a covered header byte and a covered span byte and expect the CRC to change.
+* *Alignment-gap exclusion:* Use NP2's `(H, A, N) = (48, 64, 64)` type (`I = 64`, `E = 128`, non-empty alignment gap `[48,64)`), mutate bytes in `[48,64)`, and expect the CRC to remain identical to the independently computed header-then-spans CRC.
+* *Trusted span source:* Verify by test and code review that neither a safe callback nor a frame-carried span list is consulted.
+a|
+* <<req-ssr-e2e-native-crc-coverage,Protected-native CRC covers non-CRC header and meaningful spans>>
+* <<req-ssr-e2e-native-crc-covers-meaningful-spans,Protected-native CRC covers the inner value's meaningful spans>>
+* <<req-ssr-e2e-native-crc-header-before-spans,Protected-native CRC hashes header fields before meaningful spans>>
+* <<req-ssr-e2e-native-crc-excludes-padding,Protected-native CRC excludes native padding bytes>>
+* <<req-ssr-e2e-native-crc-excludes-gap,Protected-native CRC excludes the inner alignment gap>>
+* <<req-ssr-e2e-native-crc-no-safe-callback,Protected-native CRC never takes spans from safe callbacks>>
+* <<req-ssr-e2e-native-crc-no-frame-span-list,Protected-native CRC ignores frame-carried span lists entirely>>
+
+| [[case-np7]]NP7
+| test
+a|
+* Attempt to configure a protected-native route for a union lacking always-initialized spans; expect setup refusal naming both the route and the type.
+* Configure an ordinary (unprotected) native route for the same union; expect admission to succeed.
+a|
+* <<req-ssr-e2e-native-coverage-refused,Types lacking established native coverage fail protected-native setup>>
+* <<req-ssr-e2e-native-coverage-refusal-names-route,Unestablished native coverage setup refusal names the route>>
+* <<req-ssr-e2e-native-coverage-refusal-names-type,Unestablished native coverage setup refusal names the type>>
+* <<req-ssr-e2e-native-coverage-refused-stays-native,Refused coverage types remain native on other routes>>
+
+| [[case-npc1]]NPC1
+| test
+a|
+* Send native-composition frames on both a topic route and an RPC route.
+* Verify the frame carries the composition's single private-use payload encoding identifier (no second inner identifier) and the unchanged header format: header size `H = 32` on the topic route and `H = 48` on the RPC route.
+* Separately verify the header's Length field: with NP2's `(H, A, N) = (48, 8, 16)` on the RPC route, the header is 48 bytes and Length is `P = E = 64`, not 48; with `(32, 8, 16)` on the topic route, the header is 32 bytes and Length is `P = E = 48`.
+a|
+* <<req-ssr-e2e-native-identifier,Protected-native frames carry the composition's payload encoding ID>>
+* <<req-ssr-e2e-native-no-second-identifier,Protected-native inner values carry no second wire identifier>>
+* <<req-ssr-e2e-native-identifier-private-use,Protected-native E2E wire uses a private-use encoding ID>>
+* <<req-ssr-e2e-native-header,Protected-native composition uses both E2E header formats unchanged>>
+* <<req-ssr-e2e-native-length-field,Protected-native E2E length field gives whole protected extent>>
+
+| [[case-npc2]]NPC2
+| test, heap-window
+a|
+* *Setup:* Inside a heap window on a protected-native route, send and receive a native value with per-byte write tracing and encoder/decoder/copy call counters installed.
+* *Sender checks:* Confirm the value initializes once (write count per field = 1) directly in its final frame storage at offset `I`.
+* *Receiver checks:* Confirm the value is exposed solely through a checked, read-only typed view whose lifetime stays within retained frame ownership.
+* *Zero-copy and heap checks:* Confirm zero encoding calls, zero decoding calls, zero value copies, and zero heap allocations.
+a|
+* <<req-ssr-e2e-native-in-place,Protected-native values initialize in place with read-only views>>
+* <<req-ssr-e2e-native-init-at-most-once,Protected-native values initialize at most once>>
+* <<req-ssr-e2e-native-init-final-storage,Protected-native values initialize directly in final storage I>>
+* <<req-ssr-e2e-native-checked-view,Protected-native values read only through checked views>>
+* <<req-ssr-e2e-native-view-read-only,Protected-native value views are read-only>>
+* <<req-ssr-e2e-native-view-retained-ownership,Protected-native value views stay within frame retained ownership>>
+* <<req-ssr-e2e-native-no-encoding,Protected-native composition performs no encoding of the value>>
+* <<req-ssr-e2e-native-no-decoding,Protected-native composition performs no decoding of the value>>
+* <<req-ssr-e2e-native-no-copy,Protected-native composition makes no copy of the value>>
+|===
+
+[[sec-e2e-strict-older-incarnation]]
+=== Strict older-incarnation refusal
+
+On an ASIL RPC request route using the E2E wire initialized in strict mode's Enforce or Locked state, the E2E receiver refuses every request that reaches incarnation judgment for its sender and whose incarnation is older than the newest adopted incarnation for that sender—never starting or extending a resynchronization run, never promoting the request to reference, and never moving newest adoption backwards.
+On every other route (Off/Report strict mode, QM routes, or topics), strict older-incarnation refusal does not apply.
+
+*Prerequisites (earlier checks):* A request reaches incarnation judgment only after it passes, in order, the framing and integrity checks (xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-corrupt-first[Corrupt frames are refused as corrupt]), the declared-ID check (<<expected-data-id-and-setup.adoc#req-ssr-e2e-undeclared-id-refused,E2E receiver refuses non-corrupt undeclared data IDs>>) and the expected-ID equality check (<<expected-data-id-and-setup.adoc#req-ssr-e2e-acceptance-identity-mismatch,Non-corrupt declared ID differences trigger identity mismatch>>); only then is the sender's state selected.
+A frame finding its slot held is refused as `contended` before incarnation judgment (<<receiving-slots-and-refusals.adoc#req-ssr-e2e-contended-refused,frames finding held slots fail as contended>>).
+For example, a request carrying an older incarnation with a bad CRC or malformed header is refused as `corrupt` (with no wire answer), and one with a valid CRC but a declared header data ID that differs from its expected data ID is refused as an identity mismatch (with no wire answer); neither is ever classed `retired` or `older`.
+The full precedence and answer of each class is in <<server-refusal-answers.adoc#sec-e2e-refusal-answers,the server refusal classification matrix>>.
+
+.Strict older-incarnation refusal applicability and classification
+[cols="2,4,3",options="header"]
+|===
+| Route and arriving request | Required E2E receiver behavior | Governing rules
+
+| Any route; request fails framing or integrity check (even with an older incarnation)
+| Refuses request as `corrupt` first; leaves resync runs, reference, and newest adoption unchanged; sends no answer.
+| xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-corrupt-first[Corrupt frames are refused as corrupt]
+
+| Any route; valid framing and CRC; header data ID not declared (even with an older incarnation)
+| Refuses request as an undeclared data ID; selects no sender state; the server attempts one `InvalidArgument` answer.
+| <<expected-data-id-and-setup.adoc#req-ssr-e2e-undeclared-id-refused,Undeclared data ID refused>>; <<server-refusal-answers.adoc#req-ssr-e2e-server-undeclared-invalid-argument,InvalidArgument answer>>
+
+| Any route; valid framing and CRC; header data ID declared but different from the expected data ID (even with an older incarnation)
+| Refuses request as an identity mismatch; selects no sender state; sends no answer.
+| <<expected-data-id-and-setup.adoc#req-ssr-e2e-acceptance-identity-mismatch,Identity mismatch>>; <<server-refusal-answers.adoc#req-ssr-e2e-server-no-answer-corrupt-or-mismatch,unanswered>>
+
+| ASIL RPC request route in Enforce or Locked; passed framing, CRC, declared-ID and expected-ID checks; sender slot acquired and request reaches incarnation judgment; incarnation is the retired incarnation
+| Refuses request as `retired`; starts/extends no resync run, never makes it reference, and never moves newest adoption backwards.
+| <<req-ssr-e2e-older-incarnation-refused,Older incarnation refused>>; <<req-ssr-e2e-older-incarnation-classed-retired,classed as retired>>; <<req-ssr-e2e-older-no-state,no resync run started>>; <<req-ssr-e2e-older-no-run-extended,no run extended>>; <<req-ssr-e2e-older-not-reference,never reference>>; <<req-ssr-e2e-older-newest-not-backwards,newest adoption never regresses>>
+
+| ASIL RPC request route in Enforce or Locked; passed framing, CRC, declared-ID and expected-ID checks; sender slot acquired and request reaches incarnation judgment; older non-retired incarnation
+| Refuses request as `older`; leaves resync runs, reference, and newest adoption unchanged.
+| <<req-ssr-e2e-older-incarnation-refused,Older incarnation refused>>; <<req-ssr-e2e-older-incarnation-classed-older,classed as older>>; <<req-ssr-e2e-older-no-state,no resync run started>>; <<req-ssr-e2e-older-no-run-extended,no run extended>>; <<req-ssr-e2e-older-not-reference,never reference>>; <<req-ssr-e2e-older-newest-not-backwards,newest adoption never regresses>>
+
+| Off or Report state, QM route, or any topic route
+| Strict older-incarnation refusal does not apply; ordinary resynchronization and stale-incarnation rules govern.
+| <<req-ssr-e2e-older-incarnation-not-other-routes,Strict older-incarnation refusal applies on no other route>>
+|===
+
+[.rule-id]
+~<<req-ssr-e2e-older-incarnation-refused,[req&#126;ssr-e2e-older-incarnation-refused&#126;1]>>~
+
+[[req-ssr-e2e-older-incarnation-refused]]
+[.specitem,oft-sid="req~ssr-e2e-older-incarnation-refused~1",oft-title="Where the strict older-incarnation refusal applies, a request whose incarnation is older than the newest adopted is refused as retired or as older",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The strict older-incarnation refusal applies on an ASIL RPC request route that selects the E2E wire and is initialized with strict mode in its Enforce or Locked state (and on no other route, under <<req-ssr-e2e-older-incarnation-not-other-routes,strict older-incarnation refusal applies on no other route>>).
+Where the strict older-incarnation refusal applies, the E2E wire, as the receiver, *MUST* refuse every request that reaches incarnation judgment for its sender and whose incarnation is older than the newest incarnation that the E2E wire has adopted for that sender.
+
+* A request reaches incarnation judgment only once the earlier checks have passed; a sender's state is never selected from an unverified identity:
+** a request that fails the framing or integrity checks is refused as corrupt first, as xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-corrupt-first[Corrupt frames are refused as corrupt] states;
+** a request whose header data ID is not declared for the route is refused as an undeclared data ID (<<expected-data-id-and-setup.adoc#req-ssr-e2e-undeclared-id-refused,E2E receiver refuses non-corrupt undeclared data IDs>>);
+** a request whose declared header data ID differs from its expected data ID is refused as an identity mismatch (<<expected-data-id-and-setup.adoc#req-ssr-e2e-acceptance-identity-mismatch,Non-corrupt declared ID differences trigger identity mismatch>>).
+* How such a refusal is counted and answered is stated in:
+** xref:refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-once[Element counts E2E refusals once] and xref:refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-at-most-once[E2E wire refusals count at most once] through xref:refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-not-refused-counter[Receive routes exclude E2E refusals from refused counter] in xref:refusals-and-unprotected.adoc[E2E refusals and unprotected frames];
+** xref:server-refusal-answers.adoc#req-ssr-e2e-server-refusal-counted[Server counts E2E refusals once under refusal name];
+** xref:server-refusal-answers.adoc#req-ssr-e2e-final-advisory-class[E2E wire classes undeliverable tag refusals as final] through xref:server-refusal-answers.adoc#req-ssr-e2e-advisory-class-otherwise[E2E wire classes non-final refusals as advisory] and xref:server-refusal-answers.adoc#req-ssr-e2e-server-answers[Server answers E2E-refused requests except corrupt or mismatch] through xref:server-refusal-answers.adoc#req-ssr-e2e-server-refusal-answer[Server answers other E2E refusals with wire answers] in xref:server-refusal-answers.adoc[server refusal answers].
+* The refusal is runtime behavior that a setting fixed during initialization selects (xref:../../../../../elements/up-rust/strict-mode/how-checks-run.adoc#req-ssr-strict-init-selected-behaviour[fixed initialization setting selects required runtime behaviour]), and the clients' increasing starts are the integrator's declaration (xref:../../../../../elements/up-rust/assumptions-of-use/e2e-senders-and-declarations.adoc#aou-seooc-e2e-starts-increasing[sender starts declared increasing only when strictly increasing] and xref:../../../../../elements/up-rust/assumptions-of-use/e2e-threading-residuals-and-counters.adoc#aou-seooc-e2e-client-counter[ASIL RPC E2E clients are declared increasing] (with xref:../../../../../elements/up-rust/assumptions-of-use/e2e-threading-residuals-and-counters.adoc#aou-seooc-e2e-client-counter-source-declared[ASIL RPC E2E clients increase from a counter])).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-oi1,OI1>>, <<case-oi2,OI2>>, <<case-oi3,OI3>>, <<case-oi4,OI4>>)
+
+[.rule-id]
+~<<req-ssr-e2e-older-incarnation-classed-retired,[req&#126;ssr-e2e-older-incarnation-classed-retired&#126;1]>>~
+
+[[req-ssr-e2e-older-incarnation-classed-retired]]
+[.specitem,oft-sid="req~ssr-e2e-older-incarnation-classed-retired~1",oft-title="Where the strict older-incarnation refusal applies, a refused request of the retired incarnation is classed as retired",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+Where the strict older-incarnation refusal (<<req-ssr-e2e-older-incarnation-refused,strict older-incarnation check refuses requests behind newest adoption>>) applies, a request that reached incarnation judgment is refused under it, and the refused request's incarnation is the retired incarnation for that sender, the E2E wire, as the receiver, *MUST* classify that refusal as `retired`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-oi3,OI3>>)
+
+[.rule-id]
+~<<req-ssr-e2e-older-incarnation-classed-older,[req&#126;ssr-e2e-older-incarnation-classed-older&#126;1]>>~
+
+[[req-ssr-e2e-older-incarnation-classed-older]]
+[.specitem,oft-sid="req~ssr-e2e-older-incarnation-classed-older~1",oft-title="Where the strict older-incarnation refusal applies, a refused request of a non-retired older incarnation is classed as older",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+Where the strict older-incarnation refusal (<<req-ssr-e2e-older-incarnation-refused,strict older-incarnation check refuses requests behind newest adoption>>) applies, a request that reached incarnation judgment is refused under it, and the refused request's incarnation is older than the newest adopted incarnation and is not the retired incarnation for that sender, the E2E wire, as the receiver, *MUST* classify that refusal as `older`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-oi2,OI2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-older-incarnation-not-other-routes,[req&#126;ssr-e2e-older-incarnation-not-other-routes&#126;1]>>~
+
+[[req-ssr-e2e-older-incarnation-not-other-routes]]
+[.specitem,oft-sid="req~ssr-e2e-older-incarnation-not-other-routes~1",oft-title="The strict older-incarnation refusal applies on no other route",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+On any route other than an ASIL RPC request route that selects the E2E wire and is initialized with strict mode in its Enforce or Locked state, the E2E wire, as the receiver, *MUST NOT* apply the strict older-incarnation refusal of <<req-ssr-e2e-older-incarnation-refused,strict older-incarnation check refuses requests behind newest adoption>>.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-oi4,OI4>>)
+
+[.rule-id]
+~<<req-ssr-e2e-older-no-state,[req&#126;ssr-e2e-older-no-state&#126;1]>>~
+
+[[req-ssr-e2e-older-no-state]]
+[.specitem,oft-sid="req~ssr-e2e-older-no-state~1",oft-title="A request that the strict older-incarnation refusal refuses starts no resynchronization run",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* let a request that the strict older-incarnation refusal refuses (<<req-ssr-e2e-older-incarnation-refused,strict older-incarnation check refuses requests behind newest adoption>>) start a resynchronization run.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-oi2,OI2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-older-no-run-extended,[req&#126;ssr-e2e-older-no-run-extended&#126;1]>>~
+
+[[req-ssr-e2e-older-no-run-extended]]
+[.specitem,oft-sid="req~ssr-e2e-older-no-run-extended~1",oft-title="A request that the strict older-incarnation refusal refuses extends no resynchronization run",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* let a request that the strict older-incarnation refusal refuses (<<req-ssr-e2e-older-incarnation-refused,strict older-incarnation check refuses requests behind newest adoption>>) extend a resynchronization run.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-oir1,OIR1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-older-not-reference,[req&#126;ssr-e2e-older-not-reference&#126;1]>>~
+
+[[req-ssr-e2e-older-not-reference]]
+[.specitem,oft-sid="req~ssr-e2e-older-not-reference~1",oft-title="A request that the strict older-incarnation refusal refuses does not become the reference",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* let a request that the strict older-incarnation refusal refuses (<<req-ssr-e2e-older-incarnation-refused,strict older-incarnation check refuses requests behind newest adoption>>) become the reference.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-oi2,OI2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-older-newest-not-backwards,[req&#126;ssr-e2e-older-newest-not-backwards&#126;1]>>~
+
+[[req-ssr-e2e-older-newest-not-backwards]]
+[.specitem,oft-sid="req~ssr-e2e-older-newest-not-backwards~1",oft-title="A request that the strict older-incarnation refusal refuses does not move the newest adopted incarnation backwards",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* let a request that the strict older-incarnation refusal refuses (<<req-ssr-e2e-older-incarnation-refused,strict older-incarnation check refuses requests behind newest adoption>>) move the newest adopted incarnation backwards.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-oi2,OI2>>)
+
+[[sec-e2e-strict-older-incarnation-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-oi1]]OI1
+| test
+a|
+* *Bounded interleaving matrix:* Fix `+resync_frames = 2+`. Use three incarnations with starts `A < B < C`, and run every assignment of one live and two dead roles among them. Each incarnation contributes counters `0`, `1` and `2`, each optionally followed by one duplicate copy; a duplicate keeps its place in that incarnation's source order but need not be adjacent to its original, because frames of other incarnations can arrive between the two copies. Replay every merge of the three sources that keeps each source's order. Every frame passes the framing, CRC, declared-ID and expected-ID checks.
+* *Initial slot states:* Run the matrix from (1) no reference; (2) a clean reference `A` at counter `0`, newest adopted `A` and no retired incarnation; and (3), injected through a test hook as in <<case-oir1,OIR1>> for the strict cases, reference `C` at counter `0`, newest adopted `C`, retired `B` and an open run of candidate `A` at count `0` and last counter `0`. Memoize only states with identical remaining streams, judgment state and observations.
+* *Replayable trace:* From state (1) on a topic route (strict refusal inactive) with all three incarnations declared increasing, live `C` and dead `A` and `B`, the order `A0 B0 A1 C0 A1 B1 A2 B2 C1 C2` is one member of the matrix (each incarnation contributes `0`, `1` and `2`, and `A1` is followed by one duplicate copy). Expect: `A0` delivered as the join (reference and newest adopted `A`); `B0` delivered as an immediate restart (reference and newest adopted `B`, retired `A`); the first `A1` refused as `stale` because `A` is retired, starting no run; `C0` delivered as an immediate restart (reference and newest adopted `C`, retired `B`, displacing `A`, run cleared); the duplicate `A1` refused as `stale`, seeding the run `(A, 0, 1)` (candidate `A`, count `0`, last counter `1`, because a new run starts at `0`); `B1` refused as `stale` because `B` is retired, leaving the run `(A, 0, 1)` unchanged; `A2` refused as `stale`, extending that run to `(A, 1, 2)` (count `1` is below `+resync_frames = 2+`, so there is no adoption); `B2` refused as `stale` because `B` is retired, leaving the run `(A, 1, 2)` unchanged; `C1` delivered by the reference window, which ends the run and leaves the run slot empty; and `C2` delivered by the reference window with the run slot still empty. The retired slot holds `B` and the reference and newest adopted incarnation stay `C` from `C0` onward. Record each verdict and the resulting slot state after every frame and compare them with these expectations.
+* *Declared increasing, starts actually increasing:* Once interference from dead incarnations ceases, at most `+resync_frames+` qualifying first copies of the live incarnation are refused before it is delivered; a duplicate copy of a frame already represented in the reference window is refused as a repeat, and a duplicate of the active run's last counter (`c == last`) is refused as `stale` without extending the run; neither duplicate is counted against that bound. A duplicate whose original copy was refused while its incarnation was retired can instead seed a run once that incarnation is no longer retired, as the second `A1` does in the replayable trace. Every subsequent fresh live frame is delivered once and every repeat refused. A dead frame is delivered only as the initial join from state (1), as an immediate restart when its incarnation is newer than the newest adopted one, through the reference window while its incarnation is the reference, or by and after a resync run adoption; join and immediate restart are not run adoptions, and the `+resync_frames+` refusal bound applies only to an incarnation that takes the resync-run branch. Every frame counts once. The bounded matrix demonstrates these properties for its parameters only; it is not a proof of liveness in general.
+* *Strict refusal inactive, declared increasing, actual starts not increasing (the declaration is untrue):* Only a sender declared increasing has a retired incarnation, and at most one retired incarnation is held at a time. Frames of the live incarnation are refused as `stale` while it occupies the retired slot; after another retirement displaces it, apply the ordinary rules for a non-retired incarnation. Include, as a separate standalone fixture outside the bounded `{0, 1, 2}` counter matrix above (it uses counter `3`), the two-retirement trace: with `+resync_frames = 2+`, let live `A` be the reference with `+start(A) < start(B) < start(C)+`; delayed dead `B` retires `A`, then delayed dead `C` becomes reference and retires `B` (displacing `A` from the retired slot), after which consecutive live frames `A1`, `A2`, `A3` start, extend and complete an ordinary run so `A3` delivers. Before retirement, frames of the live incarnation can still be refused as `stale` under the ordinary run rules; this case does not assert their absence.
+* *Strict refusal active:* Every live request older than the newest adopted incarnation is refused as `retired` or `older`, whether or not it was previously adopted.
+a|
+* <<req-ssr-e2e-older-incarnation-refused,Strict older-incarnation check refuses requests behind newest adoption>>
+
+| [[case-oi2]]OI2
+| test
+a|
+* *Setup:* On one sender declared increasing with increasing starts `A < B < C` and `+resync_frames = 2+`, start from an empty slot and deliver `(A, 0)` as the initial join, then `(B, 0)` as an immediate restart, then `(C, 0)` as an immediate restart (no resync run opens). Before replaying `A`, assert slot state `reference = C`, `newest_adopted = C`, `retired = B`, and no open run (`run = empty`). Then deliver three delayed valid `A` requests within TTL with counters `0` (a repeated copy of the initial join frame `(A, 0)`), `1`, and `2`.
+* *Strict refusal active:* Every delayed `A` request (`0`, `1`, `2`) is refused as `older` and counted (answered advisory because `A` predates retired `B` and non-delivery cannot be proved), starts no run, never causes `A` to be adopted or made reference after `C` becomes the reference, keeps `newest_adopted = C`, `retired = B`, and `run = empty`, and a fresh `C` request (`(C, 1)`) delivers normally.
+* *Strict refusal inactive:* Because `B` displaced `A` from the retired slot when `C` restarted, the repeated `(A, 0)` seeds the run at `0` (refused `stale`), `(A, 1)` extends it to count `1` (refused `stale`), and `(A, 2)` completes the run at `+resync_frames = 2+` and adopts `A`.
+a|
+* <<req-ssr-e2e-older-incarnation-refused,Strict older-incarnation check refuses requests behind newest adoption>>
+* <<req-ssr-e2e-older-incarnation-classed-older,Strict older-incarnation refusal classes non-retired requests as older>>
+* <<req-ssr-e2e-older-no-state,Strict older-incarnation refusal starts no resynchronization run>>
+* <<req-ssr-e2e-older-not-reference,Older-incarnation refused requests never become the reference>>
+* <<req-ssr-e2e-older-newest-not-backwards,Strict older-incarnation refusal never regresses newest adopted incarnation>>
+
+| [[case-oi3]]OI3
+| test
+a|
+* Under strict older-incarnation refusal, send requests of retired incarnation `B` (refused as `retired`) and of never-adopted incarnations between `B` and `C` (refused as `older`).
+* Expect final answers solely where <<server-refusal-answers.adoc#req-ssr-e2e-final-advisory-class,undeliverable tag refusal>> holds, and advisory answers otherwise.
+a|
+* <<req-ssr-e2e-older-incarnation-refused,Strict older-incarnation check refuses requests behind newest adoption>>
+* <<req-ssr-e2e-older-incarnation-classed-retired,Strict older-incarnation refusal classes retired requests as retired>>
+
+| [[case-oi4]]OI4
+| test
+a|
+* Repeat the older-incarnation sequence in Off and Report strict-mode states, on a QM route, and on a topic route; expect strict older-incarnation refusal not to trigger on any of them.
+a|
+* <<req-ssr-e2e-older-incarnation-refused,Strict older-incarnation check refuses requests behind newest adoption>>
+* <<req-ssr-e2e-older-incarnation-not-other-routes,Strict older-incarnation refusal applies on no other route>>
+
+| [[case-oir1]]OIR1
+| test
+a|
+* *Injected internal state:* Strict refusal is fixed at initialization, and with the required increasing declaration live traffic cannot open a run (newer incarnations are delivered at once, the reference incarnation uses the window, and older ones are refused). So, through a test hook and without any mode switch, place the sender's slot in a state with an open run of a same-sender candidate incarnation at a recorded length; then inject requests, passing all earlier checks, from an incarnation older than the newest adopted. Expect each to be refused as `retired` or `older`, and the run's candidate and length, the reference, the newest adopted and retired incarnations and the replay window all to stay unchanged.
+* *Reachable invariant:* In live operation on the same route, drive newer, equal and older arrivals for the sender and confirm that the slot never holds an open run, so a refused older request has no run to extend.
+a|
+* <<req-ssr-e2e-older-no-run-extended,Strict older-incarnation refusal extends no resynchronization run>>
+|===
+
+[[sec-shared-requirement-sets]]
+== Shared requirement scopes
+
+The governed scope tables below group the unprotected-frame refusal and declared-sender membership refusal rules cited across the E2E chapters.
+
+[[sec-scope-ssr-e2e-unprotected-frame-refusal]]
+=== Unprotected E2E request, response and topic frame refusal scope
+
+Protected E2E routes refuse and account for unprotected responses, requests, and topic or notification frames under the requirements below.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Unprotected RPC responses
+| <<refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-response,Unprotected responses refused>> through <<refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-response-no-missing-payload-cause,Response skips missing-payload recounting>> in xref:refusals-and-unprotected.adoc[E2E refusals and unprotected frames] (refusal before payload delivery, single heap-free counting in the dedicated route counter, and exclusion from E2E, encoding-mismatch, and `missing_payload` counters).
+
+| Unprotected RPC requests
+| <<refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-request,Unprotected requests refused>> through <<refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-request-no-missing-payload-cause,Request skips missing-payload recounting>> in xref:refusals-and-unprotected.adoc[E2E refusals and unprotected frames] (refusal before payload delivery, non-delivery, single heap-free counting in the dedicated route counter, and exclusion from E2E, encoding-mismatch, and `missing_payload` counters).
+
+| Unprotected topic and notification frames
+| <<refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-topic,Unprotected topic frames refused>> through <<refusals-and-unprotected.adoc#req-ssr-e2e-unprotected-topic-no-missing-payload-cause,Topic skips missing-payload recounting>> in xref:refusals-and-unprotected.adoc[E2E refusals and unprotected frames] (refusal before payload delivery, non-delivery, single heap-free counting in the dedicated route counter, and exclusion from E2E, encoding-mismatch, and `missing_payload` counters).
+|===
+
+[[sec-scope-ssr-e2e-undeclared-source-refusal]]
+=== E2E declared-sender membership refusal and no-answer scope
+
+Frames failing the pre-substitution declared-sender membership check are refused, counted once on their route, short-circuited before downstream checks and state updates, and left unanswered under the requirements below.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Refusal and single-cause route counting
+| <<sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-refused,Unmatched frames refused>> through <<sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-no-undeclared-id-cause,Skip undeclared-ID refusal counts>> in xref:sender-membership-refusals.adoc[Undeclared-source refusal accounting] (refusal, single route count under `undeclared-source`, and exclusion from E2E, `unprotected`, TTL, native-shape, native-agreement, and undeclared-data-ID counters).
+
+| Downstream short-circuiting and no answer
+| <<sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-no-ttl-check,Skip later TTL checks>> through <<sender-membership-refusals.adoc#req-ssr-e2e-undeclared-source-no-answer,No wire or InvalidArgument answer>> in xref:sender-membership-refusals.adoc[Undeclared-source refusal accounting] (skipping TTL, encoding, unprotected-preflight, protected-native-preflight, data-ID derivation, and E2E payload checks; no E2E state allocation or mutation; and no wire or `InvalidArgument` answer).
+|===

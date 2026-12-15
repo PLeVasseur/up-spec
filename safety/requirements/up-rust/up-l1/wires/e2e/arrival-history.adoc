@@ -1,0 +1,1102 @@
+= Arrival history, completeness metadata, and multi-hop survival
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+The E2E wire keeps retained distinct-arrival history and its completeness metadata in bounded, initialization-provided storage with zero runtime allocation, freeing, or waiting, publishing counts and completeness flags consistently so lost history or saturated figures never report as exact and never block recovery or permitted traffic.
+The receiving route's post-decode drops and expiries count on the route's own counters and change no E2E figure (the updates already made when the frame was decoded stand), and identity-mismatch refusals leave every sender's figures unchanged.
+The second section (<<sec-e2e-hops-and-selection,multi-hop forwarding survival>>) establishes that a Streamer forwards every byte of a protected frame unchanged, so that the receiving endpoint's check covers every hop, and the third (<<sec-e2e-route-selection,optional E2E route selection>>) keeps end-to-end protection optional outside strict mode's black-channel rules.
+
+Part of xref:README.adoc[E2E wire safety requirements].
+
+== End-to-end protection wire
+
+=== E2E diagnostic figures and arrival history
+
+[[sec-e2e-arrival-history-and-completeness]]
+==== Arrival history storage, completeness and route-drop separation
+
+Arrival history and completeness metadata exist strictly to keep the count of frames never arrived before adoption truthful without ever risking runtime heap use, blocking, or stalled recovery.
+
+At a run adoption of an incarnation at counter `c`, the count is `c - k`, where `k` is the number of distinct counters of that incarnation in `0` through `c - 1` known to have arrived, refused arrivals included and each counter counted once (<<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported-at-adoption,adoption reports never-arrived pre-adoption frame counts>>).
+History decides only how that count is reported:
+
+* *Exact* when retained history proves every distinct prefix arrival and the count is not saturated; for example, prefix arrivals `1, 1, 3` before an adoption at `5` give exactly `3`.
+* *Unknown* when the sole evidence of some distinct prefix arrival is lost; `unknown` is distinct from zero and marks the cumulative figure incomplete from then on.
+* *Never exact when saturated:* a figure at `2^32 - 1` is not presented as an unsaturated exact count, whatever the history.
+
+A join and an immediate restart are not adoptions and report no such count (<<diagnostic-figures.adoc#tbl-e2e-figure-events,which figures each reference event changes>>).
+
+.Arrival-history storage, consistency, and figure-boundary rules
+[cols="2,4,3",options="header"]
+|===
+| Boundary | Required E2E wire behavior | Governing rules
+
+| Bounded init-provided storage
+| Both retained distinct-arrival history and completeness metadata live in bounded, initialization-provided storage with zero runtime allocation, freeing, or waiting; each resulting duty is a separate item.
+| <<tbl-e2e-history-storage-matrix,Storage-duty matrix>>
+
+| What history decides
+| Only whether the count `c - k` of frames never arrived before a run adoption at `c` is reported in one of three states: exact (complete history proving every distinct prefix arrival, and the count unsaturated); saturated at `2^32 - 1` and so not exact (complete history whose count saturates; completeness is not affected); or `unknown` (incomplete history: some sole evidence of a distinct prefix arrival lost, which is distinct from zero and marks the cumulative figure incomplete); history never changes a replay verdict, a recovery step or the `lost`, `late` and `pending` figures. These three states label one adoption's contribution; the cumulative figure's saturation and completeness are separate indications (<<tbl-e2e-adoption-vs-cumulative,worked sequence>>).
+| <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported,Exact only when proven>>; <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown,unknown on incomplete history>>; <<req-ssr-e2e-saturation-not-exact,saturated never exact>>
+
+| Lost history, consistency, and saturation
+| Lost history never fakes exact counts and never stops recovery or permitted traffic; counts and completeness indications publish and read consistently together (never pairing incomplete data with an exact flag); saturated figures never report as exact.
+| <<req-ssr-e2e-lost-history-safe,Lost history safe>>; <<req-ssr-e2e-lost-history-no-stop-recovery,no stopped recovery>>; <<req-ssr-e2e-lost-history-no-stop-traffic,no stopped traffic>>; <<req-ssr-e2e-completeness-consistent,consistent publication>>; <<req-ssr-e2e-completeness-read-consistently,consistent reads>>; <<req-ssr-e2e-completeness-no-incomplete-exact-pair,no torn incomplete/exact pair>>; <<req-ssr-e2e-saturation-not-exact,saturated never exact>>
+
+| Separation from route drops and identity mismatches
+| The receiving route's post-decode drop or expiry of a frame counts on the route's own counters and changes no E2E figure, while the figure updates that the frame's decode already made stand; a frame already counted lost that later arrives more than 63 counters behind is also counted as refused (distinct from an old duplicate of an already delivered frame); identity-mismatch refusals alter no sender's figures.
+| <<req-ssr-e2e-route-drops-not-figures,Drop event outside figures>>; <<req-ssr-e2e-route-expires-not-figures,expiry event outside figures>>; <<req-ssr-e2e-route-drops-counted-by-route,drops counted by route>>; <<req-ssr-e2e-route-expires-counted-by-route,expiries counted by route>>; <<req-ssr-e2e-lost-then-refused,over 63 late refused>>; <<req-ssr-e2e-mismatch-no-figures,mismatch alters no figures>>
+|===
+
+The three states in the "What history decides" row describe one adoption's contribution.
+The cumulative figure carries two further indications of its own, saturation and completeness, and the rationale below (_two different limits_) requires them independently, so a single label cannot describe a cumulative figure that has both saturated and received an unknown contribution.
+The worked sequence below keeps the four quantities in separate columns; it is informative, and the linked items govern.
+
+[[tbl-e2e-adoption-vs-cumulative]]
+.One adoption's contribution against the cumulative figure (worked sequence)
+[cols="2,2,2,2,2",options="header"]
+|===
+| Step | This adoption's contribution | Cumulative never-arrived count | Cumulative saturation indication | Cumulative completeness indication
+
+| Starting point (seeded through a test hook): cumulative figure at `2^32 - 3`, complete
+| —
+| `2^32 - 3`
+| not saturated
+| complete
+
+| Adoption 1: complete history proves a contribution of `5`
+| exact `5`
+| `2^32 - 1` (the sum does not fit; the figure stops at the maximum)
+| saturated, so the cumulative figure is not exact
+| complete (saturation does not affect completeness)
+
+| Adoption 2: the sole evidence of some distinct prefix arrival was lost
+| `unknown` (distinct from zero)
+| `2^32 - 1`
+| saturated
+| incomplete, from then on (<<diagnostic-figures.adoc#req-ssr-e2e-cumulative-incomplete,sticky incomplete>>)
+
+| Adoption 3: complete history proves a contribution of `2`
+| exact `2`
+| `2^32 - 1`
+| saturated
+| incomplete (a later exact contribution does not restore completeness)
+|===
+
+[[tbl-e2e-history-storage-matrix]]
+.Storage duties of the arrival history and its completeness metadata
+[cols="2,3,3",options="header"]
+|===
+| Duty | Retained distinct-arrival history | Completeness metadata
+
+| Bounded storage
+| <<req-ssr-e2e-history-bounded,Arrival history is kept in bounded storage>>
+| <<req-ssr-e2e-completeness-bounded,Arrival-history completeness metadata is kept in bounded storage>>
+
+| Initialization-provided storage
+| <<req-ssr-e2e-history-init-storage,Arrival history uses initialization-provided storage>>
+| <<req-ssr-e2e-completeness-init-storage,Arrival-history completeness metadata is kept in initialization-provided storage>>
+
+| No runtime allocation
+| <<req-ssr-e2e-history-no-runtime-allocation,Arrival history adds no runtime allocation>>
+| <<req-ssr-e2e-completeness-no-runtime-allocation,No runtime allocation for arrival-history completeness metadata>>
+
+| No runtime freeing
+| <<req-ssr-e2e-history-no-runtime-freeing,Arrival history adds no runtime freeing>>
+| <<req-ssr-e2e-completeness-no-runtime-freeing,No runtime freeing for arrival-history completeness metadata>>
+
+| No runtime waiting
+| <<req-ssr-e2e-history-no-runtime-waiting,Arrival history adds no runtime waiting>>
+| <<req-ssr-e2e-completeness-no-runtime-waiting,No runtime waiting for arrival-history completeness metadata>>
+|===
+
+[.rule-id]
+~<<req-ssr-e2e-history-bounded,[req&#126;ssr-e2e-history-bounded&#126;1]>>~
+
+[[req-ssr-e2e-history-bounded]]
+[.specitem,oft-sid="req~ssr-e2e-history-bounded~1",oft-title="The E2E wire keeps the retained distinct-arrival history in bounded storage",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST* keep the retained distinct-arrival history in bounded storage.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-completeness-bounded,[req&#126;ssr-e2e-completeness-bounded&#126;1]>>~
+
+[[req-ssr-e2e-completeness-bounded]]
+[.specitem,oft-sid="req~ssr-e2e-completeness-bounded~1",oft-title="Arrival-history completeness metadata is kept in bounded storage",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST* keep the arrival-history completeness metadata in bounded storage.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-history-init-storage,[req&#126;ssr-e2e-history-init-storage&#126;1]>>~
+
+[[req-ssr-e2e-history-init-storage]]
+[.specitem,oft-sid="req~ssr-e2e-history-init-storage~1",oft-title="The E2E wire keeps the retained distinct-arrival history in initialization-provided storage",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST* keep the retained distinct-arrival history in initialization-provided storage.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-completeness-init-storage,[req&#126;ssr-e2e-completeness-init-storage&#126;1]>>~
+
+[[req-ssr-e2e-completeness-init-storage]]
+[.specitem,oft-sid="req~ssr-e2e-completeness-init-storage~1",oft-title="Arrival-history completeness metadata is kept in initialization-provided storage",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST* keep the arrival-history completeness metadata in initialization-provided storage.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-history-no-runtime-allocation,[req&#126;ssr-e2e-history-no-runtime-allocation&#126;1]>>~
+
+[[req-ssr-e2e-history-no-runtime-allocation]]
+[.specitem,oft-sid="req~ssr-e2e-history-no-runtime-allocation~1",oft-title="The E2E wire performs no runtime allocation for the retained distinct-arrival history",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* perform runtime allocation for the retained distinct-arrival history.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-completeness-no-runtime-allocation,[req&#126;ssr-e2e-completeness-no-runtime-allocation&#126;1]>>~
+
+[[req-ssr-e2e-completeness-no-runtime-allocation]]
+[.specitem,oft-sid="req~ssr-e2e-completeness-no-runtime-allocation~1",oft-title="No runtime allocation for arrival-history completeness metadata",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* perform runtime allocation for the arrival-history completeness metadata.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-history-no-runtime-freeing,[req&#126;ssr-e2e-history-no-runtime-freeing&#126;1]>>~
+
+[[req-ssr-e2e-history-no-runtime-freeing]]
+[.specitem,oft-sid="req~ssr-e2e-history-no-runtime-freeing~1",oft-title="The E2E wire performs no runtime freeing for the retained distinct-arrival history",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* perform runtime freeing for the retained distinct-arrival history.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-completeness-no-runtime-freeing,[req&#126;ssr-e2e-completeness-no-runtime-freeing&#126;1]>>~
+
+[[req-ssr-e2e-completeness-no-runtime-freeing]]
+[.specitem,oft-sid="req~ssr-e2e-completeness-no-runtime-freeing~1",oft-title="No runtime freeing for arrival-history completeness metadata",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* perform runtime freeing for the arrival-history completeness metadata.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-history-no-runtime-waiting,[req&#126;ssr-e2e-history-no-runtime-waiting&#126;1]>>~
+
+[[req-ssr-e2e-history-no-runtime-waiting]]
+[.specitem,oft-sid="req~ssr-e2e-history-no-runtime-waiting~1",oft-title="The E2E wire performs no runtime waiting for the retained distinct-arrival history",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* perform runtime waiting for the retained distinct-arrival history.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-completeness-no-runtime-waiting,[req&#126;ssr-e2e-completeness-no-runtime-waiting&#126;1]>>~
+
+[[req-ssr-e2e-completeness-no-runtime-waiting]]
+[.specitem,oft-sid="req~ssr-e2e-completeness-no-runtime-waiting~1",oft-title="No runtime waiting for arrival-history completeness metadata",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* perform runtime waiting for the arrival-history completeness metadata.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: heap-window (<<case-fgh1,FGH1>>)
+
+[.rule-id]
+~<<req-ssr-e2e-lost-history-safe,[req&#126;ssr-e2e-lost-history-safe&#126;1]>>~
+
+[[req-ssr-e2e-lost-history-safe]]
+[.specitem,oft-sid="req~ssr-e2e-lost-history-safe~1",oft-title="Lost arrival history produces no false exact result and stops no recovery or otherwise permitted traffic",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+When distinct-arrival history is lost—including history evicted on candidate changes or an arrival that contention prevents recording—the E2E wire *MUST NOT* produce a false exact result for frames never arrived before adoption (<<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg26,FG26>>, <<case-fg31,FG31>>)
+
+[.rule-id]
+~<<req-ssr-e2e-lost-history-no-stop-recovery,[req&#126;ssr-e2e-lost-history-no-stop-recovery&#126;1]>>~
+
+[[req-ssr-e2e-lost-history-no-stop-recovery]]
+[.specitem,oft-sid="req~ssr-e2e-lost-history-no-stop-recovery~1",oft-title="Lost arrival history stops no recovery",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* stop recovery because distinct-arrival history is lost — including history evicted on candidate changes or an arrival that contention prevents recording (<<req-ssr-e2e-lost-history-safe,lost arrival history produces no false exact count>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg31,FG31>>)
+
+[.rule-id]
+~<<req-ssr-e2e-lost-history-no-stop-traffic,[req&#126;ssr-e2e-lost-history-no-stop-traffic&#126;1]>>~
+
+[[req-ssr-e2e-lost-history-no-stop-traffic]]
+[.specitem,oft-sid="req~ssr-e2e-lost-history-no-stop-traffic~1",oft-title="Lost arrival history stops no otherwise permitted traffic",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* stop otherwise permitted traffic because distinct-arrival history is lost — including history evicted on candidate changes or an arrival that contention prevents recording (<<req-ssr-e2e-lost-history-safe,lost arrival history produces no false exact count>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg31,FG31>>)
+
+[.rule-id]
+~<<req-ssr-e2e-completeness-consistent,[req&#126;ssr-e2e-completeness-consistent&#126;1]>>~
+
+[[req-ssr-e2e-completeness-consistent]]
+[.specitem,oft-sid="req~ssr-e2e-completeness-consistent~1",oft-title="A count and its completeness indication are published consistently",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST* publish the count of frames never arrived before adoption (<<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported,never-arrived pre-adoption counts exact only when proven>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown,never-arrived pre-adoption counts report unknown when history lapses>> and <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown-distinct,unknown never-arrived pre-adoption counts stay distinct from zero>>) and its completeness indication consistently.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg32,FG32>>)
+
+[.rule-id]
+~<<req-ssr-e2e-completeness-read-consistently,[req&#126;ssr-e2e-completeness-read-consistently&#126;1]>>~
+
+[[req-ssr-e2e-completeness-read-consistently]]
+[.specitem,oft-sid="req~ssr-e2e-completeness-read-consistently~1",oft-title="The E2E wire reads a count and its completeness indication consistently",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST* read the count of frames never arrived before adoption (<<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported,never-arrived pre-adoption counts exact only when proven>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown,never-arrived pre-adoption counts report unknown when history lapses>> and <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown-distinct,unknown never-arrived pre-adoption counts stay distinct from zero>>) and its completeness indication consistently.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fgh2,FGH2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-completeness-no-incomplete-exact-pair,[req&#126;ssr-e2e-completeness-no-incomplete-exact-pair&#126;1]>>~
+
+[[req-ssr-e2e-completeness-no-incomplete-exact-pair]]
+[.specitem,oft-sid="req~ssr-e2e-completeness-no-incomplete-exact-pair~1",oft-title="Concurrent publication pairs no incomplete count of frames never arrived before adoption with an exact indication",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+In concurrent publication of the count of frames never arrived before adoption (<<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported,never-arrived pre-adoption counts exact only when proven>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown,never-arrived pre-adoption counts report unknown when history lapses>> and <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown-distinct,unknown never-arrived pre-adoption counts stay distinct from zero>>) and its completeness indication, the E2E wire *MUST NOT* pair an incomplete count with an exact indication.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg32,FG32>>)
+
+[.rule-id]
+~<<req-ssr-e2e-saturation-not-exact,[req&#126;ssr-e2e-saturation-not-exact&#126;1]>>~
+
+[[req-ssr-e2e-saturation-not-exact]]
+[.specitem,oft-sid="req~ssr-e2e-saturation-not-exact~1",oft-title="No figure that the E2E wire reports as exact represents saturation as an unsaturated exact count",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* represent saturation as an unsaturated exact count in any figure that it reports as exact.
+
+Among those figures is the count of frames never arrived before adoption that <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported,never-arrived pre-adoption counts exact only when proven>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>, <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown,never-arrived pre-adoption counts report unknown when history lapses>> and <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown-distinct,unknown never-arrived pre-adoption counts stay distinct from zero>> state.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg7,FG7>>)
+
+[NOTE]
+====
+*Rationale: two different limits.*
+Completeness and saturation are different limits.
+Incomplete history means the wire cannot prove which prefix counters arrived, so it reports `unknown`; saturation means the figure has reached its representable maximum `2^32 - 1`, which serves as the saturation marker: a figure at that value cannot show whether it landed exactly on the maximum or would have passed it, so even a proven count stops being exact on reaching `2^32 - 1`, not only on an attempt to pass it.
+A reader therefore needs both indications, and neither one hides the other.
+====
+
+[.rule-id]
+~<<req-ssr-e2e-route-drops-not-figures,[req&#126;ssr-e2e-route-drops-not-figures&#126;1]>>~
+
+[[req-ssr-e2e-route-drops-not-figures]]
+[.specitem,oft-sid="req~ssr-e2e-route-drops-not-figures~1",oft-title="The receiving route's drop of a frame after decode changes no E2E figure",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*Use and limits.*
+The E2E wire *MUST NOT* change any of the figures (<<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>) on account of the receiving route dropping a frame after decode.
+
+The excluded event is the drop itself.
+Every figure update that the frame's own decode already made stands: for example, after counters `0` through `4` and then `10` have been delivered, so that `5` through `9` are pending, a first copy of counter `7` fills one gap at decode: *pending* falls from `5` to `4` and *late* rises by `1`; a later drop of that frame by the receiving route leaves both unchanged and adds nothing to *lost* (<<case-fg34,FG34>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg34,FG34>>)
+
+[.rule-id]
+~<<req-ssr-e2e-route-expires-not-figures,[req&#126;ssr-e2e-route-expires-not-figures&#126;1]>>~
+
+[[req-ssr-e2e-route-expires-not-figures]]
+[.specitem,oft-sid="req~ssr-e2e-route-expires-not-figures~1",oft-title="The receiving route's expiry of a frame after decode changes no E2E figure",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*Use and limits.*
+The E2E wire *MUST NOT* change any of the figures (<<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>) on account of the receiving route expiring a frame after decode.
+
+The excluded event is the expiry itself; every figure update that the frame's own decode already made stands, as for a drop (<<req-ssr-e2e-route-drops-not-figures,post-decode route drops stay outside E2E figures>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg35,FG35>>)
+
+[.rule-id]
+~<<req-ssr-e2e-route-drops-counted-by-route,[req&#126;ssr-e2e-route-drops-counted-by-route&#126;1]>>~
+
+[[req-ssr-e2e-route-drops-counted-by-route]]
+[.specitem,oft-sid="req~ssr-e2e-route-drops-counted-by-route~1",oft-title="A frame that the receiving route drops after decode is counted by that route",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*Use and limits.*
+The element *MUST* count on the receiving route a frame that the receiving route drops after decode.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-fg34,FG34>>)
+
+[.rule-id]
+~<<req-ssr-e2e-route-expires-counted-by-route,[req&#126;ssr-e2e-route-expires-counted-by-route&#126;1]>>~
+
+[[req-ssr-e2e-route-expires-counted-by-route]]
+[.specitem,oft-sid="req~ssr-e2e-route-expires-counted-by-route~1",oft-title="A frame that the receiving route expires after decode is counted by that route",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+*Use and limits.*
+The element *MUST* count on the receiving route a frame that the receiving route expires after decode.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-fg35,FG35>>)
+
+[.rule-id]
+~<<req-ssr-e2e-lost-then-refused,[req&#126;ssr-e2e-lost-then-refused&#126;1]>>~
+
+[[req-ssr-e2e-lost-then-refused]]
+[.specitem,oft-sid="req~ssr-e2e-lost-then-refused~1",oft-title="A frame counted lost that then arrives more than 63 counters late is also counted as refused",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST* also count as refused a frame counted lost that then arrives more than 63 counters late.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg36,FG36>>)
+
+[.rule-id]
+~<<req-ssr-e2e-mismatch-no-figures,[req&#126;ssr-e2e-mismatch-no-figures&#126;1]>>~
+
+[[req-ssr-e2e-mismatch-no-figures]]
+[.specitem,oft-sid="req~ssr-e2e-mismatch-no-figures~1",oft-title="A frame refused as an identity mismatch changes the figures of no sender",oft-needs="impl,utest",oft-tags="SafetyE2eWire"]
+--
+The E2E wire *MUST NOT* let a frame refused as an identity mismatch change the figures of any sender.
+
+Its attribution to either sender is what the frame failed to establish.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire
+Verification:: test (<<case-fg37,FG37>>)
+
+[[sec-e2e-figures-and-history-verification]]
+==== Verification cases
+
+_Shared verification table:_ Cases `FG1`–`FGH2` cover both <<diagnostic-figures.adoc#sec-e2e-figures-and-history,E2E diagnostic figures>> and the arrival-history rules above.
+
+_Shared baseline (FG1–FG37):_ Unless a case states otherwise, each case runs on one stateful non-response route of the stated kind, starts from fresh, zeroed sender figures with every other sender's traffic isolated, and keeps every expected value below `2^32 - 1`; where a case starts from existing figures it records them as its baseline, states the headroom it needs and checks deltas.
+Each case names its entry point (the frames it feeds to the receiving wire, or a test hook where it says so) and checks one behaviour; a case that seeds internal state through a hook is an accounting fixture, not a reachable protocol run, and says so.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-fg1]]FG1
+| test
+a|
+* *Baseline:* Fresh, zeroed sender figures and isolated traffic; join the sender at counter `0` and deliver counters `0` through `4` in order, so the window is clean at highest delivered counter `4` and `gaps`, `pending` and `lost` are `0`.
+* *Stimulus:* Deliver counter `4 + 2^31 + 1` within the same incarnation (a jump of `d = 2^31 + 1`, skipping the single run `5` through `2^31 + 4`).
+* *Expect:* `gaps` `1`, `pending` `63` (the skipped counters still inside the new 64-counter window) and `lost` `max(0, d - 64) = 2^31 - 63` (the skipped counters already outside it); every value stays below `2^32 - 1`, so no saturation is involved. The replay verdicts of later frames are those of the window rules alone. Saturation is tested separately in <<case-fg7,FG7>>.
+* *Second jump:* From a clean window at high counter `100`, deliver counter `200`; expect `gaps` `+1`, `pending` `63` and `lost` `+36`.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-gaps,E2E wire tracks gap figures per declared sender>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-history-no-replay-change,Arrival history and completeness change no replay rules>>
+
+| [[case-fg2]]FG2
+| test
+a|
+* Read per-sender figures continuously in a tight loop on thread 2 while receiving frames on thread 1; expect zero `contended` or other refusals caused by figure reads.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,Applications read E2E figures without taking slot locks>>
+
+| [[case-fg3]]FG3
+| test
+a|
+* *Baseline:* Run once on a request route and once on a topic route. Join the sender at counter `0` and deliver `0` through `4` in order, then deliver `10`; record `late` `0`, `pending` `5` and `lost` `0`.
+* *First copy:* Deliver the first copy of counter `7`. Expect `late` `+1`, `pending` `-1` (to `4`) and `lost` unchanged on both routes; the request route delivers the frame late and the topic route refuses it as late.
+* *Repeat:* Deliver counter `7` again. Expect it refused as a repeat and no second `late` increment, with `pending` and `lost` unchanged.
+* *Below-floor control:* On a fresh receiver, join the sender at counter `90`, then deliver a first copy of counter `89`. Expect a below-floor refusal and `late`, `pending` and `lost` all unchanged, although `89` is one position below the highest delivered counter.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-late,E2E wire tracks late-frame figures per declared sender>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-independent-counting,Lost, late, and pending figures count independently>>
+
+| [[case-fg4]]FG4
+| test
+a|
+* Starting with fresh sender figures (zero baseline) and other traffic isolated, deliver counters `0` through `4` in order, then deliver counter `10` (skipping `5..=9`), fill counter `7`, and advance consecutively from `11` through `69` to evict counter `5` from `pending` to `lost` on thread 1 while reading `pending`, `lost`, and `gaps` concurrently on thread 2; expect each figure to live in its own distinct atomic, `pending` to count open missing counters (`+5 -> 4 -> 3+`), `gaps` to provide a single-atomic immediate signal (`+1` at counter `10`), and each value read on thread 2 to be a value that its own figure held. Do not assert any relation between the `lost` and `pending` values read by separate loads: the figures are individually atomic, and no reading order or repetition makes their sum a consistent snapshot (<<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>).
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-pending,E2E wire tracks pending-frame figures per declared sender>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-one-atomic-each,E2E wire stores each figure in one atomic>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-distinct-atomics,Per-sender E2E figures never share an atomic object>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-independent-counting,Lost, late, and pending figures count independently>>
+
+| [[case-fg5]]FG5
+| test
+a|
+* *Baseline:* Sender `A` is declared increasing. A fresh receiver joins `A` at `(I1, 5)`, so the join record is `(I1, 5)`; deliver `6` through `12` with `10` and `11` skipped, so `pending` is `2`. Record every figure of `A` and of a second sender `B`.
+* *Stimulus:* Deliver a frame `(I2, 7)` with `I2` newer than the newest adopted `I1`.
+* *Expect:* The frame is delivered at once; `restarts` of `A` `+1`; `lost` of `A` `+2` for the open holes `10` and `11` of `I1`, then `pending` `0`; `resyncs`, both adoption figures and the join record `(I1, 5)` of `A` unchanged; every figure of `B` unchanged.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-restarts,E2E wire tracks restart figures per declared sender>>
+
+| [[case-fg6]]FG6
+| test
+a|
+* *Baseline:* A declared sender not declared increasing, `+resync_frames = 2+`, a reference incarnation `J` established by a join, one open hole in the window of `J`, no open run, and figures recorded with headroom for one resync.
+* *Stimulus:* Send frames of another incarnation `K` with counters `1`, `1`, `3` and `5`.
+* *Expect:* The first three are refused and `5` completes the run and is delivered; `resyncs` `+1`, `restarts` unchanged, `lost` `+1` for the open hole of `J`, `pending` `0` and the join record unchanged. Repeat with the retained history of `K` lost before `5`; expect the adoption at the same frame, with the same `resyncs` change.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-resyncs,E2E wire tracks resync figures per declared sender>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-history-no-recovery-change,Arrival history and completeness change no recovery rules>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-completeness-no-recovery-change,Arrival-history completeness changes no recovery rules>>
+
+| [[case-fg7]]FG7
+| test
+a|
+* *Cumulative figures, synthetic arithmetic check:* Through a test hook, set each cumulative per-sender figure (`lost`, `late`, `gaps`, `restarts`, `resyncs` and each refusal kind, `contended` included) to `2^32 - 2`; the hook tests the saturating update itself, not a reachable protocol sequence. Check three transitions separately, and in each read the exactness or saturation indication that accompanies the figure as well as its value:
+** *Landing exactly on the maximum:* trigger one event of its kind (for `contended`, a frame that finds the sender's slot held); expect `2^32 - 1`, and expect the figure not to be presented as an unsaturated exact count, although this transition landed precisely on the maximum without passing it.
+** *Attempting another increment at the maximum:* trigger one more event of that kind; expect the figure to stay at `2^32 - 1` without wrapping, and still not presented as an unsaturated exact count.
+** *Crossing the maximum in one contribution:* for a figure that one event can raise by more than `1` (the adoption figures of <<case-fg24,FG24>>), seed it below the maximum and apply one contribution that passes it; expect `2^32 - 1`, not presented as exact.
+* *Pending, reachable protocol test:* `pending` is a gauge of open holes, and because the 64-counter window always contains the highest delivered counter it holds at most `63`, far below `2^32 - 1`. From a clean window at highest delivered counter `4`, deliver counter `68`; expect `pending` `63` and `gaps` increased by `1`. On a request route, deliver the first copy of counter `30`; expect `pending` `62`.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-refusals-by-kind,E2E wire tracks per-sender refusal figures by kind>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-saturating,E2E figures saturate at 2^32 minus 1>>
+* <<req-ssr-e2e-saturation-not-exact,Saturated E2E figures never report as exact counts>>
+
+| [[case-fg8]]FG8
+| heap-window
+a|
+* Exercise updates and reads across all per-sender E2E figures (lost, late, pending, gaps, restarts, resyncs, and refusals by kind) inside a heap window, including late first copies on a request route and a topic route and a below-floor refusal after a join; expect zero heap allocations or frees.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures,E2E wire figures span encode through decode>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-late,E2E wire tracks late-frame figures per declared sender>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-pending,E2E wire tracks pending-frame figures per declared sender>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-gaps,E2E wire tracks gap figures per declared sender>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-restarts,E2E wire tracks restart figures per declared sender>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-resyncs,E2E wire tracks resync figures per declared sender>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-refusals-by-kind,E2E wire tracks per-sender refusal figures by kind>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-independent-counting,Lost, late, and pending figures count independently>>
+
+| [[case-fg9]]FG9
+| test
+a|
+* Hold a declared sender's slot lock on thread 1 and read the sender's `lost` figure on thread 2 with a lock-acquisition probe installed; expect the read to complete without acquiring the slot lock.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,Applications read E2E figures without taking slot locks>>
+
+| [[case-fg10]]FG10
+| test
+a|
+* Hold a declared sender's slot lock on thread 1 and read the sender's `late` figure on thread 2 with a lock-acquisition probe installed; expect the read to complete without acquiring the slot lock.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,Applications read E2E figures without taking slot locks>>
+
+| [[case-fg11]]FG11
+| test
+a|
+* Hold a declared sender's slot lock on thread 1 and read the sender's `pending` figure on thread 2 with a lock-acquisition probe installed; expect the read to complete without acquiring the slot lock.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,Applications read E2E figures without taking slot locks>>
+
+| [[case-fg12]]FG12
+| test
+a|
+* Hold a declared sender's slot lock on thread 1 and read the sender's `gaps` figure on thread 2 with a lock-acquisition probe installed; expect the read to complete without acquiring the slot lock.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,Applications read E2E figures without taking slot locks>>
+
+| [[case-fg13]]FG13
+| test
+a|
+* Hold a declared sender's slot lock on thread 1 and read the sender's `restarts` figure on thread 2 with a lock-acquisition probe installed; expect the read to complete without acquiring the slot lock.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,Applications read E2E figures without taking slot locks>>
+
+| [[case-fg14]]FG14
+| test
+a|
+* Hold a declared sender's slot lock on thread 1 and read the sender's `resyncs` figure on thread 2 with a lock-acquisition probe installed; expect the read to complete without acquiring the slot lock.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,Applications read E2E figures without taking slot locks>>
+
+| [[case-fg15]]FG15
+| test
+a|
+* Hold a declared sender's slot lock on thread 1 and read the sender's `refusals-by-kind` figures on thread 2 with a lock-acquisition probe installed; expect the read to complete without acquiring the slot lock.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-read-lock-free,Applications read E2E figures without taking slot locks>>
+
+| [[case-fg16]]FG16
+| test
+a|
+* Update and read a declared sender's `lost` figure across arrival-history capacity saturation, entry eviction, and complete/incomplete completeness states; expect `lost` to match true lost-frame events identically, unaffected by arrival history or completeness.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-independent-counting,Lost, late, and pending figures count independently>>
+
+| [[case-fg17]]FG17
+| test
+a|
+* Update and read a declared sender's `late` figure across arrival-history capacity saturation, entry eviction, and complete/incomplete completeness states; expect `late` to match true late-frame events identically, unaffected by arrival history or completeness.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-independent-counting,Lost, late, and pending figures count independently>>
+
+| [[case-fg18]]FG18
+| test
+a|
+* Update and read a declared sender's `pending` figure across arrival-history capacity saturation, entry eviction, and complete/incomplete completeness states; expect `pending` to match true pending-frame state identically, unaffected by arrival history or completeness.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-independent-counting,Lost, late, and pending figures count independently>>
+
+| [[case-fg19]]FG19
+| test
+a|
+* Drop more than `2^31` frames within one incarnation across complete and incomplete arrival-history states; expect the counter jump and replay verdict to remain unaffected by completeness metadata.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-completeness-no-replay-change,Arrival-history completeness changes no replay rules>>
+
+| [[case-fg20]]FG20
+| test
+a|
+* Skip a run of counters and deliver the next higher counter; expect the `gaps` figure to increment when the skipping frame arrives and skipped frames to count `lost` once they leave the 64-counter window.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-gap-counted-at-once,E2E wire counts gaps when skipping frames arrive>>
+
+| [[case-fg21]]FG21
+| test
+a|
+* Starting from fresh, zeroed figures and a clean window with highest delivered counter `4`, skip the five-counter run `5..=9` (`5` through `9`) and deliver counter `10`; expect `gaps` to increment by `1` (not `5`), `pending` to equal `5`, and `lost` to equal `0`.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-gap-counted-once,E2E wire counts each skipped run once>>
+
+| [[case-fg22]]FG22
+| test
+a|
+* From a clean window at highest delivered counter `4`, deliver a skipping frame (counter `10`) and read `gaps` immediately after that frame's decode, before any other frame arrives; expect `gaps` `+1` at once, without waiting for any later event.
+* Then advance consecutively until the skipped counters `5` through `9` leave the 64-counter window and are counted `lost`; expect `gaps` not to rise a second time on that eviction.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-gap-counted-without-delay,E2E wire counts revealed counter gaps immediately>>
+
+| [[case-fg23]]FG23
+| test
+a|
+* *First establishment:* On a sender not declared increasing with `+resync_frames = 2+`, join at `(J, 5)` and expect `not-delivered-before-adoption` to stay `0`. Then complete a run of incarnation `K`, never the reference before, at counter `5`; expect `+5`, exact.
+* *Restart control:* On a declared-increasing sender, an immediate restart at `(I2, 7)` leaves `not-delivered-before-adoption` unchanged.
+* *Re-adoption:* Return to `J` by a run completing at counter `40`; expect `+40`, which over-counts because frames of `J` were delivered during its earlier tenure.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-adoption-not-delivered,Incarnation adoption adds counter c to undelivered figures>>
+
+| [[case-fg24]]FG24
+| test
+a|
+* *Exact control:* With complete retained history, a run adoption at `c = 5` after prefix arrivals `1, 1, 3`, and a representable, unsaturated result, expect `never-arrived-before-adoption` reported exactly as `3`.
+* *Saturation boundary, landing exactly:* Through a test hook, seed the cumulative never-arrived figure at `2^32 - 2` with complete history, then complete an adoption whose proven count is exactly `1`; expect the figure at `2^32 - 1` and not reported as an exact count, although it landed precisely on the maximum.
+* *Saturation boundary, further contribution:* From that state, complete another adoption with a proven nonzero count; expect the figure to stay at `2^32 - 1`, still not reported as exact.
+* *Saturation boundary, crossing in one contribution:* Seed the figure at `2^32 - 3` with complete history, then complete an adoption whose proven count is `5`; expect the figure at `2^32 - 1` and not reported as an exact count, with completeness unaffected.
+* *Incomplete history:* Repeat the exact control with the sole history entry for counter `3` evicted; expect `unknown`, distinct from `2` and from `3`.
+* In each run, check the exactness indication that accompanies the count.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported,Never-arrived pre-adoption counts exact only when proven>>
+
+| [[case-fg25]]FG25
+| test
+a|
+* *Reachable run:* On a sender not declared increasing with `+resync_frames = 2+` and complete retained history, establish reference `J` by a join, then send frames of incarnation `K` with counters `1`, `1`, `3` and `5`; the first three are refused but recorded, and `5` completes the run, the first time `K` is the reference. Assert `not-delivered-before-adoption = 5` and `never-arrived-before-adoption = 3` (exact). Repeat without the duplicate `1` (arrivals `1, 3, 5`) and assert identical results, proving duplicates never double-subtract.
+* *Prefix endpoints, accounting fixture:* Through a test hook, seed the receiver with refused-but-recorded prefix arrivals of `K` at `0` and `4`, each duplicated, and a run that completes on first adoption of `K` at counter `5`; confirm `not-delivered-before-adoption = 5` and `never-arrived-before-adoption = 3`.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-reported-at-adoption,Adoption reports never-arrived pre-adoption frame counts>>
+
+| [[case-fg26]]FG26
+| test
+a|
+* Before adoption at counter `c`, make retained history lose the sole evidence that a distinct prefix counter arrived: its only history entry is evicted, interleaved candidate changes discard it, or a contended arrival of it goes unrecorded. Expect `never-arrived-before-adoption` to report `unknown` rather than a fabricated exact number.
+* *Control:* Evict or fail to record only a redundant duplicate copy of a prefix counter while retained history still proves that counter arrived and every other prefix entry is intact, with a representable, unsaturated count; expect the exact count, since the necessary history is complete.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown,Never-arrived pre-adoption counts report unknown when history lapses>>
+* <<req-ssr-e2e-lost-history-safe,Lost arrival history produces no false exact count>>
+
+| [[case-fg27]]FG27
+| test
+a|
+* Compare an `unknown` never-arrived-before-adoption reading against a proven exact reading of `0`; expect the API representation to distinguish `unknown` unambiguously from `0`.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-never-arrived-unknown-distinct,Unknown never-arrived pre-adoption counts stay distinct from zero>>
+
+| [[case-fg28]]FG28
+| test
+a|
+* Record one adoption whose pre-adoption contribution is `unknown`, then perform a later adoption with complete history; expect the cumulative figure to remain marked incomplete.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-cumulative-incomplete,Cumulative figures with unknown contributions stay marked incomplete>>
+
+| [[case-fg29]]FG29
+| test
+a|
+* On a non-response route with two declared senders `A` and `B`, inject an earlier corrupt frame for `A` (confirming it never initializes join coordinates), then deliver the first accepted reference-establishing frame for `A` and for `B` with distinct incarnations; expect each sender's recorded join incarnation to match its own first reference-establishing frame.
+* *Slot-contest control:* While a frame of `A` holds its slot, offer a second frame of `A` that loses the slot; expect a `contended` refusal and the join record set only by the frame that won.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-join-recorded,Figures record the incarnation where a receiver joined>>
+
+| [[case-fg30]]FG30
+| test
+a|
+* Using the two-sender setup of <<case-fg29,FG29>> with an earlier corrupt arrival for `A`, deliver each sender's first accepted reference-establishing frame at distinct non-zero counters `c_A` and `c_B`; expect each sender's recorded join counter to equal `c_A` and `c_B` respectively without corruption from the earlier rejected frame.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-join-counter-recorded,Figures record the counter where a receiver joined>>
+
+| [[case-fg31]]FG31
+| test
+a|
+* Saturate/lose arrival history and then trigger incarnation recovery and normal traffic; expect recovery and permitted frames to proceed uninterrupted without faking exact counts.
+a|
+* <<req-ssr-e2e-lost-history-safe,Lost arrival history produces no false exact count>>
+* <<req-ssr-e2e-lost-history-no-stop-recovery,Lost arrival history stops no recovery>>
+* <<req-ssr-e2e-lost-history-no-stop-traffic,Lost arrival history stops no otherwise permitted traffic>>
+
+| [[case-fg32]]FG32
+| test
+a|
+* Publish count and completeness updates on thread 1 while reading both concurrently on thread 2 across transitions from exact to incomplete; expect zero observations pairing an incomplete count with an exact flag.
+a|
+* <<req-ssr-e2e-completeness-consistent,Counts and completeness indications publish consistently together>>
+* <<req-ssr-e2e-completeness-no-incomplete-exact-pair,Concurrent publication never pairs incomplete and exact indications>>
+
+| [[case-fg34]]FG34
+| test
+a|
+* *Setup:* On a request route (where a first late copy inside the window is delivered), start with fresh sender figures (zero baseline) and other traffic isolated, deliver counters `0` through `4` in order, and then deliver counter `10`.
+* *Stimulus:* Deliver the first copy of counter `7`, snapshot the sender's figures immediately after its decode, then make the receiving route drop that decoded frame after decode, before the application takes it (for example, a drop-oldest eviction forced through a route test hook).
+* *Expect:* The snapshot after decode shows `gaps` `1`, `pending` `4`, `late` `1` and `lost` `0`; the route's drop counter increments by `1` under its cause; a second snapshot after the drop equals the first.
+a|
+* <<req-ssr-e2e-route-drops-not-figures,Post-decode route drops stay outside E2E figures>>
+* <<req-ssr-e2e-route-drops-counted-by-route,Post-decode route drops are counted by the route>>
+
+| [[case-fg35]]FG35
+| test
+a|
+* *Setup:* As in <<case-fg34,FG34>>, on a request route start with fresh sender figures (zero baseline) and other traffic isolated, deliver counters `0` through `4` in order, and then deliver counter `10`.
+* *Stimulus:* Deliver the first copy of counter `7`, snapshot the sender's figures immediately after its decode, then let that decoded frame expire on the receiving route before the application takes it.
+* *Expect:* The snapshot after decode shows `gaps` `1`, `pending` `4`, `late` `1` and `lost` `0`; the route's expiry counter increments by `1` under its cause; a second snapshot after the expiry equals the first.
+a|
+* <<req-ssr-e2e-route-expires-not-figures,Post-decode route expiries stay outside E2E figures>>
+* <<req-ssr-e2e-route-expires-counted-by-route,Post-decode route expiries are counted by the route>>
+
+| [[case-fg36]]FG36
+| test
+a|
+* Create a known missing counter (deliver `4`, skip `5`, then deliver `6..=69` so counter `5` is `64` behind the highest delivered counter `69` and evicted from the 64-counter window `6..=69`); verify `lost` increments by `1` at eviction, then inject the *first* copy of counter `5` and expect `out-of-window` refusal (`refusals` increments by `1` and `lost` does not increment a second time). As a control, inject an old duplicate of an already delivered counter (counter `4` at high `69`) and confirm `lost` stays unchanged.
+a|
+* <<req-ssr-e2e-lost-then-refused,Lost frames over 63 counters late count refused>>
+
+| [[case-fg37]]FG37
+| test
+a|
+* *Setup:* Declare senders `A` and `B` with distinct data IDs on the same stateful route and record baseline figures for both.
+* *Stimulus:* Feed a frame from admitted source `B` (expected data ID of `B`) whose header carries the declared data ID of `A`, with valid framing, consistent method fields where applicable and a correct CRC, so that no earlier check refuses it.
+* *Expect:* The wire refuses the frame as an identity mismatch (confirm the refusal kind before comparing figures), and every figure of `A` and of `B` equals its baseline.
+a|
+* <<req-ssr-e2e-mismatch-no-figures,Identity-mismatch refused frames alter no sender figures>>
+
+| [[case-fgh1]]FGH1
+| heap-window
+a|
+* *Stimulus:* Inside a heap window with storage-address, allocation, deallocation, and wait probes installed, drive a long multi-sender receive sequence with losses, restarts, and adoptions.
+* *Per-sender figures:* Confirm fixed-size, E2E-wire-owned storage per sender.
+* *Arrival history & completeness metadata:* Confirm both reside in bounded, initialization-provided storage and perform zero runtime allocations, zero runtime frees, and zero runtime waits.
+a|
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-fixed-storage,E2E wire keeps per-sender figures in fixed storage>>
+* <<diagnostic-figures.adoc#req-ssr-e2e-figures-own-storage,E2E wire gives each sender dedicated figure storage>>
+* <<req-ssr-e2e-history-bounded,Arrival history is kept in bounded storage>>
+* <<req-ssr-e2e-completeness-bounded,Arrival-history completeness metadata is kept in bounded storage>>
+* <<req-ssr-e2e-history-init-storage,Arrival history uses initialization-provided storage>>
+* <<req-ssr-e2e-completeness-init-storage,Arrival-history completeness metadata is kept in initialization-provided storage>>
+* <<req-ssr-e2e-history-no-runtime-allocation,Arrival history adds no runtime allocation>>
+* <<req-ssr-e2e-completeness-no-runtime-allocation,No runtime allocation for arrival-history completeness metadata>>
+* <<req-ssr-e2e-history-no-runtime-freeing,Arrival history adds no runtime freeing>>
+* <<req-ssr-e2e-completeness-no-runtime-freeing,No runtime freeing for arrival-history completeness metadata>>
+* <<req-ssr-e2e-history-no-runtime-waiting,Arrival history adds no runtime waiting>>
+* <<req-ssr-e2e-completeness-no-runtime-waiting,No runtime waiting for arrival-history completeness metadata>>
+
+| [[case-fgh2]]FGH2
+| test
+a|
+* Read the `never-arrived` count and its completeness indication concurrently with incarnation adoptions; expect every observed pair to come from one consistent publication.
+a|
+* <<req-ssr-e2e-completeness-read-consistently,E2E wire reads counts and completeness indications consistently>>
+|===
+
+[[sec-e2e-hops-and-selection]]
+=== Multi-hop forwarding survival
+
+End-to-end protection runs endpoint-to-endpoint across every allowed Streamer hop, and two scopes meet there.
+
+* *What forwarding keeps:* a Streamer forwards every payload byte and the payload encoding identifier unchanged, whether or not the CRC covers a byte, and runs no E2E check of its own.
+* *What the endpoint detects:* the receiving E2E wire refuses as `corrupt` a frame with a corruption-class failure in a byte that the CRC covers. Under the native protection composition, padding and the inner alignment gap are outside the CRC, so a change confined to them carries no meaning and need not change the endpoint's verdict; forwarding still keeps those bytes unchanged.
+
+The route-selection rules that follow in <<sec-e2e-route-selection,optional E2E route selection>> decide where the E2E wire runs at all.
+
+.Multi-hop preservation and route-protection selection
+[cols="2,4,3",options="header"]
+|===
+| Role or policy | Required behavior | Governing rules
+
+| Multi-hop forwarding survival
+| Streamer forwards every payload byte and the encoding identifier unchanged across legs with different envelopes or middleware, without replacing, recomputing, or checking CRC-covered bytes; the receiving endpoint refuses as `corrupt` a frame with a corruption-class failure in a CRC-covered byte, and a change confined to native padding or the alignment gap need not change its verdict.
+| <<req-ssr-e2e-survives-hops,Protection survives hops>>; <<req-ssr-e2e-corruption-detected,inter-hop corruption detected>>; <<req-ssr-e2e-streamer-keeps-protection-intact,Streamer keeps protection intact>>; <<req-ssr-e2e-endpoint-refuses-corrupt,endpoint refuses corrupt>>; <<req-ssr-e2e-streamer-keeps-covered,preserves covered bytes>>; <<req-ssr-e2e-streamer-no-replace-covered,never replaces>>; <<req-ssr-e2e-streamer-no-recompute-covered,never recomputes>>; <<req-ssr-e2e-streamer-no-own-e2e-check,no own E2E check>>
+
+| Optional protection selection
+| Element requires E2E protection on no route outside strict-mode black-channel rules and never mandates the E2E wire where the integrator declares its own protection.
+| <<req-ssr-e2e-not-required,Optional outside strict black-channel>>; <<req-ssr-e2e-not-mandated-wire,never mandates E2E wire>>
+|===
+
+[.rule-id]
+~<<req-ssr-e2e-survives-hops,[req&#126;ssr-e2e-survives-hops&#126;1]>>~
+
+[[req-ssr-e2e-survives-hops]]
+[.specitem,oft-sid="req~ssr-e2e-survives-hops~1",oft-title="Protection survives every allowed hop",oft-needs="impl,utest",oft-tags="SafetyStreamer,SafetyE2eWire"]
+--
+*Forwarding.*
+The Streamer *MUST* preserve the receiving E2E wire's verdict in equivalent receiver state across every allowed hop of a protected frame, including hops between different envelopes or middleware bindings.
+
+This verdict preservation rests on the separate forwarding duties that keep every payload byte and payload encoding identifier unchanged without negotiation or transcoding (xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-byte-identity[Streamer preserves payload bytes unchanged across hops], xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-identifier-identity[Streamer preserves payload encoding identifiers across hops], xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-no-automatic-negotiation[Streamer performs no automatic negotiation across hops], xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-no-transcoding[Streamer performs no transcoding on any hop], xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-byte-identity[forwarding keeps payload bytes unchanged per hop], xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-identifier-identity[forwarding keeps encoding identifier unchanged per hop], xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-no-automatic-negotiation[forwarding performs no automatic negotiation on any hop], xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-no-transcoding[forwarding performs no transcoding on any hop]).
+Forwarding is not narrowed: the Streamer keeps every payload byte unchanged, whether the CRC covers it or not, and a byte's exclusion from the CRC gives no permission to rewrite it.
+
+*What survival means.*
+An intact frame that the receiving wire would admit when delivered without the hop is admitted after the hop, in an equivalent receiver state.
+Survival is not a promise that every forwarded frame passes: a repeat or an otherwise inadmissible frame is still refused under its own rule, and a frame that reaches the receiving wire with a corruption-class failure in covered bytes is refused as corrupt (<<req-ssr-e2e-endpoint-refuses-corrupt,E2E receiver refuses inter-hop corrupted frames as corrupt>>), because the unchanged bytes carry those faults to the endpoint.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer
+Verification:: test (<<case-mh1,MH1>>)
+
+*Rationale.*
+A forwarder forwards a frame's identifiers and payload bytes unchanged (xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-byte-identity[Streamer preserves payload bytes unchanged across hops], xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-identifier-identity[Streamer preserves payload encoding identifiers across hops], xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-no-automatic-negotiation[Streamer performs no automatic negotiation across hops], xref:../../../../../../up-l2/streamer/forwarding-and-payloads.adoc#req-up-streamer-no-transcoding[Streamer performs no transcoding on any hop], xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-byte-identity[forwarding keeps payload bytes unchanged per hop], xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-identifier-identity[forwarding keeps encoding identifier unchanged per hop], xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-no-automatic-negotiation[forwarding performs no automatic negotiation on any hop], xref:../../../../../elements/up-rust/forwarding-primitives.adoc#req-ssr-element-carrier-no-transcoding[forwarding performs no transcoding on any hop]).
+So a check over those bytes at the receiving endpoint covers every hop before it.
+The Streamer holds no part of the protection, so it can neither restore it nor vouch for it, and detection is the receiving wire's.
+Under the native protection composition, padding and the gap carry no meaning, so a change confined to them changes no value; leaving them out of the CRC narrows what detection promises, and forwarding still keeps them unchanged.
+
+[.rule-id]
+~<<req-ssr-e2e-corruption-detected,[req&#126;ssr-e2e-corruption-detected&#126;2]>>~
+
+[[req-ssr-e2e-corruption-detected]]
+[.specitem,oft-sid="req~ssr-e2e-corruption-detected~2",oft-title="At the receiving endpoint, the E2E wire detects, within the selected profile's residual-error analysis, a covered byte of a protected frame that reaches it after being corrupted between hops",oft-needs="impl,utest",oft-tags="SafetyStreamer,SafetyE2eWire"]
+--
+For a frame protected by the E2E wire that reaches the receiving E2E wire, the E2E wire *MUST* detect at the receiving endpoint the corruption between hops of one of that frame's bytes that the CRC covers (the first and second classes of the clause "Detection under the native protection composition" below, or any payload byte on a serialized inner wire), within the residual-error analysis of the selected profile.
+
+A frame that an earlier physical or metadata gate stops before it reaches the receiving E2E wire receives no wire verdict and is outside this item; the forwarding obligation to keep every payload byte unchanged, covered or not, stays separate (<<req-ssr-e2e-survives-hops,protection survives every allowed hop>>, <<req-ssr-e2e-streamer-keeps-covered,Streamer alters no covered byte>>).
+
+*Detection under the native protection composition.*
+For a frame of the native protection composition (<<inner-wire-wrapping.adoc#req-ssr-e2e-wraps-any-wire,E2E wraps conforming same-type ordinary wires>>, "The native protection composition"), the frame's bytes fall into three classes:
+
+. *Bytes fed to the CRC:* the header octets before the stored CRC (`[0,24)` on a topic, `[0,40)` on an RPC route) and the octets of the value's meaningful spans.
+. *Stored check octets:* the stored CRC (`[24,32)` or `[40,48)`), which is not fed to the CRC but is compared with its result.
+. *Bytes with no detection promise:* the value's padding and the inner alignment gap, which are neither fed to the CRC nor compared.
+
+In these items a byte that the CRC *covers* is a byte of the first or second class.
+A corruption between hops of such a byte is detected at the receiving endpoint, within the residual-error analysis of the selected profile; for example, the known-answer NV10 differs from the valid WV03 only in octet 47, a stored check octet, and is corrupt.
+A change confined to the third class changes no value, because those bytes carry no meaning, and no verdict, and it is outside that promise.
+For a serialized inner wire every payload byte is in the first or second class, and the promise is unchanged.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire, for its check at the receiving endpoint
+Verification:: fault-injection (<<case-mh2,MH2>>)
+
+[.rule-id]
+~<<req-ssr-e2e-streamer-keeps-protection-intact,[req&#126;ssr-e2e-streamer-keeps-protection-intact&#126;1]>>~
+
+[[req-ssr-e2e-streamer-keeps-protection-intact]]
+[.specitem,oft-sid="req~ssr-e2e-streamer-keeps-protection-intact~1",oft-title="The Streamer keeps the E2E wire's protection of each frame that it forwards intact between hops",oft-needs="impl,utest",oft-tags="SafetyStreamer,SafetyE2eWire"]
+--
+*Detection.*
+So that a byte of a frame protected by the E2E wire that is corrupted between hops is detected at the receiving endpoint (<<req-ssr-e2e-corruption-detected,E2E receiver detects inter-hop protected-frame byte corruption>>), the Streamer *MUST* keep the E2E wire's protection of each such frame that it forwards intact between hops.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mh3,MH3>>)
+
+[.rule-id]
+~<<req-ssr-e2e-endpoint-refuses-corrupt,[req&#126;ssr-e2e-endpoint-refuses-corrupt&#126;1]>>~
+
+[[req-ssr-e2e-endpoint-refuses-corrupt]]
+[.specitem,oft-sid="req~ssr-e2e-endpoint-refuses-corrupt~1",oft-title="At the receiving endpoint, the E2E wire refuses as corrupt a frame of which a byte was corrupted between hops",oft-needs="impl,utest",oft-tags="SafetyStreamer,SafetyE2eWire"]
+--
+The E2E wire *MUST* refuse as corrupt, at the receiving endpoint, a frame that reaches the receiving wire with a corruption-class failure in a byte that the CRC covers (any payload byte on a serialized inner wire; under the native protection composition, a header octet fed to the CRC, a stored check octet compared with the CRC result, or a meaningful-span octet, as <<req-ssr-e2e-corruption-detected,E2E receiver detects inter-hop protected-frame byte corruption>> classes them), as xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-length-crc-corrupt[Length or CRC mismatches are refused as corrupt] and xref:../../../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-native-corruption-checks[native composition refuses corruption-class failures as corrupt] state.
+
+This is the endpoint's part of the detection that the Streamer and the E2E wire ensure between them (<<req-ssr-e2e-corruption-detected,E2E receiver detects inter-hop protected-frame byte corruption>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the E2E wire, for its check at the receiving endpoint
+Verification:: fault-injection (<<case-mh4,MH4>>)
+
+[.rule-id]
+~<<req-ssr-e2e-streamer-keeps-covered,[req&#126;ssr-e2e-streamer-keeps-covered&#126;1]>>~
+
+[[req-ssr-e2e-streamer-keeps-covered]]
+[.specitem,oft-sid="req~ssr-e2e-streamer-keeps-covered~1",oft-title="The Streamer alters, replaces and recomputes no byte that the E2E wire's CRC covers, and runs no end-to-end check of its own",oft-needs="impl,utest",oft-tags="SafetyStreamer,SafetyE2eWire"]
+--
+The Streamer *MUST NOT* alter any byte that the E2E wire's CRC covers, so that any corruption reaches the receiving endpoint's CRC check.
+
+This is the Streamer's part of the detection that the Streamer and the E2E wire ensure between them (<<req-ssr-e2e-corruption-detected,E2E receiver detects inter-hop protected-frame byte corruption>>).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mh5,MH5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-streamer-no-replace-covered,[req&#126;ssr-e2e-streamer-no-replace-covered&#126;1]>>~
+
+[[req-ssr-e2e-streamer-no-replace-covered]]
+[.specitem,oft-sid="req~ssr-e2e-streamer-no-replace-covered~1",oft-title="The Streamer replaces no byte that the E2E wire's CRC covers",oft-needs="impl,utest",oft-tags="SafetyStreamer,SafetyE2eWire"]
+--
+Of the detection that the Streamer and the E2E wire ensure between them (<<req-ssr-e2e-corruption-detected,E2E receiver detects inter-hop protected-frame byte corruption>>), the Streamer *MUST NOT* replace any byte that the E2E wire's CRC covers, so that any corruption reaches the receiving endpoint's CRC check.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mh5,MH5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-streamer-no-recompute-covered,[req&#126;ssr-e2e-streamer-no-recompute-covered&#126;1]>>~
+
+[[req-ssr-e2e-streamer-no-recompute-covered]]
+[.specitem,oft-sid="req~ssr-e2e-streamer-no-recompute-covered~1",oft-title="The Streamer recomputes no byte that the E2E wire's CRC covers",oft-needs="impl,utest",oft-tags="SafetyStreamer,SafetyE2eWire"]
+--
+Of the detection that the Streamer and the E2E wire ensure between them (<<req-ssr-e2e-corruption-detected,E2E receiver detects inter-hop protected-frame byte corruption>>), the Streamer *MUST NOT* recompute any byte that the E2E wire's CRC covers, so that any corruption reaches the receiving endpoint's CRC check.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mh5,MH5>>)
+
+[.rule-id]
+~<<req-ssr-e2e-streamer-no-own-e2e-check,[req&#126;ssr-e2e-streamer-no-own-e2e-check&#126;1]>>~
+
+[[req-ssr-e2e-streamer-no-own-e2e-check]]
+[.specitem,oft-sid="req~ssr-e2e-streamer-no-own-e2e-check~1",oft-title="The Streamer runs no end-to-end check of its own",oft-needs="impl,utest",oft-tags="SafetyStreamer,SafetyE2eWire"]
+--
+Of the detection that the Streamer and the E2E wire ensure between them (<<req-ssr-e2e-corruption-detected,E2E receiver detects inter-hop protected-frame byte corruption>>), the Streamer *MUST NOT* run an end-to-end check of its own.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the Streamer
+Verification:: fault-injection (<<case-mh5,MH5>>)
+
+[[sec-e2e-route-selection]]
+=== Optional E2E route selection
+
+[.rule-id]
+~<<req-ssr-e2e-not-required,[req&#126;ssr-e2e-not-required&#126;1]>>~
+
+[[req-ssr-e2e-not-required]]
+[.specitem,oft-sid="req~ssr-e2e-not-required~1",oft-title="The element requires end-to-end protection on no route, outside strict mode's black-channel rule",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*No universal duty.*
+The element *MUST NOT* refuse a route because it has no end-to-end protection, at any integrity level and in any state of strict mode, except as the next paragraph states.
+
+*A black channel.*
+In strict mode's Enforce and Locked states, an ASIL route over a transport that the integrator classifies as a black channel is refused where it names no protection (xref:../../../../../elements/up-rust/strict-mode/enforce-capability-and-selections.adoc#req-ssr-strict-rule-black-channel[Enforce refuses unprotected ASIL route over black channel]).
+Naming the integrator's own protection meets that rule, and so does selecting the E2E wire for the route.
+
+*A route that selects the E2E wire.*
+A route selects the E2E wire by its declaration at setup.
+What an item requires of the E2E wire on a route applies only where that route selects the wire.
+What an item requires of the element or the Streamer for a frame that the E2E wire protects applies to each frame that the wire encoded on such a route, on every hop that carries it.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-mh6,MH6>>)
+
+*Rationale.*
+Which routes need end-to-end protection is the integrator's decision for the item, in ISO 26262's sense (xref:../../../../../elements/up-rust/assumptions-of-use/e2e-selection-and-mechanisms.adoc#aou-seooc-e2e-protection[the integrator decides which routes need end-to-end protection]).
+Requiring it in the element would make protection a condition even of routes that need none.
+
+[.rule-id]
+~<<req-ssr-e2e-not-mandated-wire,[req&#126;ssr-e2e-not-mandated-wire&#126;1]>>~
+
+[[req-ssr-e2e-not-mandated-wire]]
+[.specitem,oft-sid="req~ssr-e2e-not-mandated-wire~1",oft-title="The element requires no route's protection to be the E2E wire",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*No universal duty.*
+The element *MUST NOT* require that a route's protection be the E2E wire.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-mh7,MH7>>)
+
+[[sec-e2e-hops-and-selection-verification]]
+=== Verification cases for multi-hop forwarding and route selection
+
+Cases `MH1`–`MH5` verify <<sec-e2e-hops-and-selection,multi-hop forwarding survival>>, and cases `MH6` and `MH7` verify <<sec-e2e-route-selection,optional E2E route selection>>.
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-mh1]]MH1
+| test
+a|
+* *Pass:* Forward intact, otherwise admissible E2E-protected frames through both a Streamer forwarding test double and the ASIL Streamer across legs with differing envelopes and middleware bindings; expect forwarded payload bytes and payload encoding identifier to be identical to the sent ones, and expect each frame to pass E2E verification at the receiving endpoint in a receiver state equivalent to that of a direct-delivery control.
+* *Rejection controls:* Forward a repeat of an already delivered frame and a frame with a covered byte corrupted before the hop; expect the endpoint to refuse them as a repeat and as corrupt, exactly as it would without the hop.
+a|
+* <<req-ssr-e2e-survives-hops,Protection survives every allowed hop>>
+
+| [[case-mh2]]MH2
+| fault-injection
+a|
+* Corrupt a byte fed to the CRC between hops (and flip a covered field bit under native protection composition); expect the receiving endpoint to detect corruption and refuse the frame as `corrupt`.
+* Apply the known-answer NV10 mutation between hops (WV03 with only octet 47, a stored check octet, changed); expect `corrupt`.
+* Under native protection composition, flip only padding or alignment-gap bytes between hops; expect unchanged value and acceptance with the forwarder forwarding bytes verbatim.
+a|
+* <<req-ssr-e2e-corruption-detected,E2E receiver detects inter-hop protected-frame byte corruption>>
+
+| [[case-mh3]]MH3
+| fault-injection
+a|
+* Forward protected frames across Streamer hops with an inter-hop corruption injected in a CRC-covered byte (serialized payload or protected-native header/meaningful-span byte); confirm the Streamer forwards E2E protection intact so the receiving endpoint detects and refuses the corrupted frame.
+a|
+* <<req-ssr-e2e-streamer-keeps-protection-intact,Streamer keeps forwarded E2E protection intact between hops>>
+
+| [[case-mh4]]MH4
+| fault-injection
+a|
+* Inject an inter-hop corruption-class failure in a CRC-covered byte (serialized payload or protected-native header/meaningful-span byte) that reaches the receiving wire; expect explicit `corrupt` refusal at the receiving E2E endpoint. Keep the protected-native padding/alignment-gap-only mutation control accepted without refusal (as in <<case-mh2,MH2>>).
+a|
+* <<req-ssr-e2e-endpoint-refuses-corrupt,E2E receiver refuses inter-hop corrupted frames as corrupt>>
+
+| [[case-mh5]]MH5
+| fault-injection
+a|
+* Forward both corrupted frames and native-composition frames across the Streamer: compare the *complete* forwarded payload byte-for-byte (including native padding and alignment-gap bytes) to verify verbatim physical forwarding identity, and separately confirm that CRC-covered corruptions reach the receiving endpoint's CRC check untouched without the Streamer replacing, recomputing, or running any E2E check of its own.
+a|
+* <<req-ssr-e2e-streamer-keeps-covered,Streamer preserves E2E CRC bytes without running checks>>
+* <<req-ssr-e2e-streamer-no-replace-covered,Streamer never replaces bytes covered by E2E CRC>>
+* <<req-ssr-e2e-streamer-no-recompute-covered,Streamer never recomputes bytes covered by E2E CRC>>
+* <<req-ssr-e2e-streamer-no-own-e2e-check,Streamer runs no end-to-end check of its own>>
+
+| [[case-mh6]]MH6
+| test
+a|
+* Verify setup admits:
+** an ASIL route without E2E protection in Off and Report strict-mode states;
+** an ASIL route without E2E protection over a non-black-channel transport in Enforce and Locked states;
+** an ASIL route over a black-channel transport naming the integrator's own protection; and
+** an ASIL route over a black-channel transport selecting the E2E wire.
+* *Paired refusal control (the exception):* in Enforce and in Locked, configure an otherwise eligible ASIL route over a black-channel transport that names no protection, keeping every other input fixed; expect setup refusal (xref:../../../../../elements/up-rust/strict-mode/enforce-capability-and-selections.adoc#req-ssr-strict-rule-black-channel[Enforce refuses unprotected ASIL route over black channel]). An implementation that admits every route fails this control.
+a|
+* <<req-ssr-e2e-not-required,End-to-end protection is optional outside strict black-channel rules>>
+
+| [[case-mh7]]MH7
+| test
+a|
+* In Enforce and Locked strict-mode states, configure an ASIL route over a black-channel transport declaring the integrator's own protection instead of the E2E wire; expect setup admission to succeed.
+* *Paired refusal control:* with every other input fixed, remove the integrator's protection declaration so the route names no protection; expect setup refusal, as in the paired control of <<case-mh6,MH6>>, so that admission in the first trial is attributable to the declared protection rather than to admitting every route.
+a|
+* <<req-ssr-e2e-not-mandated-wire,Element never mandates E2E wire for route protection>>
+|===

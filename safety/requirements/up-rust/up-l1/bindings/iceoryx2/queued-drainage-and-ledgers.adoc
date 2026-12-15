@@ -1,0 +1,601 @@
+= iceoryx2 queued drainage, ledgers and return realization
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+Existing queued data—data still in the queue of an active or retired iceoryx2 connection, so not data removed by a policy-authorized pressure discard (<<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-pressure-discard-permitted,permitted discard of unread unheld retired connections>>)—drains by acquisition after reserving both owner and return capacity, followed by the applicable admission path: physical, metadata and delivery admission for a valid sample, or the refusal path for a sample that fails physical or metadata admission.
+It is never blocked indefinitely by a failed replacement connection, and a maintenance receive never silently consumes it.
+The binding maintains three strictly separate ledgers—sample credit (`H_used`, bounded by `H`), conservative per-connection endpoint-access count (`n`), and physical connection/view arena occupancy (`S_used`, bounded by the baseline `S = A + E`, or by the separately declared peak `S_peak` where an overlapped construction/reclamation alternative is selected)—so returning a last sample never destroys its connection and retiring a connection never fabricates a sample credit.
+
+A connection passes through three stages, and this page names them consistently.
+_Removal_ takes it out of active membership; from then on it is _retired_.
+A retired connection can stay _retired and still charged_ in `S_used` for as long as it is dormant.
+Only _safe destruction_ of the retired connection ends that charge; the item titles below call this step "safe connection retirement".
+`S` always means the baseline bound `A + E`, which bounds `S_used` under the baseline reclaim-complete-before-construct schedule; the changing occupancy is `S_used`.
+Where a build selects an explicitly declared overlapped construction/reclamation alternative instead, `S_used` can exceed `S` during the overlap and is bounded by that alternative's separately declared expanded slot bound, written `S_peak` on this page (<<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-overlap-resources-declared,overlap resources declared>>, <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-overlap-resources-bounded,overlap resources bounded>>; tested under <<receive-budgets-and-reclamation.adoc#case-rm34,RM34>>).
+Because stock iceoryx2 `0.9.3` returns samples inline under a per-port mutex, claiming this profile requires selecting a build whose exact evidence establishes every mandatory receive-budget, retirement, and independent-return outcome (<<sec-iox2-dc-realization,mandatory outcomes and return realization selection>>), either through the selected per-cell independent-context and temporal-producer protocol or an equally evidenced alternative with independently executable operations.
+
+Part of xref:README.adoc[iceoryx2 binding requirements].
+
+[[sec-iox2-drainage-and-charges]]
+== Queued-data drainage, charge ledgers and selected return realization
+
+.Drainage boundaries, separate ledgers and build realization
+[cols="2,4,3",options="header"]
+|===
+| Topic | Required binding behavior | Rules
+
+| Queued-data drainage & maintenance receives
+| Reserve owner and return capacity before each draining acquisition; run normal physical, metadata, delivery, and refusal admission; keep draining even after a failed replacement creation; never silently consume or discard application samples during maintenance receives.
+| <<req-ssr-binding-iceoryx2-normal-drainage,physical admission>>; <<req-ssr-binding-iceoryx2-drainage-metadata-admission,metadata admission>>; <<req-ssr-binding-iceoryx2-drainage-delivery-admission,delivery admission>>; <<req-ssr-binding-iceoryx2-drainage-refusal-admission,refusal admission>>; <<req-ssr-binding-iceoryx2-drainage-owner-capacity-reserved,owner capacity>>; <<req-ssr-binding-iceoryx2-drainage-return-capacity-reserved,return capacity>>; <<req-ssr-binding-iceoryx2-drainage-not-blocked,not blocked by fail>>; <<req-ssr-binding-iceoryx2-maintenance-no-consume,no silent consume>>; <<req-ssr-binding-iceoryx2-maintenance-no-discard,no silent discard>>
+
+| Three separate ledgers (`H_used`, `n[s]`, `S_used`)
+| End the sample charge (`H_used`) once on actual sample return, and the connection and local-view charge (`S_used`) once on safe destruction of a retired connection; removal alone ends no charge, and a dormant retired connection can stay retired and still charged in `S_used` without holding sample credit while process infrastructure stays retained; keep `H_used`, `n[s]`, and `S_used` (bounded by the baseline `S = A + E`, or by the declared `S_peak` of a selected overlapped alternative) separate so returning a last sample never destroys the connection and retiring a connection never fabricates an `H` credit.
+| <<req-ssr-binding-iceoryx2-charges,charged dormancy permitted>>; <<req-ssr-binding-iceoryx2-sample-return-ends-charge-once,return ends H once>>; <<req-ssr-binding-iceoryx2-safe-retire-ends-conn-charge-once,retire ends S once>>; <<req-ssr-binding-iceoryx2-separate-ledgers,separate H/n/S>>; <<req-ssr-binding-iceoryx2-last-sample-no-destroy,last sample no destroy>>; <<req-ssr-binding-iceoryx2-retire-no-fabricate-credit,retire no H credit>>
+
+| Mandatory outcomes & selected realization
+| Claim the profile only for a build whose exact evidence establishes every mandatory receive-budget, retirement, and independent-return outcome; where the selected per-cell protocol is chosen, satisfy every concrete protocol rule.
+| <<req-ssr-binding-iceoryx2-build-establishes-outcomes,mandatory outcomes>>; <<req-ssr-binding-iceoryx2-selected-realization,selected realization>>
+|===
+
+.Selected per-cell realization — why `H_used`, `n[s]`, and `S_used` stay separate
+====
+Suppose connection slot `s` holds 1 borrowed sample (`H_used = 1`, `n[s] = 1`, `S_used = 1`).
+
+. The application drops that last sample and return context `R[c]` completes its return in distinct steps: `R[c]` commits completion to the endpoint's completion queue while holding `P[s]`, releases `P[s]` to `P[s] = FREE`, inerts its cell fields, performs the final `Release` decrement of `n[s]` from `1` to `0`, and finally stores whole-cell phase `DONE`—it is that whole-cell `DONE` completion (not queue publication alone) that ends the sample's `H` charge once (`+H_used -> 0+`, with `T` later reclaiming the cell via cell-phase transitions `+DONE -> FREE -> RESERVED+` without creating a second credit). Slot `s` remains open (or, if retired, can remain retired and still charged) and stays charged in `S_used` (`S_used = 1`)—returning the last sample never destroys the connection (<<req-ssr-binding-iceoryx2-last-sample-no-destroy,last sample no destroy>>).
+. Later, if `s` is removed (so retired) and then safely destroyed, `S_used` decrements by `1` at the safe destruction, not at the removal, while `H_used` stays untouched—retiring a connection never fabricates a sample credit (<<req-ssr-binding-iceoryx2-retire-no-fabricate-credit,retire no H credit>>).
+====
+
+[[sec-iox2-dc-drainage]]
+=== Queued-data drainage and maintenance receives
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-normal-drainage,[req&#126;ssr-binding-iceoryx2-normal-drainage&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-normal-drainage]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-normal-drainage~1",oft-title="On iceoryx2, existing queued data drains through normal physical admission after owner and return capacity are reserved",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* drain existing queued data through normal physical admission after reserving owner and return capacity before acquisition.
+Existing queued data is data still in a connection's queue; data removed by a policy-authorized pressure discard (<<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-pressure-discard-permitted,permitted discard of unread unheld retired connections>>) is no longer queued and is outside this item.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc1,DC1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-drainage-metadata-admission,[req&#126;ssr-binding-iceoryx2-drainage-metadata-admission&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-drainage-metadata-admission]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-drainage-metadata-admission~1",oft-title="On iceoryx2, existing queued data drains through normal metadata admission after owner and return capacity are reserved",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* drain existing queued data through normal metadata admission after reserving owner and return capacity before acquisition.
+Existing queued data is as <<req-ssr-binding-iceoryx2-normal-drainage,Queued drainage uses physical admission after reservation>> delimits it; metadata admission applies to a sample that passed physical admission.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc2,DC2>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-drainage-delivery-admission,[req&#126;ssr-binding-iceoryx2-drainage-delivery-admission&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-drainage-delivery-admission]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-drainage-delivery-admission~1",oft-title="On iceoryx2, existing queued data drains through normal delivery admission after owner and return capacity are reserved",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* drain existing queued data through normal delivery admission after reserving owner and return capacity before acquisition.
+Existing queued data is as <<req-ssr-binding-iceoryx2-normal-drainage,Queued drainage uses physical admission after reservation>> delimits it; delivery admission applies to a sample that passed physical and metadata admission.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc3,DC3>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-drainage-refusal-admission,[req&#126;ssr-binding-iceoryx2-drainage-refusal-admission&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-drainage-refusal-admission]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-drainage-refusal-admission~1",oft-title="On iceoryx2, existing queued data drains through normal refusal admission after owner and return capacity are reserved",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST* drain existing queued data through normal refusal admission after reserving owner and return capacity before acquisition.
+Existing queued data is as <<req-ssr-binding-iceoryx2-normal-drainage,Queued drainage uses physical admission after reservation>> delimits it; the refusal path applies to a sample that fails physical or metadata admission.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc4,DC4>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2.adoc#req-binding-iceoryx2-drainage-refusal[Queued admission refusal during drainage]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-drainage-owner-capacity-reserved,[req&#126;ssr-binding-iceoryx2-drainage-owner-capacity-reserved&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-drainage-owner-capacity-reserved]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-drainage-owner-capacity-reserved~1",oft-title="On iceoryx2, owner capacity is reserved before each acquisition that drains existing queued data",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+Before each acquisition by which it drains existing queued data, the iceoryx2 binding *MUST* reserve owner capacity.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dcq1,DCQ1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-drainage-return-capacity-reserved,[req&#126;ssr-binding-iceoryx2-drainage-return-capacity-reserved&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-drainage-return-capacity-reserved]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-drainage-return-capacity-reserved~1",oft-title="On iceoryx2, return capacity is reserved before each acquisition that drains existing queued data",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+Before each acquisition by which it drains existing queued data, the iceoryx2 binding *MUST* reserve return capacity.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dcq1,DCQ1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-drainage-not-blocked,[req&#126;ssr-binding-iceoryx2-drainage-not-blocked&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-drainage-not-blocked]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-drainage-not-blocked~1",oft-title="On iceoryx2, a failed replacement-connection creation never indefinitely prevents drainage of existing connections",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On the iceoryx2 binding, failed creation of a replacement connection *MUST NOT* indefinitely prevent drainage of existing connections.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, fault-injection (<<case-dc1,DC1>>, <<case-dc7,DC7>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2.adoc#req-binding-iceoryx2-independent-drainage[Queue drainage after failed replacement]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-maintenance-no-consume,[req&#126;ssr-binding-iceoryx2-maintenance-no-consume&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-maintenance-no-consume]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-maintenance-no-consume~1",oft-title="On iceoryx2, a maintenance receive does not silently consume application samples",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On the iceoryx2 binding, a maintenance receive *MUST NOT* silently consume application samples.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc8,DC8>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2.adoc#req-binding-iceoryx2-maintenance-preserves-sample[Queued sample protection during maintenance]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-maintenance-no-discard,[req&#126;ssr-binding-iceoryx2-maintenance-no-discard&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-maintenance-no-discard]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-maintenance-no-discard~1",oft-title="On iceoryx2, a maintenance receive does not silently discard application samples",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On the iceoryx2 binding, a maintenance receive *MUST NOT* silently discard application samples.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dcq1,DCQ1>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2.adoc#req-binding-iceoryx2-maintenance-preserves-sample[Queued sample protection during maintenance]
+
+[[sec-iox2-dc-ledgers]]
+=== Separate ledgers (`H_used`, `n[s]`, and `S_used`)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-charges,[req&#126;ssr-binding-iceoryx2-charges&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-charges]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-charges~1",oft-title="On iceoryx2, a dormant retired connection may remain bounded and charged in S without holding sample credit",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On the iceoryx2 binding, a dormant retired connection *MAY* remain bounded and charged without holding a returned sample's credit.
+Three connection stages are distinct here (compare the ledger example above): removal from active membership, after which the connection is retired; charged dormancy, in which the retired connection stays bounded and charged in `S`; and completed safe destruction, the "safe connection retirement" that ends the separate connection and local-view charge once under <<req-ssr-binding-iceoryx2-safe-retire-ends-conn-charge-once,Safe connection retirement ends connection charge once>>.
+Actual sample return ending only that sample's charge once is stated in <<req-ssr-binding-iceoryx2-sample-return-ends-charge-once,Actual sample return ends sample's charge once>>, while service, port, node and startup infrastructure remain retained for the life of the process (xref:../../runtime/runtime-retention.adoc#req-ssr-binding-infrastructure-kept[each binding keeps permanent infrastructure allocated for life], xref:../../runtime/runtime-retention.adoc#req-ssr-binding-infrastructure-attached[each binding keeps permanent infrastructure attached for life], xref:../../runtime/runtime-retention.adoc#req-ssr-binding-local-connection-retirement-permitted[binding retires local connections only under Class 2] and xref:../../runtime/runtime-retention.adoc#req-ssr-binding-local-connection-release-permitted[binding releases retired connections only under Class 2]).
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc1,DC1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-sample-return-ends-charge-once,[req&#126;ssr-binding-iceoryx2-sample-return-ends-charge-once&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-sample-return-ends-charge-once]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-sample-return-ends-charge-once~1",oft-title="On actual sample return, the iceoryx2 binding ends only that sample's charge once",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On actual sample return, the iceoryx2 binding *MUST* end only that sample's charge once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc10,DC10>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2.adoc#req-binding-iceoryx2-credit-at-return[Credit restoration at physical return] +
+xref:../../../../../../up-l1/bindings/iceoryx2.adoc#req-binding-iceoryx2-credit-once[At-most-once acquisition credit restoration]
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-safe-retire-ends-conn-charge-once,[req&#126;ssr-binding-iceoryx2-safe-retire-ends-conn-charge-once&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-safe-retire-ends-conn-charge-once]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-safe-retire-ends-conn-charge-once~1",oft-title="On safe connection retirement, the iceoryx2 binding ends the separate connection and local-view charge once",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+On safe connection retirement, the iceoryx2 binding *MUST* end the separate connection and local-view charge once.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc11,DC11>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-separate-ledgers,[req&#126;ssr-binding-iceoryx2-separate-ledgers&#126;2]>>~
+
+[[req-ssr-binding-iceoryx2-separate-ledgers]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-separate-ledgers~2",oft-title="On iceoryx2, the live sample-credit, endpoint-access and arena-occupancy values `H_used`, `n_s` and `S_used` stay separate ledgers",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The capacity variables `A`, `E`, `S`, `Q` and `H` are as defined in <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-expired-buffer,receive-budget capacity definitions>>.
+On the iceoryx2 binding, the live sample credit in use (`H_used`), the conservative per-connection endpoint-access count (`n[s]`) and the live physical connection/view arena occupancy (`S_used`) *MUST* remain separate ledgers.
+`H` and `S = A + E` are the setup bounds of the first and third ledgers, not ledgers themselves; where an overlapped construction/reclamation alternative is selected, the bound of `S_used` is its declared `S_peak` instead of `S`.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc12,DC12>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-last-sample-no-destroy,[req&#126;ssr-binding-iceoryx2-last-sample-no-destroy&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-last-sample-no-destroy]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-last-sample-no-destroy~1",oft-title="On iceoryx2, returning a last sample does not by itself destroy a connection",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST NOT* destroy a connection solely because a last sample is returned.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dcq1,DCQ1>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-retire-no-fabricate-credit,[req&#126;ssr-binding-iceoryx2-retire-no-fabricate-credit&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-retire-no-fabricate-credit]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-retire-no-fabricate-credit~1",oft-title="On iceoryx2, retiring a connection does not fabricate a sample credit",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+The iceoryx2 binding *MUST NOT* fabricate a sample credit when retiring a connection.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test (<<case-dc14,DC14>>)
+Refines:: xref:../../../../../../up-l1/bindings/iceoryx2.adoc#req-binding-iceoryx2-credit-at-return[Credit restoration at physical return]
+
+[[sec-iox2-dc-realization]]
+=== Mandatory outcomes and return realization selection
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-build-establishes-outcomes,[req&#126;ssr-binding-iceoryx2-build-establishes-outcomes&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-build-establishes-outcomes]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-build-establishes-outcomes~1",oft-title="To claim the iceoryx2 profile, the binding selects a build whose evidence establishes every mandatory receive-budget, retirement and independent-return outcome",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+To claim conformance to the iceoryx2 binding profile, the iceoryx2 binding *MUST* select a build (<<profile-identity.adoc#req-ssr-binding-iceoryx2-profile,iceoryx2 binding follows one release-specific profile>>) whose exact build and design evidence establishes every mandatory outcome of the iceoryx2 binding's receive-budget, retirement and independent-return requirements listed below—receiver-wide aggregate `H`, `E >= 2H`, stable incarnation identity and unique membership, exact absolute sweep indexing, preflight and reclaim-complete-before-construct scheduling (or an explicitly declared bounded overlap), completion-queue capacity `Kc >= N` across compatible sender and receiver premises, preserved backing for held, pending and forgotten owners, single-counted dropped-connection reporting, separate `H`, `n` and `S` ledgers, whole-owner custody and actual-completion charging, temporal per-queue sole completion production without stealing or replaying any publication, independent same-port and post-producer-release return progress satisfying the return-progress items listed below, and finite setup-bounded execution and manager-destruction resources.
+
+*Mandatory independent-return outcomes and admissible realizations.*
+Stock iceoryx2 0.9.3 returns received samples inline through `+Sample::drop+` under the subscriber's per-port mutex and does not provide port-mutex-free independent sample return or the finite retirement contract of the receive-budget, retirement, and independent-return requirements below:
+
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-expired-buffer,retired capacity covers twice the receiver budget>>
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-aggregate-budget,Shared receiver routes share aggregate retained budget>>
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-unique-membership,Live incarnation holds at most one membership>>
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-retire-once,Connection incarnation retires at most once>>
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-failed-replacement,Failed replacement leaves old incarnation retired>>
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-sweep-index,Retirement sweep removes entry by exact inspected index>>
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-key-reuse,Reused storage key grants no cross-incarnation access>>
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-construction-serialized,On iceoryx2, connection construction is serialized per subscriber>>
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-setup-reservation,Active destination state reserved at setup before use>>
+* <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-reclaim-before-construct,Full-occupancy retirement reclamation completes before replacement construction>>
+* <<setup-envelope.adoc#req-ssr-binding-iceoryx2-setup-envelope,Setup envelope reserves simultaneous submission-queue capacity>>
+* <<setup-envelope.adoc#req-ssr-binding-iceoryx2-checked-arithmetic,Setup validates every sum with checked arithmetic>>
+* <<setup-envelope.adoc#req-ssr-binding-iceoryx2-completion-queue-bound,Independent-return completion-queue capacity Kc at least N>>
+* <<setup-envelope.adoc#req-ssr-binding-iceoryx2-no-silent-shrink,Setup resource failure never shrinks aggregate budget silently>>
+* <<setup-envelope.adoc#req-ssr-binding-iceoryx2-zero-budget-setup,Zero-budget receiver reserves no return contexts>>
+* <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-reclamation-order,Reclamation prefers retired empty unheld connections>>
+* <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-borrowed-backing-preserved,Reclamation preserves held, pending, forgotten owner backing>>
+* <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-no-fatal-on-full,Missing or full reservation bars fatal overflow>>
+* <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-failed-creation-progress,Failed connection creation preserves its actual outcome>>
+* <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-drop-event-once,Dropped-data-connection decision emits a receive-failure event>>
+* <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-drop-event-path,Dropped-data-connection event reserved before the decision>>
+* <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-drop-event-not-recounted,Element-counted drop event not recounted by binding>>
+* <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-no-fabricated-counts,Connection events never fabricate unread-sample counts>>
+* <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-failure-reports-distinct,Failed replacement keeps distinct receive-failure report>>
+* <<req-ssr-binding-iceoryx2-normal-drainage,Queued drainage uses physical admission after reservation>>
+* <<req-ssr-binding-iceoryx2-drainage-not-blocked,Failed replacement never indefinitely blocks existing drainage>>
+* <<req-ssr-binding-iceoryx2-maintenance-no-consume,Maintenance receive never silently consumes application samples>>
+* <<req-ssr-binding-iceoryx2-charges,Dormant retired connection allowed to remain charged>>
+* <<req-ssr-binding-iceoryx2-separate-ledgers,Sample credit, access count, and arena stay separate>>
+* <<req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>
+* <<independent-return-cells.adoc#req-ssr-binding-iceoryx2-cell-contexts,Process-lifetime subscriber infrastructure stays retained>>
+* <<independent-return-cells.adoc#req-ssr-binding-iceoryx2-subscriber-port-created-at-setup,Subscriber port creation at setup>>
+* <<pre-pop-and-drop-publication.adoc#req-ssr-binding-iceoryx2-cell-acquisition,T reserves FREE cell before touching submission queue>>
+* <<producer-arbitration.adoc#req-ssr-binding-iceoryx2-producer-capability,R_c publishes request_s_c true after claiming RETURNING>>
+* <<producer-release-and-accounting.adoc#req-ssr-binding-iceoryx2-producer-release,R_d never retries publication after queue Release commit>>
+* <<cell-reuse-and-teardown.adoc#req-ssr-binding-iceoryx2-cell-reuse,DONE is return context R_c's final access>>
+* <<activation-and-arrival-reporting.adoc#req-ssr-binding-iceoryx2-independent-activations,Platform provides recurring activations for every runnable R_c>>
+* <<activation-and-arrival-reporting.adoc#req-ssr-binding-iceoryx2-evidence-before-claim,Profile claims require complete build and target evidence>>
+
+The rules listed above are the selected entry points for these outcomes, not an exhaustive evidence checklist: evidence for an outcome starts at its entry point and follows that rule's links to every companion duty it relies on, while broader universal preflight evidence remains with <<profile-identity.adoc#sec-scope-iceoryx2-profile-requirement-members,the iceoryx2 binding profile requirement members>> and <<receive-budgets-and-reclamation.adoc#case-rm40,RM40>>.
+Two outcomes named above are governed by companion rules reached that way rather than by an entry-point member above: stable incarnation identity by <<receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-incarnation-identity-stable,incarnation identity stays stable>>, and single-counted dropped-connection reporting by <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-drop-event-at-most-one,at most one event per dropped connection>> beside the member <<reclamation-pressure.adoc#req-ssr-binding-iceoryx2-drop-event-not-recounted,drop event not recounted>>.
+
+Independent same-port and post-producer-release return progress requirements:
+
+* <<sec-scope-iceoryx2-independent-return-outcomes,iceoryx2 independent-return mandatory outcomes>>
+
+An alternative concrete realization is admissible only where exact build and design evidence establishes every mandatory outcome that this item lists and actual independently executable operations satisfying the same safety, ownership, isolation and finite-resource invariants; a generic equivalence assertion never waives a mandatory outcome or supplies missing same-port return progress.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: test, review (<<case-dc15,DC15>>, <<case-dc16,DC16>>)
+
+[.rule-id]
+~<<req-ssr-binding-iceoryx2-selected-realization,[req&#126;ssr-binding-iceoryx2-selected-realization&#126;1]>>~
+
+[[req-ssr-binding-iceoryx2-selected-realization]]
+[.specitem,oft-sid="req~ssr-binding-iceoryx2-selected-realization~1",oft-title="On iceoryx2, the selected admissible independent-return realization is the per-cell context and temporal per-endpoint producer protocol",oft-needs="impl,utest",oft-tags="SafetyIceoryx2"]
+--
+Where the iceoryx2 binding selects the concrete per-cell independent-context and bounded round-robin temporal-producer protocol—the selected admissible realization of the mandatory outcomes that <<req-ssr-binding-iceoryx2-build-establishes-outcomes,Profile build establishes mandatory budget and return outcomes>> lists—it *MUST* select a build and platform composition that satisfy every rule in <<sec-scope-iceoryx2-per-cell-protocol-rules,iceoryx2 per-cell independent-return protocol rules>>.
+
+*Selected concrete independent-return protocol (per-cell contexts and temporal per-endpoint producer grants).*
+The following scope specifies that concrete protocol:
+
+* <<sec-scope-iceoryx2-per-cell-protocol-rules,iceoryx2 per-cell independent-return protocol rules>>
+
+These per-cell rules are additional evidence for the selected realization only; they do not replace the mandatory outcomes of <<req-ssr-binding-iceoryx2-build-establishes-outcomes,Profile build establishes mandatory budget and return outcomes>>, which every realization establishes.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the iceoryx2 binding
+Verification:: review (<<case-dc17,DC17>>)
+
+.Evidence layers for a profile claim
+[cols="2,4,3",options="header"]
+|===
+| Evidence layer | Applies to | Rule or scope
+
+| Mandatory outcomes
+| Every build that claims the profile, whichever realization it selects
+| <<req-ssr-binding-iceoryx2-build-establishes-outcomes,Profile build establishes mandatory budget and return outcomes>> (including its listed receive-budget, retirement, and independent-return entry points); <<sec-scope-iceoryx2-independent-return-outcomes,iceoryx2 independent-return mandatory outcomes>>
+
+| Additional per-cell evidence
+| Only a build that selects the per-cell realization; an admissible alternative supplies its own equally complete evidence instead
+| <<req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>; <<sec-scope-iceoryx2-per-cell-protocol-rules,iceoryx2 per-cell independent-return protocol rules>>
+|===
+
+[[sec-iox2-drainage-and-charges-verification]]
+=== Verification cases
+
+*Shared fixture for drainage and ledger checks:*
+
+* *Fixture DC-Drainage:* Stage queued samples on active and retired connections following a failed replacement creation, instrument owner/return capacity reservations and the `H_used`, `n[s]`, and `S_used` ledgers, and verify normal admission, maintenance receives, truthful terminal accounting, and sample-credit conservation across actual return and safe retirement (for example, `+DONE -> FREE -> RESERVED+` in the selected per-cell realization).
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-dc1]]DC1
+| test
+a|
+* *Stimulus:* Run Fixture DC-Drainage after a failed replacement connection creation while existing connections hold queued samples; also run a charged-dormancy branch in which a retired connection's last borrowed sample completes return while the retired connection remains dormant before safe destruction.
+* *Expected observation:* Queued samples drain through normal physical admission after reserving owner and return capacity, failed replacement does not block drainage, and in the charged-dormancy branch the retired connection may remain charged in `S_used` (within its bound) holding zero `H_used` credit after its last sample's `H_used` charge ends, with later safe destruction ending its `S_used` charge separately while process infrastructure remains retained.
+a|
+* <<req-ssr-binding-iceoryx2-normal-drainage,Queued drainage uses physical admission after reservation>>
+* <<req-ssr-binding-iceoryx2-drainage-not-blocked,Failed replacement never indefinitely blocks existing drainage>>
+* <<req-ssr-binding-iceoryx2-charges,Dormant retired connection allowed to remain charged>>
+
+| [[case-dc2]]DC2
+| test
+a|
+* *Stimulus:* Run Fixture DC-Drainage with samples carrying valid and invalid metadata.
+* *Expected observation:* Drained queued samples pass through normal metadata admission after owner and return capacity are reserved.
+a|
+* <<req-ssr-binding-iceoryx2-drainage-metadata-admission,Queued drainage uses metadata admission after reservation>>
+
+| [[case-dc3]]DC3
+| test
+a|
+* *Stimulus:* Run Fixture DC-Drainage with admissible queued samples.
+* *Expected observation:* Drained queued samples pass through normal delivery admission after owner and return capacity are reserved.
+a|
+* <<req-ssr-binding-iceoryx2-drainage-delivery-admission,Queued drainage uses delivery admission after reservation>>
+
+| [[case-dc4]]DC4
+| test
+a|
+* *Stimulus:* Run Fixture DC-Drainage with queued samples that fail physical or metadata admission.
+* *Expected observation:* Drained queued samples pass through normal refusal admission after owner and return capacity are reserved.
+a|
+* <<req-ssr-binding-iceoryx2-drainage-refusal-admission,Queued drainage uses refusal admission after reservation>>
+
+| [[case-dc7]]DC7
+| fault-injection
+a|
+* *Stimulus:* Inject repeated peer deaths, restarts, and replacement-creation failures while existing connections hold queued samples and held/pending/forgotten owners.
+* *Expected observation:* Existing connections continue draining without indefinite blockage (a finite retry of the failed creation may delay drainage, but drainage resumes without waiting for that creation to succeed), zero fatal overflow panics, zero borrowed-backing revocations, and `S_used` bounded by `S = A + E` under the baseline reclaim-complete-before-construct schedule (or by the declared `S_peak` where an overlapped alternative is selected, as <<receive-budgets-and-reclamation.adoc#case-rm34,RM34>> checks). A failed replacement creation is distinguished from genuine exhaustion of owner or return capacity: under genuine exhaustion, drainage of further samples waits only for owner or return capacity to be returned, and that wait is not attributed to the failed creation.
+a|
+* <<req-ssr-binding-iceoryx2-drainage-not-blocked,Failed replacement never indefinitely blocks existing drainage>>
+
+| [[case-dc8]]DC8
+| test
+a|
+* *Stimulus:* (1) Control trace: hold ordinary consumer reads and policy-authorized pressure discards out of the run, then trigger maintenance receives while application samples sit queued on active or retired connections. (2) Contrast trace (where discard is reachable under policy): trigger an authorized pressure discard of an unread retired connection separately from maintenance receives.
+* *Expected observation:* In (1), maintenance receives silently consume zero application samples and every queued application sample remains available for normal admission. In (2), any authorized pressure removal is emitted as a dropped-data-connection receive-failure event rather than silently consumed by a maintenance receive.
+a|
+* <<req-ssr-binding-iceoryx2-maintenance-no-consume,Maintenance receive never silently consumes application samples>>
+
+| [[case-dc10]]DC10
+| test
+a|
+* *Stimulus:* Acquire a sample, complete its actual return, and attempt duplicate/subsequent bookkeeping checks.
+* *Expected observation:* Actual sample return decrements `H_used` by exactly `1` once, and `S_used` is unchanged.
+a|
+* <<req-ssr-binding-iceoryx2-sample-return-ends-charge-once,Actual sample return ends sample's charge once>>
+
+| [[case-dc11]]DC11
+| test
+a|
+* *Stimulus:* Safely retire an unborrowed connection while tracking both connection occupancy `S_used` and sample credit `H_used`.
+* *Expected observation:* Safe connection retirement decrements `S_used` by exactly `1` once (the connection and local-view charge), and `H_used` is unchanged.
+a|
+* <<req-ssr-binding-iceoryx2-safe-retire-ends-conn-charge-once,Safe connection retirement ends connection charge once>>
+
+| [[case-dc12]]DC12
+| test
+a|
+* *Stimulus:* Run Fixture DC-Drainage for one held sample on slot `s` with other activity isolated, tracing the tuple (`H_used`, `n[s]`, `S_used`) in order at four checkpoints: after the sample's completion-queue commit, after last endpoint access release (``R[c]``'s final `n[s]` decrement in the per-cell realization, or the declared access-release site in an admissible alternative), after actual completion (`+DONE+` in the per-cell realization, or the declared completion site in an admissible alternative, logging any co-located effects separately), and after an independently authorized safe destruction of slot `s` (removal and destruction triggered by their own eligible cause, not by the return).
+* *Expected observation:* Starting from (`h`, `1`, `u`): after commit (`h`, `1`, `u`) — commit alone changes no ledger; after final endpoint access release (`h`, `0`, `u`); after actual completion (`h - 1`, `0`, `u`); after independently authorized safe destruction (`h - 1`, `retired`, `u - 1`), recording the last observed `n[s] = 0` as history because a destroyed incarnation has no live access counter to read. Each subsequent effect changes only its own ledger, so a spurious release of an occupied slot (an `S_used` decrement before destruction, or an `n[s]` decrement before the final access release) is visible even when `S_used` stays within `S = A + E` (or within the declared `S_peak` for an admitted overlap). Pair with independent safe-reuse evidence rather than inferring safe reuse from the ledger counts alone.
+a|
+* <<req-ssr-binding-iceoryx2-separate-ledgers,Sample credit, access count, and arena stay separate>>
+
+| [[case-dc14]]DC14
+| test
+a|
+* *Stimulus:* Retire an unborrowed connection while `H_used = H` because of samples on another connection.
+* *Expected observation:* `H_used` stays `H` across the retirement; retiring the connection fabricates zero sample credit.
+a|
+* <<req-ssr-binding-iceoryx2-retire-no-fabricate-credit,Connection retirement never fabricates a sample credit>>
+
+| [[case-dc15]]DC15
+| test
+a|
+* *Stimulus:* Execute independent-return schedules on the claimed build covering:
+** initial receive overlapping a concurrent return with ample `H` and work budget;
+** *success run:* first sample refused followed by a valid sample in the same pull receive call, on a pull route whose per-call work bound `K` is at least `2`, with the route's own budget, the receiver's aggregate `H` headroom, owner capacity and return capacity each sufficient for both samples (two acquisitions), and both samples queued before the call (the conditions of <<sample-layout-checks.adoc#req-ssr-binding-iceoryx2-next-sample,next sample within allowed work>>, each independent);
+** *exhausted-credit run (separate):* the same queue with exactly `1` available `H` credit and the refused sample's return held pending, all other headroom unchanged;
+** empty-pop rollback of pre-pop `n` and owner/return reservation (under the selected per-cell realization, or the equivalent rollback invariant of an admissible alternative realization);
+** return completion with zero subsequent application receive calls; and
+** prepublication failure retention (retaining armed `+Sample+`, lease, and charges in `+FAULT_PENDING+` under the selected per-cell realization, or the equivalent uncompleted-charge retention of an admissible alternative realization).
+* *Expected observation:*
+** Overlapping receive returns its ordinary result (never fabricated Busy, empty, error, pending, or artificial exhaustion).
+** In the success run, the valid second sample is delivered inside the same call after the refusal. In the exhausted-credit run, the call makes no second acquisition and reports genuine `H` exhaustion, never fabricated empty or progress.
+** Empty pop rolls back pre-pop reservations (`n`, cell, and `H` in the per-cell realization) without counting completion.
+** Return completes autonomously without a later receive call.
+** Prepublication failure retains ownership and charges (`+FAULT_PENDING+` in the per-cell realization) with single fault recording and zero fabricated completion.
+a|
+* <<req-ssr-binding-iceoryx2-build-establishes-outcomes,Profile build establishes mandatory budget and return outcomes>>
+
+| [[case-dc16]]DC16
+| review
+a|
+* *Artifact:* The binding's exact-build and design evidence package (mandatory for every build claiming the profile, whether it selects the concrete per-cell protocol or an admissible alternative; when the per-cell protocol is selected, <<case-dc17,DC17>> applies in addition).
+* *Accept when:* Exact build and design evidence independently establishes every mandatory receive-budget, retirement, and independent-return outcome—including same-port and post-producer-release return progress—without relying on a generic equivalence assertion.
+a|
+* <<req-ssr-binding-iceoryx2-build-establishes-outcomes,Profile build establishes mandatory budget and return outcomes>>
+
+| [[case-dc17]]DC17
+| review
+a|
+* *Artifact:* The binding's source implementation and design/platform evidence where the selected per-cell independent-return protocol is chosen (applied in addition to <<case-dc16,DC16>>; where an admissible alternative realization is selected instead, record this case as not triggered and rely on <<case-dc16,DC16>>).
+* *Accept when:* Where the selected per-cell protocol is chosen, source and build evidence close all protocol invariants covered across the per-cell chapters:
+** receiver-wide `H`, `E >= 2H`, unique membership, exact sweep indexing, and reclaim-before-construct (or bounded overlap);
+** setup-bounded `S * Q`, `S * Kc_max` (`Kc >= N`), `H + S` (or `H + M`) contexts, `S * H` request flags, and checked `2H + 1` encoding (including `H = 0`);
+** non-`+Clone+` typed `ReturnLease`, whole transferable `+Sample+` custody in `H` cells, and static-only return (excluding receive-side dynamic-mapping release);
+** temporal per-endpoint producer exclusion (`P[s]`, unified queue gate, `SeqCst`/`Release`/`Acquire`, bounded cyclic `H`-scan) and post-`P[s] = FREE` inerting before final `Release` `n` decrement; and
+** `+SEALED+` quiescence with explicit `D[s]` destruction acknowledgement before slot reset, `R[c]`-last-access `+DONE+`, cell-phase transitions `T`-`Acquire` `+DONE -> FREE -> RESERVED+`, independent platform activations, and non-allocating report reservation.
+a|
+* <<req-ssr-binding-iceoryx2-selected-realization,iceoryx2 independent-return realization>>
+
+| [[case-dcq1]]DCQ1
+| test
+a|
+* *Stimulus:* Instrument owner-capacity and return-capacity reservation hooks, drain queued data, run a maintenance receive with ordinary consumer reads and policy-authorized pressure discards held out (plus a separate authorized pressure-discard trace where reachable), and return the last held sample on a connection while retirement and teardown are held idle. Then, as a separate step, permit one eligible retirement of that connection.
+* *Expected observation:* Both owner and return capacity are reserved before each draining acquisition, the maintenance receive silently discards zero application samples (with any separate authorized pressure discard reported as a dropped-data-connection event), and with retirement and teardown idle, returning the last sample leaves the connection open, with `S_used` unchanged. In the separate step, the retirement records its own eligible cause (not the sample return), and `S_used` falls by exactly `1` only when safe destruction completes.
+a|
+* <<req-ssr-binding-iceoryx2-drainage-owner-capacity-reserved,Owner capacity reserved before draining queued data>>
+* <<req-ssr-binding-iceoryx2-drainage-return-capacity-reserved,Return capacity reserved before draining queued data>>
+* <<req-ssr-binding-iceoryx2-maintenance-no-discard,Maintenance receive never silently discards application samples>>
+* <<req-ssr-binding-iceoryx2-last-sample-no-destroy,Returning last sample alone never destroys connection>>
+|===
+
+== Independent-return and per-cell requirement scopes
+
+[[sec-scope-iceoryx2-independent-return-outcomes]]
+=== [[sec-csm-iox2-independent-return-outcomes]]iceoryx2 independent-return mandatory outcomes
+
+This scope groups the mandatory return-reservation, autonomous-service, ownership-passing, pending-charge, charge-restoration, isolation, and wait-bound outcomes required of every build claiming the iceoryx2 profile under <<req-ssr-binding-iceoryx2-build-establishes-outcomes,mandatory budget and return outcomes>>.
+
+The iceoryx2 independent-return mandatory outcomes govern return representation, autonomous release service, whole-ownership passing, pending charging, charge restoration, isolation, and wait bounds across the runtime and binding lifecycle chapters below.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Runtime release service
+| In xref:../../runtime/release-service-and-waits.adoc[runtime release service]: xref:../../runtime/release-service-and-waits.adoc#req-ssr-return-reserved[element return representation reserved] through xref:../../runtime/release-service-and-waits.adoc#req-ssr-local-resource-no-sample-credit-binding[binding connections hold no credit], and xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-autonomous[autonomous release service] through xref:../../runtime/release-service-and-waits.adoc#req-ssr-service-only-handed-binding[binding services handed owners only].
+
+| Ownership passing and no replay (ownership transfer)
+| In xref:../../runtime/ownership-passing-and-no-replay.adoc[ownership passing and no replay]: xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-ownership-passed-once[element passes whole ownership] through xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-ownership-passed-at-most-once-binding[binding passes ownership once].
+
+| Deferred release admission
+| In xref:../../runtime/deferred-release-admission.adoc[deferred release admission]: xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-charged[decoded value stays charged] through xref:../../runtime/deferred-release-admission.adoc#req-ssr-pending-charged-binding[binding keeps pending charged].
+
+| Ownership passing and no replay (charge restoration)
+| In xref:../../runtime/ownership-passing-and-no-replay.adoc[ownership passing and no replay]: xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-charge-restored-on-completion[element restores charge on completion] through xref:../../runtime/ownership-passing-and-no-replay.adoc#req-ssr-cleanup-not-free-infra-binding[binding cleanup keeps infrastructure].
+
+| Pending cleanup isolation
+| All requirements in xref:../../runtime/pending-cleanup-isolation.adoc[pending cleanup isolation].
+
+| Transitive cleanup and capacity
+| All requirements in xref:../../runtime/transitive-cleanup-and-capacity.adoc[transitive cleanup and capacity], excluding xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-exhaustion-genuine[genuine exhaustion reported] through xref:../../runtime/transitive-cleanup-and-capacity.adoc#req-ssr-throughput-claim-refusal-named-binding[throughput refusal names route].
+
+| Binding drop bounds and retirement
+| In xref:../lifecycle/drop-panics-bounds-and-retirement.adoc[binding drop bounds and retirement]: xref:../lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-bounded[binding wait bounds] through xref:../lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-wait-allocation-domain-permitted[wait allocation domain permitted], and xref:../lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-receive-progress[binding receive progress] through xref:../lifecycle/drop-panics-bounds-and-retirement.adoc#req-ssr-binding-pending-release-isolated-health[health reports never wait behind release].
+|===
+
+[[sec-scope-iceoryx2-per-cell-protocol-rules]]
+=== [[sec-csm-iox2-per-cell-protocol-rules]]iceoryx2 per-cell independent-return protocol rules
+
+This scope groups the concrete per-cell context (`R[c]`), `ReturnSlot`, temporal per-endpoint producer (`P[s]`), terminal accounting, `DONE`-gated reuse, manager teardown (`D[s]`), and independent activation/isolation rules governing builds that select the concrete per-cell realization under <<req-ssr-binding-iceoryx2-selected-realization,independent-return realization>>.
+Universal preflight membership preservation (xref:receive-budgets-and-reclamation.adoc#req-ssr-binding-iceoryx2-preflight-stop-preserves-membership[preflight stop preserves membership], verified by xref:receive-budgets-and-reclamation.adoc#case-rm40[RM40]) remains in the profile outside this per-cell-only scope.
+
+The iceoryx2 per-cell independent-return protocol rules span the concrete per-cell context, drop-publication, producer-arbitration, terminal-accounting, reuse and teardown, and independent-activation chapters below.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Independent-return cells
+| All requirements in xref:independent-return-cells.adoc[independent-return cells].
+
+| Pre-pop and drop publication
+| All requirements in xref:pre-pop-and-drop-publication.adoc[pre-pop and drop publication].
+
+| Producer arbitration
+| All requirements in xref:producer-arbitration.adoc[producer arbitration].
+
+| Producer release and accounting
+| All requirements in xref:producer-release-and-accounting.adoc[producer release and accounting].
+
+| Cell reuse and teardown
+| All requirements in xref:cell-reuse-and-teardown.adoc[cell reuse and teardown].
+
+| Activation and arrival reporting
+| In xref:activation-and-arrival-reporting.adoc[activation and arrival reporting]: xref:activation-and-arrival-reporting.adoc#req-ssr-binding-iceoryx2-independent-activations[recurring R_c activations] through xref:activation-and-arrival-reporting.adoc#req-ssr-binding-iceoryx2-genuine-h-exhaustion-refused[genuine H exhaustion refused].
+|===

@@ -1,0 +1,1188 @@
+= uProtocol Zero-Copy Transport Layer API: Overview, transmit slots and Send
+:toc: preamble
+:sectnums:
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+On routes that grant shared storage, a Zero-Copy transport moves frames across the binding boundary through shared memory without copying the payload: the binding grants the sender a writable transmit slot, publishes that same slot to receivers, and hands each receiver a read-only `ReceivedFrame` lease to it.
+Every Zero-Copy binding also satisfies the granted-storage tenure, alignment, and sizing guarantees in xref:../bindings/zerocopy.adoc[Zero-Copy bindings], while cross-route Language Library duties live in xref:../utransport-owned/wire-formats-and-library-duties.adoc#owned-frame-sdk-duties[Language Library duties on every Pluggable-Wire route].
+This page defines the authoritative textual Zero-Copy binding interface, capability declarations, route preparation, exhaustive `grantSlot` outcomes, nonblocking `send` and failed-send recovery, and unsent slot release.
+
+Part of xref:README.adoc[uProtocol Zero-Copy Transport Layer API].
+
+== Overview
+
+A _Zero-Copy transport_ pairs a Language Library with a Zero-Copy binding capable of granting shared storage between writer and readers (xref:../../basics/resources/modes-and-lifetimes.adoc#req-sdk-shared-vocabulary[shared transport, binding, wire and route vocabulary]).
+Its copy-based sibling is xref:../utransport-owned/README.adoc[uProtocol Owned Transport Layer API], and classic `UMessage` routes remain governed by xref:../utransport.adoc[Classic UTransport].
+
+* *Key terms:*
+** A _transmit slot_ is a writable slot of a route's prepared transmit storage granted exclusively to the sender; it ends in one of two ways — consumed by `send` (whether publication succeeds or fails), or given back unsent via `release()`.
+** A _received frame_ is a read-only lease to a published slot handed to the receiving Language Library. On a push route declaring borrowed frames, caller access lasts until `FrameSink.onFrame` returns, when the binding ends the lease and arranges its return (the sink never calls `release()`). On a pull route or a push route declaring retained frames, caller access lasts until the Language Library calls `release()` once.
+** _Releasing_ an unsent transmit slot gives that slot back to the binding. _Releasing_ a retained or pulled received frame (or returning from a borrowed `onFrame` callback) ends caller read access and initiates the frame's physical return to the middleware.
+** A xref:../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return] completes that physical return asynchronously outside the releasing call, keeping the frame held and charged to its route until physical return finishes.
+** Whether a slot was published or ended in a failed send, its backing becomes free for a later grant on a live route only when every one of these conditions holds: no receiver queue still keeps a frame on that slot, every receiver lease on it has ended, and every associated physical return (including any deferred return) has completed (<<req-utransport-zerocopy-send-failure-slot-back,failed-send recovery>>, <<req-utransport-zerocopy-send-failure-no-early-regrant,no early regrant>>). No release deallocates memory back to an allocator; slots belong to storage sized and mapped in initialization mode.
+* *Opaque payloads:* A Zero-Copy binding transports whatever bytes the route's wire wrote in place — native, serialized, or end-to-end protected — without encoding or decoding them (<<wire-formats-and-library-duties.adoc#zerocopy-wires,in-place Pluggable-Wire formats>>).
+* *Tags:* Requirements in the Zero-Copy transport chapters carry these tags (xref:../../README.adoc#tracing[tracing tags]):
+
+.Zero-Copy tracing tags
+[cols="2,5",options="header"]
+|===
+| Tag | Scope
+
+| `TransportLayerImplZeroCopy` | Duties of every Zero-Copy binding (`+req~utransport-zerocopy-*+`)
+| `TransportLayerImplZeroCopyPush` | Duties of a Zero-Copy binding on routes served by push
+| `TransportLayerImplZeroCopyPull` | Duties of a Zero-Copy binding on routes served by pull
+| `FrameLanguageLibrary` | Duties of the Language Library (`+req~sdk-*+`)
+|===
+
+The authoritative textual contract for the Zero-Copy binding interface lives in <<req-sdk-lending-transport-interface-declared,the Zero-Copy binding interface declaration>> below; the diagram that follows is a non-normative visual summary of its operations and outcome types.
+
+[[zerocopy-binding-interface-diagram]]
+.Zero-Copy binding interface: operations and outcome types (see <<req-sdk-lending-transport-interface-declared,Zero-Copy binding interface declaration>>)
+[mermaid]
+ifdef::env-github[[source,mermaid]]
+----
+classDiagram
+
+class ZeroCopyBinding {
+  <<interface>>
+  capability() BindingCapability
+  prepareRoute(route: RouteDeclaration) PrepareOutcome
+  grantSlot(route: PreparedRoute, requested_bytes: Size) SlotOutcome
+  send(slot: TransmitSlot) SendOutcome
+  attachSink(route: PreparedRoute, sink: FrameSink) UStatus
+  activate(route: PreparedRoute) UStatus
+  detachSink(route: PreparedRoute) UStatus
+  receive(route: PreparedRoute) PullOutcome
+  teardownRoute(route: PreparedRoute)
+  teardownTransport() UStatus
+}
+
+class FrameSink {
+  <<interface>>
+  onFrame(frame: ReceivedFrame)
+}
+
+class TransmitSlot {
+  attributes() UAttributes
+  setAttributes(attrs: UAttributes)
+  payload() WritableRegion
+  setPayloadLength(length: Size) UStatus
+  clearPayload()
+  release()
+}
+
+class ReceivedFrame {
+  attributes() UAttributes
+  payload() ReadOnlyRegion [0..1]
+  release()
+}
+
+class PrepareOutcome {
+  <<union>>
+  route: PreparedRoute
+  refusal: PrepareRefusal
+}
+
+class PrepareRefusal {
+  code: UCode
+  detail: RefusalDetail
+}
+
+class BindingCapability {
+  grants_shared_slots: Boolean
+  delivery_methods: DeliveryMethodSet
+  overflow_policies: OverflowPolicySet
+  initialized_extents: InitializedExtentDeclarations
+  slot_sizing: SlotSizingMode [0..1]
+  supported_shortened_extents: ExtentSet [0..1]
+}
+
+class RouteDeclaration {
+  addresses: RouteAddresses
+  wire: WireChoice
+  payload_bound: Size
+  alignment: Size
+  queue_depth: Size
+  overflow_policy: OverflowPolicy
+  delivery_method: DeliveryMethod
+}
+
+class SlotOutcome {
+  <<union>>
+  slot: TransmitSlot
+  error: UCode
+}
+
+class PullOutcome {
+  <<union>>
+  frame: ReceivedFrame
+  empty
+  error: UCode
+}
+
+class SendOutcome {
+  <<union>>
+  published
+  error: UCode
+}
+
+ZeroCopyBinding ..> BindingCapability
+ZeroCopyBinding ..> RouteDeclaration
+ZeroCopyBinding ..> PrepareOutcome
+PrepareOutcome ..> PrepareRefusal
+ZeroCopyBinding ..> TransmitSlot
+ZeroCopyBinding ..> ReceivedFrame
+ZeroCopyBinding ..> FrameSink
+ZeroCopyBinding ..> SlotOutcome
+ZeroCopyBinding ..> PullOutcome
+ZeroCopyBinding ..> SendOutcome
+----
+
+`BindingCapability` holds transport-wide capabilities while each `PreparedRoute` establishes per-route facts (such as `max_slot_bytes`, route delivery method, and push frame kind); in the diagram above, `initialized_extents` summarizes declared initialized extents and bases, while `[0..1]` marks conditional capabilities present only in invoking compositions (`slot_sizing`, and `supported_shortened_extents` when shortenable). See <<zerocopy-capability-vs-route-facts,transport-wide capability vs. per-route facts>> and <<req-sdk-lending-transport-interface-declared,the textual interface model>> for the complete capability scope.
+`PrepareRefusal` pairs a refusal `UCode` with a language-idiomatic `RefusalDetail` diagnostic naming the unserved declared setting or unkept granted-storage or backing property (plus route or path detail where required).
+`WritableRegion` and `ReadOnlyRegion` are bounded byte runs inside granted storage; nothing can write through a `ReadOnlyRegion`.
+While a `TransmitSlot` grant is live, the sender can initialize and update the grant's `UAttributes` (for example, setting its message `id` and `payloadEncodingId` encoding identifier) through language-idiomatic mutable access or a setter shown schematically as `setAttributes(attrs)`, and `send` observes that final attribute state; `ReceivedFrame` provides read-only access to the arrived `UAttributes`.
+A freshly granted `TransmitSlot` starts with its payload _absent_; before the earliest operation of a xref:../bindings/common.adoc#term-consuming-paths[consuming path] on that slot's sample, `setPayloadLength(n)` marks the payload _present_ with length `n` (`+0 <= n <= current writable_region.len()+`, both bounds inclusive) without altering the slot's physical payload extent (xref:../bindings/zerocopy.adoc#def-binding-zerocopy-payload-extent-vs-length[physical extent vs recorded length]). Calling `setPayloadLength(n)` with `n > current writable_region.len()` fails with `UCode.InvalidArgument`, calling it with an in-range `n` after the earliest consuming operation on that slot's sample fails with `UCode.FailedPrecondition` (<<req-utransport-zerocopy-loan-set-length-after-consume-refused,post-consumption setter refusal>>), and any refused call leaves payload presence and recorded length unchanged. While the grant is live and before that earliest consuming operation, `clearPayload()` marks the payload absent again; from that operation on, a `clearPayload()` call (which returns no result) leaves the frozen payload presence and recorded length as they were (<<req-utransport-zerocopy-loan-clear-after-consume-preserved,post-consumption clear preserves payload state>>).
+Payload presence and length are read from the transmit slot's final state at `send` (<<req-utransport-zerocopy-send-payload-presence,send carries final payload presence>>): a zero-byte `grantSlot` followed by `setPayloadLength(0)` sends a present empty payload, and a nonzero `grantSlot` with no `setPayloadLength` (or with `clearPayload()` called after it but before any consuming operation on that slot's sample) sends an absent payload.
+`payload()` exposes the writable region regardless of presence; initialized-extent rules hold independently (xref:../bindings/common.adoc#req-binding-lending-required-initialized-extent[required initialized extent]).
+`release()` returns an unsent `TransmitSlot` to the binding or a retained/pulled `ReceivedFrame` lease to the middleware; `max_slot_bytes` is the largest payload one slot of the route holds; and `UAttributes`, `UUri`, `UStatus`, and `UCode` are defined in xref:../../basics/README.adoc[uProtocol Basic Types].
+
+[[zerocopy-lifecycle]]
+== Lifecycle and ownership flow
+
+A Zero-Copy transport has two modes (xref:../../basics/resources/modes-and-lifetimes.adoc#req-sdk-mode-two-types[initialization and runtime modes]) and three events between declaration and traffic: _preparation_ in initialization mode, where routes are declared and prepared, transmit storage is sized and mapped, and push sinks attach; the _transition check_, where the Language Library admits or refuses each prepared route (xref:../payload-paths/crossing-refusals-and-route-forms.adoc#admission[admission examples]); and _runtime activation_, where push delivery is activated and traffic flows.
+Each transmit slot has one exclusive owner while writable; after publication, the middleware owns the immutable backing slot and each receiver holds a uniquely owned `ReceivedFrame` lease until its lease ends (xref:../../basics/ownership.adoc#req-sdk-owned-frame-one-owner[frame storage has one owner]).
+The binding makes zero payload copies across the binding boundary; on an admitted native copy route, the Language Library can form a validated private reader copy after binding handoff (xref:wire-formats-and-library-duties.adoc#zerocopy-wires[in-place Pluggable-Wire formats], xref:../wires/native/in-place-and-bounds.adoc#req-wire-native-copies-bounded[bounded native copies]).
+
+.Ownership and native receive branching on a Zero-Copy route
+....
+ INITIALIZATION MODE                             RUNTIME MODE
+ -------------------                             ------------
+ PREPARATION: declare route -> prepareRoute -> slots sized and mapped -> [push: attachSink]
+ TRANSITION CHECK: admit the route, or refuse it by name
+ RUNTIME ACTIVATION: [push: activate] -> traffic
+
+ SENDING SIDE
+   grantSlot(route, requested_bytes) -> checked in this exhaustive order:
+       1. unknown or torn-down route                       -> error(UCode.NotFound)
+       2. known route, requested_bytes > max_slot_bytes    -> error(UCode.InvalidArgument) [even when full]
+       3. known route, valid size, no free slot            -> error(UCode.ResourceExhausted)
+       4. otherwise                                        -> TransmitSlot (owner: Language Library, sending)
+     | route's wire writes the payload ONCE, in the slot (capped at requested_bytes), no staging
+     +-- send(slot) ----------> slot published, NO COPY   (owner of the slot: middleware)
+     |                          on error: slot is consumed and sender access ends immediately;
+     |                          backing stays withheld until every recovery condition holds [B]
+     +-- slot.release() ------> transmit slot given back unsent, at most once (owner of the slot: binding)
+
+ RECEIVING SIDE
+   the SAME arrival slot, read-only --> one ReceivedFrame lease per receiver
+                                        (owner of each lease: receiving Language Library; owner of backing: middleware)
+     +-- direct-view route or serialized wire:
+     |     route's wire reads the payload directly from the arrival slot (native view or owned decoded value)
+     +-- admitted native copy route:
+     |     Language Library copies into a validated private reader copy; typed view binds that private copy,
+     |     and arrival-slot lease return proceeds independently of the private copy's lifetime
+     |
+     +-- push, borrowed frame: FrameSink.onFrame(frame) --> access ends when callback returns;
+     |                          the binding ends the lease and arranges its return (sink calls no release)
+     +-- push, retained frame: FrameSink.onFrame(frame) --> the Language Library holds the lease [A]
+     +-- pull: receive(route) -> empty | error --> no frame, nothing to release
+     |                        -> frame ----------> the Language Library holds the lease [A]
+     [A] retained push and pull paths join here: frame.release() ends caller access and initiates return once
+     [B] backing slot free for a later grant on a live route when and only when:
+         (a) no receiver queue still keeps a frame on that slot,
+         (b) every receiver lease on that slot has ended, and
+         (c) every associated physical return (including any deferred return) has completed
+....
+
+[[zerocopy-binding-interface]]
+== The Zero-Copy binding interface
+
+Each Language Library that offers Zero-Copy transports declares the Zero-Copy binding contract in its own programming language; a Zero-Copy binding implements that interface for one shared-memory middleware.
+
+[.rule-id]
+~<<req-sdk-lending-transport-interface-declared,[req&#126;sdk-lending-transport-interface-declared&#126;3]>>~
+
+[[req-sdk-lending-transport-interface-declared]]
+[.specitem,oft-sid="req~sdk-lending-transport-interface-declared~3",oft-title="A Language Library that offers Zero-Copy transports declares the Zero-Copy binding interface",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+A Language Library that offers Zero-Copy transports *MUST* declare, using the idiomatic means of its own programming language (without prescribing concrete syntax, getter or setter names, an extra public shortening method, or mandatory optional modes), the textual Zero-Copy binding interface model below:
+
+* *`ZeroCopyBinding` operations:*
+** `+capability() -> BindingCapability+`: reports transport-wide capabilities, covering shared-slot support (<<req-utransport-zerocopy-capability-can-lend,shared-slot declaration>>), implemented delivery methods (<<req-utransport-zerocopy-capability-methods,delivery methods>>), supported overflow policies (<<req-utransport-zerocopy-capability-overflow-policies,overflow policies>>), declared initialized extents and bases (xref:../bindings/common.adoc#sec-declared-extents[declared initialized extents]), and — conditionally in invoking compositions — transmit-slot sizing mode and supported resulting extents when shortenable (xref:../bindings/zerocopy.adoc#sec-zc-slot-sizing[slot sizing]).
+** `+prepareRoute(route: RouteDeclaration) -> PrepareOutcome+`: accepts a `RouteDeclaration` naming the route's addresses, wire, payload bound, alignment, QoS (queue depth and overflow policy included), and delivery method (<<zerocopy-prepare-route,PrepareRoute>>), and yields either a `PreparedRoute` handle (establishing per-route observables: route delivery method under <<req-utransport-zerocopy-capability-route-method,per-route method>>, `max_slot_bytes` under <<req-utransport-zerocopy-capability-max-slot,per-route max slot bytes>>, and push frame lifetime kind on push routes under <<req-utransport-zerocopy-capability-push-frame-kind,per-route push frame kind>>) or a `PrepareRefusal(code: UCode, detail: RefusalDetail)`.
+** `+grantSlot(route: PreparedRoute, requested_bytes: Size) -> SlotOutcome+`: yields either a writable `TransmitSlot` or an error `UCode` (<<zerocopy-loan,Granting a transmit slot>>).
+** `+send(slot: TransmitSlot) -> SendOutcome+`: consumes `slot` and yields either `published` or an error `UCode` (<<zerocopy-send,Send>>).
+** `+attachSink(route: PreparedRoute, sink: FrameSink) -> UStatus+`, `+activate(route: PreparedRoute) -> UStatus+`, and `+detachSink(route: PreparedRoute) -> UStatus+`: push lifecycle operations (xref:receive-and-teardown.adoc#zerocopy-push[Push delivery]), preserving unsupported-method outcomes on pull-only bindings.
+** `+receive(route: PreparedRoute) -> PullOutcome+`: nonblocking pull operation yielding `ReceivedFrame`, `empty`, or an error `UCode` (xref:receive-and-teardown.adoc#zerocopy-pull[Pull receive]), preserving unsupported-method outcomes on push-only bindings.
+** `teardownRoute(route: PreparedRoute)` (no result) and `+teardownTransport() -> UStatus+`: teardown operations (xref:receive-and-teardown.adoc#zerocopy-teardown[Route teardown], xref:receive-and-teardown.adoc#zerocopy-transport-teardown[Transport teardown]).
+* *`FrameSink` callback interface:*
+** `onFrame(frame: ReceivedFrame)`: delivers each frame on a push route under that route's declared borrowed or retained frame lifetime.
+* *`TransmitSlot` handle operations:*
+** attribute read and write access (`+attributes() -> UAttributes+` and language-idiomatic initialization and update of the live grant's `UAttributes`, shown schematically as `setAttributes(attrs: UAttributes)` without imposing setter or accessor syntax): the sender can read, initialize, and update the `UAttributes` associated with a live transmit slot before `send`, and `send` observes that final attribute state;
+** `+payload() -> WritableRegion+` (accessible regardless of payload presence), `+setPayloadLength(length: Size) -> UStatus+`, `clearPayload()`, and `release()` (for giving back an unsent transmit slot).
+* *`ReceivedFrame` handle operations:*
+** read-only attribute access (`+attributes() -> UAttributes+`, without imposing getter syntax), `+payload() -> optional ReadOnlyRegion+` (`[0..1]`), and `release()` (for retained push frames and pulled frames only; borrowed push frames are ended by the binding at callback return and never released by the sink).
+--
+
+[horizontal]
+Allocated to:: a Language Library that offers Zero-Copy transports
+Verification:: review (<<case-zif1,ZIF1>>)
+
+[[zerocopy-capability-vs-route-facts]]
+.Transport-wide capability vs. per-route facts
+[cols="2,3,3,2",options="header"]
+|===
+| Scope | Observable facts | Where established | Governing rules
+
+| Transport-wide (`BindingCapability`)
+| Shared-slot granting support; implemented delivery methods (push, pull, or both); supported overflow policies; declared initialized extents and bases; conditional transmit-slot sizing mode (plus supported resulting extents when shortenable) in invoking compositions
+| Returned by `capability()` in initialization mode (language-idiomatic representation; no specific field syntax or getter names prescribed)
+| <<req-utransport-zerocopy-capability-can-lend,shared slots>>, <<req-utransport-zerocopy-capability-methods,delivery methods>>, <<req-utransport-zerocopy-capability-overflow-policies,overflow policies>>, xref:../bindings/common.adoc#sec-declared-extents[initialized extents], xref:../bindings/zerocopy.adoc#sec-zc-slot-sizing[slot sizing]
+
+| Per-route (`PreparedRoute` observables)
+| Route delivery method (push or pull); route `max_slot_bytes` (largest payload one slot holds); for push routes, push frame lifetime kind (borrowed or retained)
+| Established for each prepared route in initialization mode alongside `prepareRoute` (readable through the binding's language-idiomatic route handle or metadata API without prescribing specific getter names)
+| <<req-utransport-zerocopy-capability-route-method,per-route method>>, <<req-utransport-zerocopy-capability-max-slot,per-route max slot bytes>>, <<req-utransport-zerocopy-capability-push-frame-kind,push frame kind>>
+|===
+
+[[zerocopy-capability]]
+=== Capability
+
+The Language Library reads a Zero-Copy binding's capability in initialization mode to check shared-slot support, delivery methods, overflow policies, and per-route limits.
+Alongside general resource declarations (xref:../../basics/resources/heap-classes-and-permits.adoc#req-sdk-heap-binding-states-what-it-does[binding states truthfully]), a Zero-Copy binding declares initialized extents (xref:../bindings/common.adoc#req-binding-lending-required-initialized-extent[required initialized extent], xref:../bindings/common.adoc#req-binding-lending-delivered-initialized-extent[delivered initialized extent]) and slot sizing in invoking compositions (xref:../bindings/zerocopy.adoc#req-binding-lending-loan-sizing[shortenable or fixed transmit slots]).
+
+[.rule-id]
+~<<req-utransport-zerocopy-capability-can-lend,[req&#126;utransport-zerocopy-capability-can-lend&#126;1]>>~
+
+[[req-utransport-zerocopy-capability-can-lend]]
+[.specitem,oft-sid="req~utransport-zerocopy-capability-can-lend~1",oft-title="A Zero-Copy binding declares in its capability that it can grant shared slots",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* declare in its capability that it can grant shared slots.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zcap1,ZCAP1>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-capability-methods,[req&#126;utransport-zerocopy-capability-methods&#126;1]>>~
+
+[[req-utransport-zerocopy-capability-methods]]
+[.specitem,oft-sid="req~utransport-zerocopy-capability-methods~1",oft-title="A Zero-Copy binding declares in its capability which delivery methods it implements",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* declare in its capability whether it implements push delivery, pull delivery or both.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zcap2,ZCAP2>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-capability-route-method,[req&#126;utransport-zerocopy-capability-route-method&#126;1]>>~
+
+[[req-utransport-zerocopy-capability-route-method]]
+[.specitem,oft-sid="req~utransport-zerocopy-capability-route-method~1",oft-title="A Zero-Copy binding declares, for each route that it serves, whether it serves it by push or by pull",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* declare, for each receive route that it prepares, whether it serves that route by push or by pull.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zcap3,ZCAP3>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-capability-max-slot,[req&#126;utransport-zerocopy-capability-max-slot&#126;1]>>~
+
+[[req-utransport-zerocopy-capability-max-slot]]
+[.specitem,oft-sid="req~utransport-zerocopy-capability-max-slot~1",oft-title="A Zero-Copy binding declares the largest payload that a slot of each route holds",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* declare, for each route that it prepares, the route's `max_slot_bytes`: the largest payload, in bytes, that one slot of the route's transmit storage holds.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zcap4,ZCAP4>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-capability-push-frame-kind,[req&#126;utransport-zerocopy-capability-push-frame-kind&#126;1]>>~
+
+[[req-utransport-zerocopy-capability-push-frame-kind]]
+[.specitem,oft-sid="req~utransport-zerocopy-capability-push-frame-kind~1",oft-title="A Zero-Copy binding declares, for each push route, whether its deliveries pass borrowed frames or pass retained frames",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopyPush"]
+--
+A Zero-Copy binding *MUST* declare, for each route that it serves by push, whether a call to the route's sink passes a borrowed frame or passes a retained frame.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding, for each route that it serves by push
+Verification:: test (<<case-zcap5,ZCAP5>>)
+
+[NOTE]
+====
+A _borrowed_ frame is valid only for the call that passes it, and a _retained_ frame stays with the Language Library until the Language Library releases it (xref:../../basics/resources/modes-and-lifetimes.adoc#req-sdk-shared-vocabulary[shared transport, binding, wire and route vocabulary]).
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-capability-overflow-policies,[req&#126;utransport-zerocopy-capability-overflow-policies&#126;1]>>~
+
+[[req-utransport-zerocopy-capability-overflow-policies]]
+[.specitem,oft-sid="req~utransport-zerocopy-capability-overflow-policies~1",oft-title="A Zero-Copy binding declares in its capability the overflow policies it serves",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* declare in its capability the set of xref:../../basics/operations.adoc#term-overflow-policy[overflow policies] that it serves (naming each supported canonical policy and any binding-specific extension policy that it defines).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zcap6,ZCAP6>>)
+
+==== Verification cases
+
+Record the binding's declared delivery methods (push, pull, or both) and overflow policies before running `ZCAP1`–`ZCAP6`; for a single-method binding, exercise every supported method and record the unsupported method.
+For the unsupported method, check the Language Library's result on a known route: a nonblocking pull without pull support and a sink attach without push support fail with `UCode.Unimplemented` (xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-pull-unimplemented[pull unimplemented], xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-attach-unimplemented[attach unimplemented]). Activation and detach on a known pull route are not unimplemented: they fail with `UCode.FailedPrecondition` (xref:receive-and-teardown.adoc#req-utransport-zerocopy-pull-activate-refused[activation refused], xref:receive-and-teardown.adoc#req-utransport-zerocopy-pull-detach-refused[detach refused]). On an unknown route, each of these Language Library attempts (pull, sink attach, activation and detach) fails with `UCode.NotFound` first (xref:../utransport-owned/wire-formats-and-library-duties.adoc#owned-frame-outcomes[Language Library outcomes]). Direct binding calls follow their own scoped rules, including the convention for an unimplemented method, and `teardownRoute` on an unknown route is a safe no-op (xref:receive-and-teardown.adoc#req-utransport-zerocopy-unknown-route-detach-not-found[binding unknown-route rules], xref:receive-and-teardown.adoc#req-utransport-zerocopy-teardown-repeat-noop[repeated route teardown]).
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-zcap1]]ZCAP1 | test | the capability that the binding reports, read for its shared-slot declaration | <<req-utransport-zerocopy-capability-can-lend,Zero-Copy capability declares shared-slot granting support>>
+| [[case-zcap2]]ZCAP2 | test | the capability that the binding reports, compared with the delivery operations that succeed on it | <<req-utransport-zerocopy-capability-methods,Zero-Copy capability declares implemented delivery methods>>
+| [[case-zcap3]]ZCAP3 | test | for each delivery method the binding implements (push, pull, or both), routes prepared for that method have their declared method read and exercised; for an unimplemented method, record the exclusion | <<req-utransport-zerocopy-capability-route-method,Zero-Copy binding declares push or pull per route>>
+| [[case-zcap4]]ZCAP4 | test | a route prepared, its declared `max_slot_bytes` read, and a transmit slot of exactly that many bytes granted | <<req-utransport-zerocopy-capability-max-slot,Zero-Copy binding declares max slot payload per route>>
+| [[case-zcap5]]ZCAP5 | test | where the binding implements push delivery, each push route's declared frame kind (borrowed or retained) is compared with the frame's validity after `onFrame` returns; for a pull-only binding, record the exclusion | <<req-utransport-zerocopy-capability-push-frame-kind,Zero-Copy push route declares call-scoped or retained frames>>
+| [[case-zcap6]]ZCAP6 | test | the capability that the binding reports, read for its declared set of supported canonical and binding-specific extension overflow policies and compared with the overflow policies accepted in route preparation | <<req-utransport-zerocopy-capability-overflow-policies,Zero-Copy capability declares supported overflow policies>>
+
+| [[case-zif1]]ZIF1 | review | Artifact: the Language Library's declared Zero-Copy binding interface (checked directly against the textual interface model in <<req-sdk-lending-transport-interface-declared,Zero-Copy binding interface declaration>>, with <<zerocopy-binding-interface-diagram,the interface diagram>> checked for parity separately). Accept when every operation, handle operation (including sender initialization and update of `UAttributes` on a live `TransmitSlot` whose final state `send` observes, distinct from read-only `UAttributes` access on `ReceivedFrame`), outcome union, transport-wide capability fact, and per-route observable in that textual model is declared in the library's language, keeping optional capabilities conditional and prescribing no extra shrink method or concrete getter/setter syntax. | <<req-sdk-lending-transport-interface-declared,Zero-Copy library declares Zero-Copy binding interface>>
+|===
+
+[[zerocopy-prepare-route]]
+=== PrepareRoute
+
+The Language Library calls `prepareRoute` in initialization mode once for each route declared on the transport.
+When a binding cannot keep the granted-storage properties for a route whose declared settings are all supported, it refuses slot granting naming the route and property (xref:../bindings/zerocopy.adoc#req-binding-lending-refused[granted-storage refusal], xref:../bindings/zerocopy.adoc#req-binding-lending-refusal-route-named[route named], xref:../bindings/zerocopy.adoc#req-binding-lending-refusal-property-named[property named]); full admission outcomes appear in xref:../payload-paths/crossing-refusals-and-route-forms.adoc#admission[Admitted, or refused for a named reason].
+
+.Zero-Copy `prepareRoute` decision guide
+[cols="3,3,4",options="header"]
+|===
+| Route condition | Outcome topic | Governing rules
+
+| All declared settings served and granted-storage properties established
+| Returns `PreparedRoute` handle with transmit storage mapped and per-route observables established (regardless of wire name)
+| <<req-utransport-zerocopy-capability-max-slot,max slot bytes declared>>; <<req-utransport-zerocopy-prepare-wire-name-not-refused,wire name never refused>>
+
+| Declared setting in `RouteDeclaration` unsupported (delivery method, overflow policy, alignment, payload bound, or queue depth) — checked first even if backing also fails
+| Refusal with `UCode.InvalidArgument` naming the setting; no substitute setting applied
+| <<req-utransport-zerocopy-prepare-refuses-unserved,unserved setting refused>>; <<req-utransport-zerocopy-prepare-refusal-names-setting,setting named>>; <<req-utransport-zerocopy-prepare-unserved-invalid-argument,fails invalid argument>>; <<req-utransport-zerocopy-prepare-no-substitute,no substitution>>
+
+| Multi-receiver route declaring `bounded-wait` or an atomic route-wide refusal extension the binding cannot serve without partial publication or waiting
+| Refusal with `UCode.InvalidArgument` naming the overflow policy and multi-receiver setting
+| <<req-utransport-zerocopy-prepare-multi-receiver-policy-refused,multi-receiver policy refused>>; <<req-utransport-zerocopy-prepare-unserved-invalid-argument,fails invalid argument>>
+
+| All declared settings supported, but a required granted-storage, binding-complement, or middleware backing property cannot be established in the current environment or state
+| Refusal with `UCode.FailedPrecondition` naming the unkept property, the route, and (for complement failure) the selected path
+| <<req-utransport-zerocopy-prepare-property-failed-precondition,fails failed precondition>>; xref:../bindings/zerocopy.adoc#req-binding-lending-refusal-route-named[route named], xref:../bindings/zerocopy.adoc#req-binding-lending-refusal-property-named[property named]; xref:../bindings/common.adoc#req-binding-lending-complement-route-refusal-property-named[complement property named], xref:../bindings/common.adoc#req-binding-lending-complement-route-refusal-route-named[complement route named], xref:../bindings/common.adoc#req-binding-lending-complement-route-refusal-path-named[complement path named]
+|===
+
+[source]
+----
+prepareRoute(route: RouteDeclaration) : PrepareOutcome
+----
+
+.`prepareRoute` parameters
+[horizontal]
+`route` (`RouteDeclaration`):: The route's setup-fixed attributes: its addresses, its wire, its payload size and alignment, its QoS (queue depth and overflow policy included) and its delivery method.
+`result` (`PrepareOutcome`):: Either the binding's `PreparedRoute` handle for the route, with its transmit storage sized and mapped and its per-route facts (including `max_slot_bytes`, route delivery method, and push frame kind where push) established, or a `PrepareRefusal` carrying the refusal `UCode` together with a language-idiomatic diagnostic (`RefusalDetail`) naming the unserved declared setting or unkept granted-storage or backing property (and refused route or path detail where required).
+
+[.rule-id]
+~<<req-utransport-zerocopy-prepare-refuses-unserved,[req&#126;utransport-zerocopy-prepare-refuses-unserved&#126;1]>>~
+
+[[req-utransport-zerocopy-prepare-refuses-unserved]]
+[.specitem,oft-sid="req~utransport-zerocopy-prepare-refuses-unserved~1",oft-title="A Zero-Copy binding refuses, in route preparation, a route with a setting that it cannot serve",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* refuse, in route preparation, a route that declares a setting which the binding cannot serve.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zpre1,ZPRE1>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-prepare-refusal-names-setting,[req&#126;utransport-zerocopy-prepare-refusal-names-setting&#126;1]>>~
+
+[[req-utransport-zerocopy-prepare-refusal-names-setting]]
+[.specitem,oft-sid="req~utransport-zerocopy-prepare-refusal-names-setting~1",oft-title="A route-preparation refusal by a Zero-Copy binding names the setting",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding's refusal in route preparation for a setting that it cannot serve *MUST* name that setting.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zpre2,ZPRE2>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-prepare-unserved-invalid-argument,[req&#126;utransport-zerocopy-prepare-unserved-invalid-argument&#126;1]>>~
+
+[[req-utransport-zerocopy-prepare-unserved-invalid-argument]]
+[.specitem,oft-sid="req~utransport-zerocopy-prepare-unserved-invalid-argument~1",oft-title="A Zero-Copy binding fails route preparation with invalid argument for an unserved declared setting",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* end a route-preparation refusal for a declared setting in `RouteDeclaration` that the binding cannot serve — including an unserved delivery method, xref:../../basics/operations.adoc#term-overflow-policy[overflow policy], alignment, payload bound, or queue depth — with `UCode.InvalidArgument`.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zpre5,ZPRE5>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-prepare-property-failed-precondition,[req&#126;utransport-zerocopy-prepare-property-failed-precondition&#126;1]>>~
+
+[[req-utransport-zerocopy-prepare-property-failed-precondition]]
+[.specitem,oft-sid="req~utransport-zerocopy-prepare-property-failed-precondition~1",oft-title="A Zero-Copy binding fails route preparation with failed precondition when it cannot establish a required storage property",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* end a route-preparation refusal of a route whose declared settings it can all serve, where the binding cannot establish or keep a required granted-storage or middleware backing property in the current environment or state, with `UCode.FailedPrecondition`.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zpre6,ZPRE6>>)
+
+[NOTE]
+====
+The setting refusal and the backing refusal are decided in order. An unsupported declared setting is checked first and yields `UCode.InvalidArgument` with <<req-utransport-zerocopy-prepare-refusal-names-setting,the setting name>>, even if backing could not be established either. Only when every declared setting is supported does a runtime, mapping, granted-storage or binding-complement establishment failure (xref:../bindings/zerocopy.adoc#req-binding-lending-refused[bindings refuse slots when granted-storage properties fail], xref:../bindings/common.adoc#req-binding-common-complement-route-refusal-code[unestablishable complement refusal fails as failed precondition]) yield `UCode.FailedPrecondition`, with the property, and where required the route or path, in the `RefusalDetail` that the `result` parameter defines.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-prepare-multi-receiver-policy-refused,[req&#126;utransport-zerocopy-prepare-multi-receiver-policy-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-prepare-multi-receiver-policy-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-prepare-multi-receiver-policy-refused~1",oft-title="A Zero-Copy binding refuses a multi-receiver route whose overflow policy it cannot serve without partial publication or waiting",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* refuse, in route preparation, a multi-receiver route that declares the canonical `bounded-wait` xref:../../basics/operations.adoc#term-overflow-policy[overflow policy], or any binding-specific extension overflow policy whose declared semantics require cross-receiver waiting or all-or-nothing route-wide refusal, whenever the binding cannot serve that policy without partial publication or waiting.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zpre7,ZPRE7>>)
+
+[NOTE]
+====
+As a declared route setting that the binding cannot serve, the refusal carries `UCode.InvalidArgument` (<<req-utransport-zerocopy-prepare-unserved-invalid-argument,Unserved route setting fails as invalid argument>>) and names the overflow policy and multi-receiver setting (<<req-utransport-zerocopy-prepare-refusal-names-setting,Route-preparation refusal names the unsupported setting>>). Refusing unservable multi-receiver `bounded-wait` or atomic-refusal extension policies at preparation prevents a retrying sender from duplicating deliveries to receivers that already accepted the slot; conversely, a binding that declares in `capability()` and can serve a non-waiting binding-specific atomic all-or-nothing refusal extension without partial publication or waiting can admit it under that extension's declared route-wide semantics.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-prepare-no-substitute,[req&#126;utransport-zerocopy-prepare-no-substitute&#126;1]>>~
+
+[[req-utransport-zerocopy-prepare-no-substitute]]
+[.specitem,oft-sid="req~utransport-zerocopy-prepare-no-substitute~1",oft-title="A Zero-Copy binding puts no other setting in place of one that it cannot serve",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* put another setting in place of a declared setting that it cannot serve.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zpre3,ZPRE3>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-prepare-wire-name-not-refused,[req&#126;utransport-zerocopy-prepare-wire-name-not-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-prepare-wire-name-not-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-prepare-wire-name-not-refused~1",oft-title="A Zero-Copy binding refuses no route for the name of its wire",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* refuse a route for the name of the wire that the route declares.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zpre4,ZPRE4>>)
+
+[NOTE]
+====
+A Zero-Copy binding refuses for a property that it cannot keep, such as an alignment or a size, and not for a wire's name (xref:../payload-paths/crossing-refusals-and-route-forms.adoc#independent[a wire and a transport are chosen apart]).
+====
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-zpre1]]ZPRE1 | test | routes declaring, in turn, each expressible unserved setting among delivery method and QoS settings, each refused (for any dimension where every expressible value is served, record the constraint and inspect the validation guard) | <<req-utransport-zerocopy-prepare-refuses-unserved,Route preparation refuses routes with unserved settings>>
+| [[case-zpre2]]ZPRE2 | test | each refusal of case ZPRE1, read for the setting that it names | <<req-utransport-zerocopy-prepare-refusal-names-setting,Route-preparation refusal names the unsupported setting>>
+| [[case-zpre3]]ZPRE3 | test | a route declaring an expressible setting that the binding cannot serve, refused rather than prepared with another setting | <<req-utransport-zerocopy-prepare-no-substitute,Zero-Copy binding never substitutes unserved route settings>>
+| [[case-zpre4]]ZPRE4 | test | two routes equal but for the name of their wire, both prepared alike | <<req-utransport-zerocopy-prepare-wire-name-not-refused,Zero-Copy binding never refuses route for wire name>>
+| [[case-zpre5]]ZPRE5 | test | routes declaring, in turn, each expressible unserved value among delivery method, overflow policy, alignment, payload bound, and queue depth, each refused with `UCode.InvalidArgument` naming the setting (record any setting dimension where all expressible values are served and inspect its guard) | <<req-utransport-zerocopy-prepare-unserved-invalid-argument,Unserved route setting fails as invalid argument>>
+| [[case-zpre6]]ZPRE6 | test | a route whose declared settings are supported but whose required granted-storage or middleware backing property cannot be established in the current environment, refused with `UCode.FailedPrecondition` naming the property; where reachable, the same unavailable backing combined with an unsupported declared setting, refused with `UCode.InvalidArgument` naming the setting instead | <<req-utransport-zerocopy-prepare-property-failed-precondition,Missing storage property fails as failed precondition>>
+| [[case-zpre7]]ZPRE7
+| test
+a|
+* *Unsupported multi-receiver policy:* Use a binding (or test double) that cannot serve the policy without partial publication or binding-level waiting, and confirm that inability from its capability declaration or by review. Declare a multi-receiver route with `bounded-wait` (or such an atomic route-wide refusal extension); expect refusal in preparation with `UCode.InvalidArgument` naming the overflow policy and multi-receiver setting. A binding that can serve the policy without partial publication or waiting is outside this negative case.
+* *Supported atomic extension (capability-gated):* Where the binding declares support in `capability()` for a non-waiting binding-specific atomic all-or-nothing refusal extension servable without partial publication or waiting, verify preparation admits that route.
+| <<req-utransport-zerocopy-prepare-multi-receiver-policy-refused,Unsupported multi-receiver overflow policy refused at preparation>>
+|===
+
+[[zerocopy-loan]]
+=== Granting a transmit slot
+
+In runtime mode, the Language Library calls `grantSlot` to obtain one writable slot of at least `requested_bytes` from the route's prepared transmit storage without waiting.
+The ordered outcomes of `grantSlot` are strictly exhaustive across both shortenable-slot and fixed-size-slot bindings: unknown or torn-down route (`UCode.NotFound`), known route with `requested_bytes > max_slot_bytes` (`UCode.InvalidArgument`, even when every slot is held), known route with `+0 <= requested_bytes <= max_slot_bytes+` and no free slot (`UCode.ResourceExhausted`), and otherwise immediate grant of one free slot from the route's prepared storage with initial writable length `>= requested_bytes` and payload initially absent (<<req-utransport-zerocopy-loan-grant-available,free fitting slot granted>>).
+No fifth exact-capacity refusal branch exists at `grantSlot`; incompatible settings or backing are refused during <<zerocopy-prepare-route,route preparation>>.
+While held, the slot's storage stays live, mapped, contiguous, aligned, isolated, and reachable solely through that handle (xref:../bindings/zerocopy.adoc#sec-zc-held-storage[granted-storage slot guarantees]); a fresh slot is permitted to be uninitialized and is never read as a typed value before writing (xref:../bindings/zerocopy.adoc#req-binding-lending-fresh-loan-not-read[fresh slots not read as values]).
+
+.`grantSlot` exhaustive precedence, fixed-size grant, and payload-state transitions
+====
+*Assumed inputs:* A prepared route `R` has `max_slot_bytes = 256` (and for the fixed-size case below, a fixed 64-byte physical slot with `max_slot_bytes = 64`).
+
+*Derived outcomes:*
+
+* `grantSlot(unknown_or_torn_down, 300)` -> `UCode.NotFound` (route lookup runs first, ahead of size validation; xref:receive-and-teardown.adoc#req-utransport-zerocopy-unknown-route-grant-not-found[unknown-route grant]).
+* `grantSlot(R, 300)` when 0 slots are free -> `UCode.InvalidArgument` (permanent size check precedes pool availability; <<req-utransport-zerocopy-loan-too-large,oversized request invalid argument>>); held slots and frames stay unchanged (<<req-utransport-zerocopy-loan-refusal-no-change,held slots unchanged>>, <<req-utransport-zerocopy-loan-refusal-frames-unchanged,held frames unchanged>>).
+* `grantSlot(R, 128)` when 0 slots are free -> `UCode.ResourceExhausted` without waiting (<<req-utransport-zerocopy-loan-no-free-slot,no free slot resource exhausted>>, <<req-utransport-zerocopy-loan-no-wait,never waits>>); held slots and frames stay unchanged.
+* `grantSlot(R, 128)` (or `grantSlot(fixed_64_route, 48)`, or `grantSlot(R, 0)`) when a slot is free -> granted `TransmitSlot` from the route's prepared storage with initial writable region `>= requested_bytes` (for example, `64` bytes for the `48`-byte fixed-size request) and payload initially _absent_ (<<req-utransport-zerocopy-loan-grant-available,free fitting slot granted>>, <<req-utransport-zerocopy-loan-from-route-storage,from route storage>>, <<req-utransport-zerocopy-loan-at-least-requested,at least requested bytes>>, <<req-utransport-zerocopy-loan-payload-initially-absent,payload initially absent>>).
+* On a granted slot, the sender initializes and may update the grant's `UAttributes` while the grant remains live (for example, setting a message `id` and a `payloadEncodingId` encoding identifier before `send`), and `send` publishes that final attribute state unchanged (<<req-utransport-zerocopy-send-attributes-unchanged,attributes published unchanged>>).
+* On a granted slot before any consuming operation on that slot's sample, `setPayloadLength(0)` marks the payload _present_ with length `0` (<<req-utransport-zerocopy-loan-set-length-present,marks present>>); calling `setPayloadLength(current_writable_len + 1)` fails `UCode.InvalidArgument` leaving the payload present at length `0` (<<req-utransport-zerocopy-loan-set-length-over-capacity-refused,over-capacity invalid argument>>, <<req-utransport-zerocopy-loan-set-length-refusal-no-change,refusal leaves state unchanged>>); calling `clearPayload()` while still before any consuming operation restores _absent_ (<<req-utransport-zerocopy-loan-clear-payload-absent,clear restores absent>>). Once the earliest operation of a xref:../bindings/common.adoc#term-consuming-paths[consuming path] has observed that slot's sample, an in-range `setPayloadLength(n)` fails `UCode.FailedPrecondition` leaving payload presence and recorded length unchanged (<<req-utransport-zerocopy-loan-set-length-after-consume-refused,post-consumption setter refusal>>), and a `clearPayload()` call leaves them unchanged as well (<<req-utransport-zerocopy-loan-clear-after-consume-preserved,post-consumption clear preserves payload state>>).
+====
+
+[source]
+----
+grantSlot(route: PreparedRoute, requested_bytes: Size) : SlotOutcome
+----
+
+.`grantSlot` parameters
+[horizontal]
+`route` (`PreparedRoute`):: The route whose transmit storage to grant a slot from.
+`requested_bytes` (`Size`):: The number of payload bytes that the sender needs, chosen in one of two ways (<<wire-formats-and-library-duties.adoc#req-sdk-lending-loan-requested-size,Library requests transmit slot sized for wire>>):
++
+* *Known size:* the wire reports the value's encoded length before the request; the request is at least that length.
+* *Bounded attempt:* on a serialized route whose wire reports no size before it encodes, and where exact-target fixed-size sizing does not apply, a request of up to `min(route payload bound, max_slot_bytes)`.
++
+Where a composition invokes transmit-slot sizing on a binding that declares fixed-size slots, the narrower rule applies instead: the request is exactly the target payload length (`0` for absent or present-empty; xref:../bindings/zerocopy.adoc#req-binding-lending-producer-exact-loan-length[fixed-size slots requested at exact length]).
+`result` (`SlotOutcome`):: Exhaustively checked in this order: (1) `UCode.NotFound` where the route is unknown to the transport (never prepared or torn down; xref:receive-and-teardown.adoc#req-utransport-zerocopy-unknown-route-grant-not-found[unknown-route grant rule]); (2) `UCode.InvalidArgument` where `requested_bytes` exceeds `max_slot_bytes`, whether or not a slot is free; (3) `UCode.ResourceExhausted` where `+0 <= requested_bytes <= max_slot_bytes+` and no slot is free; (4) otherwise one free slot granted immediately as a `TransmitSlot` with initial writable length `>= requested_bytes` and payload initially absent.
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-grant-available,[req&#126;utransport-zerocopy-loan-grant-available&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-grant-available]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-grant-available~1",oft-title="A Zero-Copy binding grants one free transmit slot without waiting for an in-range request on a known route",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+On a known, prepared, non-torn-down route whose transmit storage holds at least one free slot and for any `requested_bytes` satisfying `+0 <= requested_bytes <= max_slot_bytes+`, a Zero-Copy binding (whether it declares shortenable or fixed-size transmit slots) *MUST* grant one free transmit slot from that route without waiting.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt3,ZSLT3>>)
+
+[NOTE]
+====
+Together with xref:receive-and-teardown.adoc#req-utransport-zerocopy-unknown-route-grant-not-found[unknown-route grant], <<req-utransport-zerocopy-loan-too-large,oversized request refusal>>, and <<req-utransport-zerocopy-loan-no-free-slot,no-free-slot refusal>>, this item makes the four ordered `grantSlot` outcomes strictly exhaustive: no fifth exact-capacity refusal branch exists for fixed-size slots.
+A fixed-size binding whose physical slot is larger than `requested_bytes` grants that larger fixed slot (<<req-utransport-zerocopy-loan-at-least-requested,granted slot holds at least requested bytes>>), and every granted slot starts with its payload absent (<<req-utransport-zerocopy-loan-payload-initially-absent,payload initially absent>>).
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-from-route-storage,[req&#126;utransport-zerocopy-loan-from-route-storage&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-from-route-storage]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-from-route-storage~1",oft-title="A Zero-Copy binding grants each transmit slot from the storage that it prepared for the route",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* grant each transmit slot from the transmit storage that it prepared for the transmit slot's route.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-zslt1,ZSLT1>>, <<case-zslt2,ZSLT2>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-at-least-requested,[req&#126;utransport-zerocopy-loan-at-least-requested&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-at-least-requested]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-at-least-requested~1",oft-title="A Zero-Copy binding grants a slot that holds at least the requested bytes",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* give each transmit slot that it grants a writable payload region of at least `requested_bytes` bytes.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt3,ZSLT3>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-payload-initially-absent,[req&#126;utransport-zerocopy-loan-payload-initially-absent&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-payload-initially-absent]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-payload-initially-absent~1",oft-title="A Zero-Copy binding grants each transmit slot with its payload absent",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* grant each transmit slot with its payload absent.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt4,ZSLT4>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-set-length-present,[req&#126;utransport-zerocopy-loan-set-length-present&#126;2]>>~
+
+[[req-utransport-zerocopy-loan-set-length-present]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-set-length-present~2",oft-title="Setting a transmit slot's payload length before consumption makes its payload present",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* make the payload of a transmit slot present when the Language Library calls `setPayloadLength(n)` on that transmit slot before the earliest operation of a xref:../bindings/common.adoc#term-consuming-paths[consuming path] on that slot's sample, with an `n`, zero included, that does not exceed the length of the transmit slot's writable region.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt5,ZSLT5>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-set-length-recorded,[req&#126;utransport-zerocopy-loan-set-length-recorded&#126;2]>>~
+
+[[req-utransport-zerocopy-loan-set-length-recorded]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-set-length-recorded~2",oft-title="Setting a transmit slot's payload length before consumption records that length",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* record `n` as the payload length of a transmit slot when the Language Library calls `setPayloadLength(n)` on that transmit slot before the earliest operation of a xref:../bindings/common.adoc#term-consuming-paths[consuming path] on that slot's sample, with an `n` that does not exceed the length of the transmit slot's writable region.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt6,ZSLT6>>, <<case-zslt7,ZSLT7>>)
+
+[NOTE]
+====
+The recorded length is the length that the binding publishes (<<req-utransport-zerocopy-send-length,Send publishes exact recorded payload byte length>>). After a lawful physical shortening on a shortenable-slot binding, the setter checks `n` against the slot's current writable payload region (xref:../bindings/zerocopy.adoc#def-binding-zerocopy-payload-extent-vs-length[physical extent vs. recorded length]). The first operation of any xref:../bindings/common.adoc#term-consuming-paths[consuming path] fixes presence and recorded length, including a trace with an explicitly empty required extent. The <<req-utransport-zerocopy-loan-set-length-after-consume-refused,in-range setter refusal>> and <<req-utransport-zerocopy-loan-clear-after-consume-preserved,clear preserves state>> then apply. Sample storage freezes at the xref:../bindings/common.adoc#term-freeze-trigger[first operation needing initialized storage]. An empty-extent trace alone leaves remaining initialization possible.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-set-length-over-capacity-refused,[req&#126;utransport-zerocopy-loan-set-length-over-capacity-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-set-length-over-capacity-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-set-length-over-capacity-refused~1",oft-title="A Zero-Copy binding refuses a payload length beyond a transmit slot's writable region as invalid argument",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.InvalidArgument`, a call of `setPayloadLength(n)` on a transmit slot whose `n` exceeds the length of the transmit slot's writable region.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt8,ZSLT8>>)
+
+[NOTE]
+====
+A length beyond the current writable region would publish bytes that the transmit slot does not hold; the condition is a caller's error that no retry mends, as for a slot request beyond `max_slot_bytes` (<<req-utransport-zerocopy-loan-too-large,Binding refuses oversized slot request as invalid argument>>).
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-set-length-after-consume-refused,[req&#126;utransport-zerocopy-loan-set-length-after-consume-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-set-length-after-consume-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-set-length-after-consume-refused~1",oft-title="A Zero-Copy binding refuses an in-range payload length update after a consuming operation as failed precondition",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.FailedPrecondition`, a call of `setPayloadLength(n)` on a transmit slot with an `n` that does not exceed the length of the transmit slot's writable region after the earliest operation of a xref:../bindings/common.adoc#term-consuming-paths[consuming path] on that slot's sample.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt17,ZSLT17>>)
+
+[NOTE]
+====
+An oversize `n` exceeding the slot's current writable region still fails with `UCode.InvalidArgument` under <<req-utransport-zerocopy-loan-set-length-over-capacity-refused,over-capacity setter refusal>>. For an in-range `n` called after any consuming observation on that slot's sample (including an enabled tracing or inspection path), the binding refuses the update with `UCode.FailedPrecondition` and leaves the slot's payload presence and recorded length unchanged under <<req-utransport-zerocopy-loan-set-length-refusal-no-change,refused payload length leaves slot payload unchanged>>.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-set-length-refusal-no-change,[req&#126;utransport-zerocopy-loan-set-length-refusal-no-change&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-set-length-refusal-no-change]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-set-length-refusal-no-change~1",oft-title="A refused payload length leaves a transmit slot's payload as it was",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* change the payload of a transmit slot in a call of `setPayloadLength` that it refuses.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt9,ZSLT9>>, <<case-zslt17,ZSLT17>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-clear-payload-absent,[req&#126;utransport-zerocopy-loan-clear-payload-absent&#126;2]>>~
+
+[[req-utransport-zerocopy-loan-clear-payload-absent]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-clear-payload-absent~2",oft-title="Clearing a transmit slot's payload makes its payload absent",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* make the payload of a transmit slot absent when the Language Library calls `clearPayload()` on that transmit slot's live grant before the earliest operation of a xref:../bindings/common.adoc#term-consuming-paths[consuming path] on that slot's sample.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt10,ZSLT10>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-clear-after-consume-preserved,[req&#126;utransport-zerocopy-loan-clear-after-consume-preserved&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-clear-after-consume-preserved]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-clear-after-consume-preserved~1",oft-title="A clearPayload call after a consuming operation preserves the frozen payload state",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+From the first consuming operation on a sample the Zero-Copy binding *MUST* preserve its frozen logical payload state (absence or present with recorded length) across any attempted `clearPayload` call.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt10a,ZSLT10A>>)
+
+[NOTE]
+====
+An absent payload and a present payload of length zero are distinct values of a frame (<<req-utransport-zerocopy-send-empty-payload-present,Zero-length present payload transmitted as present>>); the transmit slot's interface makes each of them constructible.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-no-free-slot,[req&#126;utransport-zerocopy-loan-no-free-slot&#126;2]>>~
+
+[[req-utransport-zerocopy-loan-no-free-slot]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-no-free-slot~2",oft-title="A Zero-Copy binding refuses an in-range slot request on a known route as resource exhausted when no slot is free",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.ResourceExhausted`, a slot request for `+0 <= requested_bytes <= max_slot_bytes+` on a known, prepared, non-torn-down route whose transmit storage holds no free slot.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt11,ZSLT11>>)
+
+[NOTE]
+====
+The condition is transient: the same request can be granted once a slot is free again, which happens when an unsent transmit slot is given back, or for a published or failed-send slot once no receiver queue still keeps a frame on that slot, every receiver lease on it has ended, and every associated physical return (including any xref:../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return]) has completed. Ending one of several leases on the same slot frees nothing. Serving it by a copy would present copied storage as granted, which xref:../bindings/zerocopy.adoc#req-binding-lending-copy-not-lent[the copy-exclusion rule] forbids.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-too-large,[req&#126;utransport-zerocopy-loan-too-large&#126;2]>>~
+
+[[req-utransport-zerocopy-loan-too-large]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-too-large~2",oft-title="A Zero-Copy binding refuses a slot request on a known route for more bytes than a slot holds as invalid argument",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* refuse, with `UCode.InvalidArgument`, a slot request on a known, prepared, non-torn-down route whose `requested_bytes` exceeds the route's `max_slot_bytes`, whether or not a slot is free.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt12,ZSLT12>>)
+
+[NOTE]
+====
+Unknown or torn-down routes are checked first and fail with `UCode.NotFound` regardless of `requested_bytes` (xref:receive-and-teardown.adoc#req-utransport-zerocopy-unknown-route-grant-not-found[unknown-route grant]). On a known route, exceeding `max_slot_bytes` is permanent: no release makes a slot larger, so it is reported as `UCode.InvalidArgument` even when every slot is held, which is why <<req-utransport-zerocopy-loan-no-free-slot,Binding refuses slot request when no slot free>> covers only requests for no more than `max_slot_bytes`.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-no-wait,[req&#126;utransport-zerocopy-loan-no-wait&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-no-wait]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-no-wait~1",oft-title="A Zero-Copy binding does not wait for a free slot",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* wait for a slot to become free in a slot request.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-zslt13,ZSLT13>>, <<case-zslt14,ZSLT14>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-refusal-no-change,[req&#126;utransport-zerocopy-loan-refusal-no-change&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-refusal-no-change]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-refusal-no-change~1",oft-title="A refused slot request changes no held transmit slot",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* leave every held transmit slot of the route unchanged by a slot request that it refuses.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt15,ZSLT15>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-loan-refusal-frames-unchanged,[req&#126;utransport-zerocopy-loan-refusal-frames-unchanged&#126;1]>>~
+
+[[req-utransport-zerocopy-loan-refusal-frames-unchanged]]
+[.specitem,oft-sid="req~utransport-zerocopy-loan-refusal-frames-unchanged~1",oft-title="A refused slot request changes no held frame",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* leave every held frame of the route unchanged by a slot request that it refuses.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zslt16,ZSLT16>>)
+
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-zslt1]]ZSLT1 | test | where two routes can coexist on the transport, transmit slots on two routes each reside inside their own route's prepared transmit storage (otherwise verify a single route's slots inside its prepared storage and confirm route isolation in `ZSLT2`) | <<req-utransport-zerocopy-loan-from-route-storage,Transmit slot granted from route's prepared storage>>
+| [[case-zslt2]]ZSLT2 | review | Artifact: the binding's `grantSlot` allocation path. Accept when every granted transmit slot originates strictly from the transmit storage prepared for that slot's route. | <<req-utransport-zerocopy-loan-from-route-storage,Transmit slot granted from route's prepared storage>>
+| [[case-zslt3]]ZSLT3 | test | on a known, prepared live route with a free slot, transmit slots requested for each reachable size among zero bytes, one byte (where `max_slot_bytes >= 1`), `max_slot_bytes`, and — on a fixed-size binding with larger physical capacity — an in-range non-capacity size (for example `48` on `64`-byte backing): each request succeeds without waiting and grants a writable region of at least `requested_bytes` bytes (paired with `ZSLT11`, `ZSLT12`, and `ZRTD12` to confirm the exhaustive four-way order) | <<req-utransport-zerocopy-loan-grant-available,Free fitting slot granted without waiting>>, <<req-utransport-zerocopy-loan-at-least-requested,Granted slot holds at least requested bytes>>
+| [[case-zslt4]]ZSLT4 | test | a fresh transmit slot sent with no call to `setPayloadLength`, received as a frame without a payload | <<req-utransport-zerocopy-loan-payload-initially-absent,Newly granted transmit slot has payload absent>>
+| [[case-zslt5]]ZSLT5 | test | a transmit slot sent after `setPayloadLength(0)`, and a transmit slot sent after `setPayloadLength(n)` for a nonzero `n`, each received as a frame with a present payload | <<req-utransport-zerocopy-loan-set-length-present,Setting transmit slot length marks payload present>>
+| [[case-zslt6]]ZSLT6 | test | transmit slots sent after `setPayloadLength(0)`, after `setPayloadLength(n)` for a nonzero `n` and after `setPayloadLength` with the length of the transmit slot's writable region, each received with a payload of the length set | <<req-utransport-zerocopy-loan-set-length-recorded,Setting transmit slot length records that length>>
+| [[case-zslt7]]ZSLT7 | test | a transmit slot on which `setPayloadLength` was called twice with different lengths, received with the length of the second call | <<req-utransport-zerocopy-loan-set-length-recorded,Setting transmit slot length records that length>>
+| [[case-zslt8]]ZSLT8 | test | `setPayloadLength` called with the length of the transmit slot's writable region plus one byte, refused with `UCode.InvalidArgument` | <<req-utransport-zerocopy-loan-set-length-over-capacity-refused,Payload length exceeding slot capacity fails invalid argument>>
+| [[case-zslt9]]ZSLT9 | test | a transmit slot with its payload absent, and a transmit slot after `setPayloadLength(n)`, each given a refused `setPayloadLength` beyond its writable region, then sent and received with the payload presence and length that it had before the refused call | <<req-utransport-zerocopy-loan-set-length-refusal-no-change,Refused payload length leaves slot payload unchanged>>
+| [[case-zslt10]]ZSLT10 | test | a transmit slot on which `setPayloadLength(0)` and then `clearPayload()` before the first consuming operation on the live grant were called, sent, and received as a frame without a payload, beside a transmit slot sent after `setPayloadLength(0)` alone, received with a present payload of length zero | <<req-utransport-zerocopy-loan-clear-payload-absent,Clearing transmit slot makes its payload absent>>
+| [[case-zslt10a]]ZSLT10A | test | three held transmit slots, one after `setPayloadLength(0)`, one after `setPayloadLength(n)` for a nonzero `n` and one with its payload absent, each observed by the earliest operation of a consuming path (such as an enabled tracing or inspection path, using a test double where the binding has no independent pre-send consuming path) and then given a `clearPayload()` call, which returns no result: each slot is sent and its frozen send snapshot, as received, carries the payload presence and length that it had before the call (present with length zero, present with length `n`, and absent); the test inspects no return status from `clearPayload()` and accesses no slot after it is sent or released. Repeat on independent live grants with the logical state established before (a) an enabled trace declaring `none`, finishing remaining padding initialization after the trace, and (b) a header-only trace after all initialization. Both trigger the same logical result. Only (b) freezes storage at the trace. | <<req-utransport-zerocopy-loan-clear-after-consume-preserved,Post-consumption clearPayload preserves frozen payload state>>
+| [[case-zslt11]]ZSLT11 | test | On a known live route with every slot occupied (by transmit slots, frames kept in receiver queues, receiver leases, or pending deferred returns), an otherwise valid request with `+0 <= requested_bytes <= max_slot_bytes+` is refused with `UCode.ResourceExhausted`. Give back one unsent transmit slot; the request is granted. Where two receivers can hold leases on one published slot, make that slot the only one not otherwise held: releasing the first lease leaves the request refused, and it is granted only after no receiver queue keeps a frame on it, the second lease ends, and every physical return (including any deferred return) completes. | <<req-utransport-zerocopy-loan-no-free-slot,Binding refuses slot request when no slot free>>
+| [[case-zslt12]]ZSLT12 | test | a slot request on a known route for `max_slot_bytes` plus one byte, refused with `UCode.InvalidArgument`, both on a route with a free slot and on a route with every slot held | <<req-utransport-zerocopy-loan-too-large,Binding refuses oversized slot request as invalid argument>>
+| [[case-zslt13]]ZSLT13 | test | a slot request on a route with every slot held and no concurrent releaser active returns `UCode.ResourceExhausted` without waiting for a slot to free (apply any setup timing bound only where separately specified; a harness watchdog guards the run) | <<req-utransport-zerocopy-loan-no-wait,Zero-Copy binding never waits for free slot>>
+| [[case-zslt14]]ZSLT14 | review | Artifact: every code path in the binding's `grantSlot` operation. Accept when no path blocks or waits for a slot to become free. | <<req-utransport-zerocopy-loan-no-wait,Zero-Copy binding never waits for free slot>>
+| [[case-zslt15]]ZSLT15 | test | on each held transmit slot (keeping its grant live throughout), first initialize its `UAttributes` and write a known byte pattern into an initialized prefix (setting `setPayloadLength` or leaving payload absent explicitly so observable payload state is defined); trigger a refused `grantSlot` request (both oversized `UCode.InvalidArgument` and exhausted `UCode.ResourceExhausted` where reachable), then compare only the initialized byte range, attributes, payload presence, recorded length, and writable-region extent before and after refusal, verifying all remain unchanged without reading uninitialized storage | <<req-utransport-zerocopy-loan-refusal-no-change,Refused slot request changes no held transmit slot>>
+| [[case-zslt16]]ZSLT16 | test | held frames read before and after a refused slot request, unchanged | <<req-utransport-zerocopy-loan-refusal-frames-unchanged,A refused slot request changes no held frame>>
+| [[case-zslt17]]ZSLT17 | test | on a held transmit slot after the earliest operation of a consuming path has observed that slot's sample (such as an enabled tracing or inspection path, using a test double where the binding has no independent pre-send consuming path), call `setPayloadLength(n)` with an in-range `n` (`+0 <= n <= current writable_region.len()+`, distinct from the prior length or on an absent payload): verify the call is refused with `UCode.FailedPrecondition` and leaves the slot's payload presence and recorded length unchanged (separate from the oversize `UCode.InvalidArgument` refusal in `ZSLT8`). Repeat on independent live grants with the logical state established before (a) an enabled trace declaring `none`, finishing remaining padding initialization after the trace, and (b) a header-only trace after all initialization. Both trigger the same logical result. Only (b) freezes storage at the trace. | <<req-utransport-zerocopy-loan-set-length-after-consume-refused,Post-consumption payload length update refused>>, <<req-utransport-zerocopy-loan-set-length-refusal-no-change,Refused payload length leaves slot payload unchanged>>
+|===
+
+[[zerocopy-send]]
+=== Send
+
+The Language Library calls `send` to publish a held `TransmitSlot` without copying its payload on the route that granted it.
+`send` always consumes the transmit slot at most once and ends sender write access (xref:../bindings/zerocopy.adoc#req-binding-lending-send-consumes[send consumes slot], xref:../bindings/zerocopy.adoc#req-binding-lending-send-ends-once[consumed at most once], xref:../bindings/zerocopy.adoc#req-binding-lending-send-no-safe-write-after[no write after send]); on shortenable-slot bindings, payload extent can shrink before publication within declared supported extents (xref:../bindings/zerocopy.adoc#req-binding-lending-loan-sizing-supported-extents[supported shortened extents]).
+`send` is a nonblocking attempt that confirms publication to the middleware (not remote delivery or processing).
+After any error, the sender holds no slot and retrying requires a fresh `grantSlot` call (waiting overflow policies retry above the binding per xref:../../basics/operations.adoc#def-sdk-operation-vocabulary[message operation vocabulary]); an error alone does not prove non-exposure, so a retry after exposure can duplicate a delivery.
+
+.Zero-Copy `send` outcome and slot-recovery guide
+[cols="3,3,4",options="header"]
+|===
+| Route and publication condition | Outcome & ownership topic | Governing rules
+
+| Prepared route with capacity (or zero attached/connected receivers), fault-free publication
+| `published` reported after publication, zero payload copies; middleware owns immutable backing slot
+| <<req-utransport-zerocopy-send-no-copy,no payload copy>>; <<req-utransport-zerocopy-send-published,reported after publication>>; <<req-utransport-zerocopy-send-no-receivers-published,zero receivers published>>
+
+| Multi-receiver route under canonical non-waiting policy (`evict-oldest` or `refuse-newest`) or per-receiver extension: one receiver full, another has capacity
+| Per-receiver overflow policy; slot published to receivers with capacity (`published`), subject to later queue and cancellation rules (xref:receive-and-teardown.adoc#req-utransport-zerocopy-push-each-kept-frame[kept frames and cancellation])
+| <<req-utransport-zerocopy-send-overflow,non-waiting overflow policy>>; <<req-utransport-zerocopy-send-multi-receiver-overflow,per-receiver multi-receiver overflow>>
+
+| Route lacks capacity preventing publication (waiting policy, full single receiver refusing newest, or admitted atomic route-wide refusal extension with any full receiver)
+| Nonblocking `UCode.ResourceExhausted`; slot consumed and sender access ended; backing withheld until every recovery condition holds and then made available on live route
+| <<req-utransport-zerocopy-send-no-wait,never waits>>; <<req-utransport-zerocopy-send-full-refused,full route resource exhausted>>; <<req-utransport-zerocopy-send-failure-slot-back,failed-send recovery>>; <<req-utransport-zerocopy-send-failure-no-early-regrant,no early regrant>>
+
+| Middleware or publication failure
+| Cause-bearing `UCode` error; sender access through consumed grant ends at once (error alone proves no absence of exposure); backing withheld until no receiver queue still keeps a frame on the slot, every receiver lease has ended, and every physical return (including deferred returns) has completed, then made available on live route
+| <<req-utransport-zerocopy-send-failure-reported,unpublished fails>>; <<req-utransport-zerocopy-send-error-cause,error names cause>>; <<req-utransport-zerocopy-send-failure-slot-back,failed-send recovery>>; <<req-utransport-zerocopy-send-failure-no-early-regrant,no early regrant>>; xref:wire-formats-and-library-duties.adoc#req-sdk-lending-send-failure-loan-ended[sender loses slot access]
+|===
+
+.Failed-send recovery across a queued frame, lease handoff, and deferred return
+====
+*Assumed inputs:* A live Zero-Copy route has a pool of exactly 1 slot (`max_slot_bytes = 64`) and one pull receiver on a binding supporting xref:../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return]. A `send` exposes the slot into the receiver's queue and then fails with an error `UCode` before returning.
+
+*Derived sequence:*
+
+. *Immediately after `send` returns error:* The transmit slot is consumed and the Language Library exposes no handle, pointer, or view derived from that grant (xref:wire-formats-and-library-duties.adoc#req-sdk-lending-send-failure-loan-ended[sender loses slot access]). Even though zero receiver leases have been dequeued yet, the receiver's queue still keeps a frame on that slot, so `grantSlot(route, 32)` returns `UCode.ResourceExhausted` (<<req-utransport-zerocopy-send-failure-no-early-regrant,no early regrant>>, <<req-utransport-zerocopy-loan-no-free-slot,no free slot>>).
+. *Dequeue into a lease (zero gap):* The receiver calls `receive(route)`, transferring the queued frame into a `ReceivedFrame` lease without any unprotected interval. `grantSlot(route, 32)` still returns `UCode.ResourceExhausted`.
+. *Lease release with paused deferred return:* The receiver calls `frame.release()`. Caller read access ends immediately, while physical return remains pending. `grantSlot(route, 32)` still returns `UCode.ResourceExhausted` until physical return completes.
+. *Physical return completes:* Now every reuse condition holds (no receiver queue keeps a frame on the slot, every lease has ended, and every physical return has completed). The binding makes the slot available on the live route (<<req-utransport-zerocopy-send-failure-slot-back,failed-send recovery>>), and `grantSlot(route, 32)` succeeds with a fresh grant (which can reuse the same physical backing address without reviving the old consumed handle).
+. *Pre-exposure control:* Had `send` failed before exposing the slot to any receiver queue or lease (with no pending return), every reuse condition holds at once and `grantSlot(route, 32)` succeeds immediately.
+====
+
+[source]
+----
+send(slot: TransmitSlot) : SendOutcome
+----
+
+.`send` parameters
+[horizontal]
+`slot` (`TransmitSlot`):: The held transmit slot and its final `UAttributes` (initialized and optionally updated by the sender while the grant was live, for example setting its message `id` and `payloadEncodingId` encoding identifier). Its final payload state at `send` determines publication: where the last successful payload-state change was `setPayloadLength(n)`, the frame carries a present payload of length `n` (including `n = 0`), while a refused `setPayloadLength` leaves the prior payload state intact; where the payload was never marked present or the last successful change was `clearPayload()`, the frame is sent with the payload absent.
+`result` (`SendOutcome`):: Published, or an error with the `UCode` that names its cause.
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-own-route,[req&#126;utransport-zerocopy-send-own-route&#126;1]>>~
+
+[[req-utransport-zerocopy-send-own-route]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-own-route~1",oft-title="A Zero-Copy binding publishes a transmit slot only on the route that granted it",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* publish a transmit slot on a route other than the route that granted it.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd1,ZSND1>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-no-copy,[req&#126;utransport-zerocopy-send-no-copy&#126;1]>>~
+
+[[req-utransport-zerocopy-send-no-copy]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-no-copy~1",oft-title="A Zero-Copy binding publishes a transmit slot without copying its payload",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* copy the payload of a transmit slot that it publishes.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-zsnd2,ZSND2>>, <<case-zsnd3,ZSND3>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-length,[req&#126;utransport-zerocopy-send-length&#126;1]>>~
+
+[[req-utransport-zerocopy-send-length]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-length~1",oft-title="A Zero-Copy binding publishes exactly the payload length that the Language Library recorded",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* publish each transmit slot with the payload length that the Language Library recorded for it.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd4,ZSND4>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-attributes-unchanged,[req&#126;utransport-zerocopy-send-attributes-unchanged&#126;1]>>~
+
+[[req-utransport-zerocopy-send-attributes-unchanged]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-attributes-unchanged~1",oft-title="A Zero-Copy binding publishes each sent frame's attributes unchanged",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* publish the `UAttributes` of each frame that the Language Library sends with no change to any attribute.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd5,ZSND5>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-payload-presence,[req&#126;utransport-zerocopy-send-payload-presence&#126;2]>>~
+
+[[req-utransport-zerocopy-send-payload-presence]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-payload-presence~2",oft-title="A Zero-Copy binding carries each sent frame's final payload presence state at send",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* carry, with each frame that the Language Library sends, the transmit slot's final payload presence state at the moment `send` is called (absent on a freshly granted or cleared slot, present after the last successful `setPayloadLength(n)` including `n = 0`, and never inferred from `requested_bytes` or slot capacity).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd6,ZSND6>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-empty-payload-present,[req&#126;utransport-zerocopy-send-empty-payload-present&#126;1]>>~
+
+[[req-utransport-zerocopy-send-empty-payload-present]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-empty-payload-present~1",oft-title="A Zero-Copy binding carries a present payload of length zero as present",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* carry a sent frame whose payload is present with length zero as a frame without a payload.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd7,ZSND7>>)
+
+[NOTE]
+====
+A payload of length zero is a value for some formats, while a frame without a payload carries no value at all (xref:../../basics/umessage.adoc#umessage-data-model[UMessage data model]); the two are told apart before any wire runs.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-published,[req&#126;utransport-zerocopy-send-published&#126;1]>>~
+
+[[req-utransport-zerocopy-send-published]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-published~1",oft-title="A Zero-Copy binding reports a send as published only after the transmit slot has been published",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* end a send with the published outcome only after the transmit slot has been published to its middleware's delivery mechanism.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd8,ZSND8>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-failure-reported,[req&#126;utransport-zerocopy-send-failure-reported&#126;1]>>~
+
+[[req-utransport-zerocopy-send-failure-reported]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-failure-reported~1",oft-title="A Zero-Copy binding ends a send that it did not publish with an error",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* end a send whose transmit slot it did not publish to its middleware's delivery mechanism with an error outcome.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd9,ZSND9>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-error-cause,[req&#126;utransport-zerocopy-send-error-cause&#126;1]>>~
+
+[[req-utransport-zerocopy-send-error-cause]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-error-cause~1",oft-title="A Zero-Copy binding names the cause of a send's error with its UCode",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* give each error outcome of a send a `UCode` that names the cause of the failure.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd10,ZSND10>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-failure-slot-back,[req&#126;utransport-zerocopy-send-failure-slot-back&#126;2]>>~
+
+[[req-utransport-zerocopy-send-failure-slot-back]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-failure-slot-back~2",oft-title="A Zero-Copy binding makes a failed transmit slot available once all queues, leases, and physical returns clear",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* make the backing of a transmit slot whose send ends with an error available for later transmit-slot grants on that live route once (a) no receiver queue still keeps a frame on that slot, (b) every receiver lease on that slot has ended, and (c) every associated physical return of that slot, including any xref:../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return], has completed.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd11,ZSND11>>)
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-failure-no-early-regrant,[req&#126;utransport-zerocopy-send-failure-no-early-regrant&#126;1]>>~
+
+[[req-utransport-zerocopy-send-failure-no-early-regrant]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-failure-no-early-regrant~1",oft-title="A Zero-Copy binding does not regrant a failed transmit slot while any queue entry, lease, or physical return remains",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* make the backing of a transmit slot whose send ends with an error available for a later transmit-slot grant while any receiver queue still keeps a frame on that slot, any receiver lease on that slot has not ended, or any associated physical return of that slot, including any xref:../bindings/zerocopy.adoc#def-p1-deferred-return[deferred return], has not completed.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd11,ZSND11>>)
+
+[NOTE]
+====
+A failed send consumes the transmit slot, which settles the sender's access only: the sender holds no slot afterwards (xref:wire-formats-and-library-duties.adoc#req-sdk-lending-send-failure-loan-ended[sender loses slot access]).
+Whether any receiver interest remains depends on where the send failed. A failure before exposure leaves no queued frame, no receiver lease, and no pending return, so every reuse condition holds immediately. A failure after exposure can leave an undelivered frame in a receiver queue before any dequeue or lease, or leave one or more live receiver leases; transferring a frame from a receiver queue to a receiver lease leaves no unprotected gap, and cancelling or evicting a queued frame still awaits completion of every associated physical return (including deferred returns).
+The same three-part availability condition governs published slots as well (xref:../../basics/ownership.adoc#req-sdk-owned-frame-held-not-reused[held storage not reused], <<req-utransport-zerocopy-loan-no-free-slot,no free slot>>). Recovery never revives a torn-down route (xref:receive-and-teardown.adoc#req-utransport-zerocopy-teardown-held-loan-send-not-found[post-teardown send]).
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-overflow,[req&#126;utransport-zerocopy-send-overflow&#126;1]>>~
+
+[[req-utransport-zerocopy-send-overflow]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-overflow~1",oft-title="A Zero-Copy binding applies the route's declared overflow policy, where it does not wait, to a send on a full route",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* apply the route's declared xref:../../basics/operations.adoc#term-overflow-policy[overflow policy], where that policy does not wait, to a send when a receiver on the route has no capacity for another frame.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd12,ZSND12>>)
+
+[NOTE]
+====
+Where a route's overflow policy waits, the wait is made above the binding, by a bounded synchronous wait or an asynchronous operation of the Language Library that repeats the nonblocking attempt (xref:../../basics/operations.adoc#def-sdk-operation-vocabulary[message operation vocabulary]); the binding's send itself never waits (<<req-utransport-zerocopy-send-no-wait,Send never waits for route capacity>>) and refuses a full route (<<req-utransport-zerocopy-send-full-refused,Send on full route fails as resource exhausted>>).
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-multi-receiver-overflow,[req&#126;utransport-zerocopy-send-multi-receiver-overflow&#126;1]>>~
+
+[[req-utransport-zerocopy-send-multi-receiver-overflow]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-multi-receiver-overflow~1",oft-title="A Zero-Copy binding applies a canonical or per-receiver non-waiting overflow policy independently per receiver on a multi-receiver route",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+On a route with multiple receivers whose declared xref:../../basics/operations.adoc#term-overflow-policy[overflow policy] is a canonical non-waiting policy (`evict-oldest` or `refuse-newest`) or a binding-specific non-waiting extension declared with per-receiver semantics, a Zero-Copy binding *MUST* apply that overflow policy independently to each full receiver so that a full receiver does not prevent publication to receivers with capacity.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd18,ZSND18>>)
+
+[NOTE]
+====
+Per-receiver evaluation isolates healthy receivers from a slow or stalled receiver on the same route.
+This overflow resolution rule governs *fault-free* sends: in a fault-free `send` under a canonical non-waiting overflow policy (`evict-oldest` or `refuse-newest`) or a per-receiver non-waiting extension on a multi-receiver route, `send` ends with `published` once middleware publication completes (even if one receiver was full and applied its per-receiver policy), and ends with `UCode.ResourceExhausted` only when capacity refusal prevents publication altogether (<<req-utransport-zerocopy-send-full-refused,Send on full route fails as resource exhausted>>).
+Keep three events distinct so exposure is never equated with successful completion: _exposure_ occurs when the slot becomes visible to at least one receiver (in a receiver queue or a live receiver lease); _middleware publication_ occurs when the binding's handoff to the middleware delivery mechanism finishes without fault (required before reporting `published` under <<req-utransport-zerocopy-send-published,Send reports published only after actual publication>>); and _send completion_ occurs when `send` returns `published` or a cause-bearing error `UCode` (<<req-utransport-zerocopy-send-failure-reported,Unpublished send finishes with an error>>, <<req-utransport-zerocopy-send-error-cause,Send error names cause via UCode>>).
+For example, on a two-receiver route, if a middleware fault occurs _after_ Receiver A has already been exposed to the slot (queued or holding a live lease) while publishing to Receiver B or before publication completes, the send is not fault-free: `send` does not report `published`, it returns the fault's cause `UCode`, sender access ends at once, Receiver A's exposure is not undone (so a retry can duplicate delivery to Receiver A), and the backing slot stays withheld from reuse until Receiver A's queue hold, lease, and every physical return (including any deferred return) clear (<<req-utransport-zerocopy-send-failure-slot-back,failed-send recovery>>, <<req-utransport-zerocopy-send-failure-no-early-regrant,no early regrant>>).
+Conversely, if a binding declares in `capability()` and admits a binding-specific non-waiting extension with route-wide atomic all-or-nothing refusal semantics, that extension applies its declared route-wide semantics under <<req-utransport-zerocopy-send-overflow,Full-route send applies non-waiting overflow policy>> and ends with `UCode.ResourceExhausted` without publishing when any receiver lacks capacity.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-no-wait,[req&#126;utransport-zerocopy-send-no-wait&#126;1]>>~
+
+[[req-utransport-zerocopy-send-no-wait]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-no-wait~1",oft-title="A Zero-Copy binding does not wait for route capacity in a send",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST NOT* wait for capacity on the route in a send.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-zsnd13,ZSND13>>, <<case-zsnd14,ZSND14>>)
+
+[NOTE]
+====
+The binding's send is the nonblocking attempt underneath every operation of the Language Library (xref:../../basics/operations.adoc#term-nonblocking-attempt[nonblocking attempt]); a send made from within a sink call, or from a nonblocking attempt, therefore never waits.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-full-refused,[req&#126;utransport-zerocopy-send-full-refused&#126;1]>>~
+
+[[req-utransport-zerocopy-send-full-refused]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-full-refused~1",oft-title="A Zero-Copy binding refuses a send that finds the route full as resource exhausted",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* end a send that it does not publish because the route has no capacity for another frame with an error that carries `UCode.ResourceExhausted`.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd15,ZSND15>>, <<case-zsnd16,ZSND16>>, <<case-zsnd17,ZSND17>>)
+
+[NOTE]
+====
+A full route is transient, and the code is the one that the Language Library reports for a nonblocking send attempt on a full route (xref:../utransport-owned/wire-formats-and-library-duties.adoc#req-sdk-owned-frame-send-full[full-route send fails as resource exhausted]), so the Language Library keeps the binding's code unchanged.
+====
+
+[.rule-id]
+~<<req-utransport-zerocopy-send-no-receivers-published,[req&#126;utransport-zerocopy-send-no-receivers-published&#126;1]>>~
+
+[[req-utransport-zerocopy-send-no-receivers-published]]
+[.specitem,oft-sid="req~utransport-zerocopy-send-no-receivers-published~1",oft-title="A Zero-Copy binding ends a fault-free send on a prepared route with zero receivers as published",oft-needs="impl,utest",oft-tags="TransportLayerImplZeroCopy"]
+--
+A Zero-Copy binding *MUST* end a fault-free send on a prepared, non-torn-down route with zero attached or connected receivers with the published outcome.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-zsnd19,ZSND19>>)
+
+[NOTE]
+====
+When zero receivers are connected to a prepared route, no receiver lacks capacity, so the route's overflow policy is not triggered and pub/sub decoupling is preserved while the transmit slot is consumed and reclaimed cleanly. Optional exact receiver-count reporting and per-receiver drop counters belong to binding-specific capability records rather than turning a zero-receiver send into an error.
+====
+
+==== Verification cases
+
+Record the binding's supported message types, overflow policies, concurrency support, multi-receiver support, and delivery methods before running `ZSND1`–`ZSND19`; exercise every reachable variant and record constraints (relying on `ZSND14` review where a variant such as a waiting policy, concurrent sender, or push sink is not supported by the binding).
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-zsnd1]]ZSND1 | test | where two routes can coexist on the transport, transmit slots of two routes are received only on their own route (otherwise verify single-route delivery and inspect route-handle matching) | <<req-utransport-zerocopy-send-own-route,Transmit slot published only on granting route>>
+| [[case-zsnd2]]ZSND2 | test | a sent transmit slot's shared-memory slot identity and offset within the route's shared region (not raw per-process virtual addresses when sender and receiver map the region at different base addresses) match the received frame's slot identity and offset | <<req-utransport-zerocopy-send-no-copy,Send publishes transmit slot without copying payload>>
+| [[case-zsnd3]]ZSND3 | review | Artifact: the binding's `send` implementation path. Accept when payload bytes are published directly from the transmit slot with zero payload copies. | <<req-utransport-zerocopy-send-no-copy,Send publishes transmit slot without copying payload>>
+| [[case-zsnd4]]ZSND4 | test | transmit slots whose regions are larger than their recorded payload lengths, each received with exactly the recorded length | <<req-utransport-zerocopy-send-length,Send publishes exact recorded payload byte length>>
+| [[case-zsnd5]]ZSND5 | test | separate valid frames covering every supported message type (publish, notification, request, and response) with every valid common and type-specific attribute set, each received with attributes equal to those sent. Include final `payloadEncodingId` absent with no payload and explicitly present `0` with a present-empty payload | <<req-utransport-zerocopy-send-attributes-unchanged,Zero-Copy binding publishes sent attributes unchanged>>
+| [[case-zsnd6]]ZSND6 | test | a transmit slot sent with its payload absent, a transmit slot sent after `setPayloadLength(0)`, and a transmit slot sent after `setPayloadLength(n)` followed by `clearPayload()` before the first consuming operation on the live grant (including identical `requested_bytes`), each received with the final presence state at `send` | <<req-utransport-zerocopy-send-payload-presence,Send preserves whether frame carries a payload>>
+| [[case-zsnd7]]ZSND7 | test | a frame with a present payload of length zero, received as a frame with a present payload of length zero | <<req-utransport-zerocopy-send-empty-payload-present,Zero-length present payload transmitted as present>>
+| [[case-zsnd8]]ZSND8 | test | a send whose publication is held back, not reported as published until the publication completes | <<req-utransport-zerocopy-send-published,Send reports published only after actual publication>>
+| [[case-zsnd9]]ZSND9 | test | sends during an injected middleware failure, each ending with an error outcome and none with the published outcome | <<req-utransport-zerocopy-send-failure-reported,Unpublished send finishes with an error>>
+| [[case-zsnd10]]ZSND10 | test | sends during an injected middleware failure, each ending with an error whose `UCode` names that failure | <<req-utransport-zerocopy-send-error-cause,Send error names cause via UCode>>
+| [[case-zsnd11]]ZSND11
+| test
+a|
+* *Pre-exposure control:* On a live one-slot route, fail a send by an injected error before the slot is exposed to any receiver queue or lease; a subsequent valid `grantSlot` (`+requested_bytes <= max_slot_bytes+`) succeeds immediately.
+* *Post-exposure failure before first dequeue (queued-only frame):* Where the binding can fail a send after exposing the slot into a receiver queue with zero delivered leases, verify the next valid `grantSlot` returns `UCode.ResourceExhausted` while the frame remains queued. Test both (a) cancelling or evicting the queued frame (pausing any deferred physical return and observing continued `UCode.ResourceExhausted` until return completes, then verifying grant succeeds) and (b) dequeuing the queued frame into a live receiver lease (observing zero unprotected reuse gap across handoff, continued `UCode.ResourceExhausted` while the lease or any paused deferred physical return persists, and grant succeeding once all leases end and every physical return completes).
+* *Post-exposure failure with one live lease (one-slot control):* Where the binding can fail a send after the slot has already been delivered into one live receiver lease, independently of any receiver queue, keep that single lease held when the send fails on a live one-slot route: the next valid `grantSlot` returns `UCode.ResourceExhausted` while the lease is held; where the binding can return a released lease by a deferred return, pause that physical return after the receiver releases its lease and observe continued `UCode.ResourceExhausted`; once the lease has ended and every physical return has completed, a fresh valid `grantSlot` succeeds.
+* *Multi-receiver:* Where two receivers hold independent interests, releasing one leaves `grantSlot` refused until all clear.
+* *Unreachable branches:* For each post-exposure branch above (queued-only frame, one live lease, two receivers) that the binding cannot reach, record and review the invariant that excludes that branch separately; an excluded branch never stands in for another reachable branch.
+| <<req-utransport-zerocopy-send-failure-slot-back,Zero-Copy binding reclaims failed transmit slot>>, <<req-utransport-zerocopy-send-failure-no-early-regrant,No early regrant of failed transmit slot>>
+| [[case-zsnd12]]ZSND12
+| test
+a|
+* *Standard non-waiting policies:* Exercise `send` on a full route under every non-waiting overflow policy the binding serves; verify each behaves as declared.
+* *Atomic route-wide extension (capability-gated):* Where the binding declares and admits a binding-specific non-waiting atomic all-or-nothing refusal extension on a multi-receiver route, verify no publication occurs and `UCode.ResourceExhausted` is returned when any receiver is full.
+| <<req-utransport-zerocopy-send-overflow,Full-route send applies non-waiting overflow policy>>
+| [[case-zsnd13]]ZSND13 | test | where the binding serves a waiting overflow policy (or any capacity-refusing policy), a send on a full route whose receiver stops draining returns `UCode.ResourceExhausted` without waiting for capacity to free (apply any setup timing bound only where separately specified; a harness watchdog guards the run); if no waiting policy is served, record the constraint and verify non-waiting in `ZSND14` | <<req-utransport-zerocopy-send-no-wait,Send never waits for route capacity>>
+| [[case-zsnd14]]ZSND14 | review | Artifact: every code path in the binding's `send` operation. Accept when no path blocks or waits for route capacity. | <<req-utransport-zerocopy-send-no-wait,Send never waits for route capacity>>
+| [[case-zsnd15]]ZSND15 | test | for each capacity-refusing overflow policy the binding serves (waiting policy where supported, and refuse-newest where supported), a send on a full route ends with `UCode.ResourceExhausted` without waiting | <<req-utransport-zerocopy-send-full-refused,Send on full route fails as resource exhausted>>
+| [[case-zsnd16]]ZSND16 | test | where the binding supports concurrent senders on a route, let a concurrent sender fill the route between the caller's last successful send and its next one, with the receiver stopped; the next send applies the declared policy without waiting: under a capacity-refusing policy it ends with `UCode.ResourceExhausted` and nothing is published, and under `evict-oldest` it ends `published` after eviction; otherwise record the single-sender constraint and verify in `ZSND15` | <<req-utransport-zerocopy-send-full-refused,Send on full route fails as resource exhausted>>
+| [[case-zsnd17]]ZSND17 | test | where the binding implements push delivery, a send on a full route made from within a sink call applies the declared policy without waiting: under a capacity-refusing policy it ends with `UCode.ResourceExhausted` and nothing is published, and under `evict-oldest` it ends `published` after eviction; compare with the same send outside the call; for a pull-only binding, record the exclusion | <<req-utransport-zerocopy-send-full-refused,Send on full route fails as resource exhausted>>
+| [[case-zsnd18]]ZSND18 | test | where the binding supports multi-receiver routes under canonical non-waiting overflow policies (`evict-oldest` or `refuse-newest`, or a per-receiver non-waiting binding extension), a route with one full receiver and one receiver with capacity publishes to the receiver with capacity while the full receiver applies the declared policy; for a single-receiver-only binding, record the exclusion | <<req-utransport-zerocopy-send-multi-receiver-overflow,Multi-receiver non-waiting overflow applies per receiver>>
+| [[case-zsnd19]]ZSND19 | test | a fault-free send on a prepared, non-torn-down route with zero attached or connected receivers, ending with the published outcome and reclaiming the transmit slot cleanly | <<req-utransport-zerocopy-send-no-receivers-published,Send with zero receivers ends as published>>
+|===
+
+[[zerocopy-give-back]]
+=== Giving back an unsent transmit slot
+
+Calling `release()` on an unsent `TransmitSlot` returns it to the binding at most once (xref:../bindings/zerocopy.adoc#req-binding-lending-unsent-loan-given-back[unsent slot given back], xref:../bindings/zerocopy.adoc#req-binding-lending-unsent-loan-given-back-once[given back at most once]); a held transmit slot ends only by `send` or `release()` (xref:../bindings/zerocopy.adoc#req-binding-lending-no-other-ending[no other ending]).
+On a live (prepared, non-torn-down) route, returning an unsent slot makes its storage available for a later `grantSlot` call on that route without deallocating backing storage.
+If the route was torn down while the slot was still held, the slot stays writable until the sender ends it by `release()` or a `UCode.NotFound`-refused `send` (xref:receive-and-teardown.adoc#req-utransport-zerocopy-teardown-held-loans-valid[held transmit slots survive route teardown]); returning its storage on that torn-down route reclaims the slot once without reviving the route, and any subsequent `grantSlot` call on that torn-down route still fails with `UCode.NotFound` (xref:receive-and-teardown.adoc#req-utransport-zerocopy-unknown-route-grant-not-found[unknown-route grant]).

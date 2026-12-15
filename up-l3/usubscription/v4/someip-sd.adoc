@@ -1,0 +1,517 @@
+= SOME/IP Service Discovery Mapping for uSubscription
+:toc: preamble
+:sectnums:
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+The SOME/IP service translator (xref:../../../up-l1/bindings/someip/README.adoc[SOME/IP service translation]) maps SOME/IP-SD eventgroup entries to and from xref:README.adoc[uSubscription v4] messages.
+Desired subscription state—which uEntities subscribe to which uProtocol topics, their statuses, expirations, sample periods, and persistent stores—is owned solely by the uSubscription service, not by the translator or transport layer.
+Distinct from that service-owned subscription state, the translator maintains only ephemeral wire-translation bookkeeping (in-flight SD attempt correlation records and active concrete-target use sets) needed to map selector topics onto concrete SOME/IP-SD eventgroups and avoid tearing down a shared concrete target while another active subscribed request still uses it.
+Every requirement on this page binds the SOME/IP service translator.
+
+[#someip-sd-routing]
+== SD-to-subscription routing
+
+[.rule-id]
+~<<dsn-up-transport-someip-sd-admitted-eventgroups-routed,[dsn&#126;up-transport-someip-sd-admitted-eventgroups-routed&#126;1]>>~
+
+[#dsn-up-transport-someip-sd-admitted-eventgroups-routed]
+[.specitem,oft-sid="dsn~up-transport-someip-sd-admitted-eventgroups-routed~1",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+*SD control path versus application pipeline.*
+The translator *MUST* route eventgroup entries diverted to and admitted by the SOME/IP-SD control path (distinct from the application pipeline in xref:../../../up-l1/bindings/someip/inbound-admission.adoc#someip-control-units[SOME/IP control units]) to the <<someip-sd-usubscription,uSubscription mapping>>, whose direction table links each mapping rule.
+--
+
+[#someip-sd-usubscription]
+== uSubscription mapping
+
+Eventgroup entries and uSubscription subscribe and unsubscribe messages map in both directions. An inbound entry is mapped only after the SOME/IP-SD control path admits it.
+Every mapping concerns one _concrete target_: one service instance at one major version, identified by the four serialized entry fields `ServiceID`, `InstanceID` (`0x0001` through `0xFFFE`), `Major Version` (`0x00` through `0xFE`) and `EventGroupID`.
+A uSubscription v4 topic can instead carry a selector, the wildcard instance `0xFFFF` or the wildcard major version `0xFF`, which names no single target; <<someip-sd-selectors,selector topics>> explains how such a topic is resolved to concrete targets or refused before any entry is built.
+
+Three status layers meet in this mapping, and each has its own owner:
+
+* the SOME/IP-SD header's return code, which is `E_OK` for an acknowledgement and for a refusal alike;
+* the RPC envelope's `UAttributes.commstatus`, which the RPC provider sets from how the call executed;
+* the payload's `SubscribeResponse.status`, which carries the subscription outcome (`SUBSCRIBED` or `UNSUBSCRIBED`).
+
+The translator maps the subscription outcome into the payload and derives nothing from the SD return code, neither a status code nor a refusal reason.
+The translator counts each declined subscription exactly once.
+
+.Eventgroup entry mapping by direction
+[cols="2m,3,3",options="header"]
+|===
+| Eventgroup entry type | SOME/IP-SD to uProtocol | uProtocol to SOME/IP-SD
+| SubscribeEventGroup | <<dsn-up-transport-someip-sub-map-subscribe-inbound,SubscribeEventGroup maps to SubscribeRequest>> | <<dsn-up-transport-someip-subscription-mapping,SubscribeRequest maps to SubscribeEventGroup per concrete target>>
+| SubscribeEventGroupAck | <<dsn-up-transport-someip-sub-map-ack-inbound,SubscribeEventGroupAck maps to SubscribeResponse with status SUBSCRIBED>> | <<dsn-up-transport-someip-sub-map-ack-outbound,SubscribeResponse with status SUBSCRIBED maps to SubscribeEventGroupAck>>
+| SubscribeEventGroupNack | <<dsn-up-transport-someip-sub-map-nack-inbound,SubscribeEventGroupNack maps to SubscribeResponse with status UNSUBSCRIBED>> | <<dsn-up-transport-someip-sub-map-nack-outbound,SubscribeResponse with status UNSUBSCRIBED maps to SubscribeEventGroupNack>>
+| StopSubscribeEventGroup | <<dsn-up-transport-someip-sub-map-stop-inbound,StopSubscribeEventGroup maps to UnsubscribeRequest>> (local `UnsubscribeResponse` terminates at translator; no SD ack exists) | <<dsn-up-transport-someip-sub-map-stop-outbound,UnsubscribeRequest maps to StopSubscribeEventGroup per target>> (`UnsubscribeResponse` terminates at translator; <<someip-sd-unsubscribe-rpc-boundary,RPC boundary>>)
+|===
+
+.Code, reason, and counting rules for inbound acknowledgements and refusals
+[cols="2,4",options="header"]
+|===
+| Concern | Governing rules
+| Status code and envelope | <<dsn-up-transport-someip-sub-ack-no-code-set,Mapped acknowledgement derives no code>>; <<dsn-up-transport-someip-sub-nack-no-code-set,mapped refusal derives no code>>
+| Refusal reason | <<dsn-up-transport-someip-sub-nack-no-reason-derived,Mapped refusal derives no reason>>
+| Declined-subscription count | <<dsn-up-transport-someip-sub-nack-declined-counted,Counted at least once>> and <<dsn-up-transport-someip-sub-nack-declined-counted-at-most-once,counted at most once>> (exactly once)
+|===
+
+Outbound decisions use the `SubscribeResponse.status` value, not RPC success. A `SubscribeResponse` carries only `topic` and `status`. A successful RPC can carry `UNSUBSCRIBED`, which maps to a Nack. No rule in this part maps a `SubscribeResponse` carrying `SUBSCRIBE_PENDING`, or an RPC failure status that has no response payload, to an eventgroup entry, so neither produces an Ack or a Nack; the SOME/IP-SD peer's own subscription timeout governs that wait.
+
+[#someip-sd-entry-mapping]
+=== Common fields and eventgroup entry mapping
+
+In the tables and notes of this part, the translator is the actor unless a rule names another, and a rule with its own key word keeps it.
+The eventgroup entries of this part reach the mapping through the SOME/IP-SD path, and not through the application pipeline (xref:../../../up-l1/bindings/someip/inbound-admission.adoc#someip-control-units[SOME/IP control units]).
+The directional rules below are the normative pairings. The <<eventgroup-entry-mapping,EventGroup Entry Type Mapping>> table after them is an informative, derived lookup that repeats those pairings for orientation and adds no duty.
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-mapping,[dsn&#126;up-transport-someip-subscription-mapping&#126;2]>>~
+
+[#dsn-up-transport-someip-subscription-mapping]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-mapping~2",oft-title="Outbound SubscribeRequest maps to one SubscribeEventGroup per concrete target",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+In the uProtocol-to-SOME/IP-SD direction, the translator *MUST* map a uSubscription `SubscribeRequest` message to one SOME/IP-SD `SubscribeEventGroup` eventgroup entry for each concrete target of the request's topic: the topic itself when its `ue_instance_id` and `ue_version_major` are concrete, otherwise each target that <<dsn-up-transport-someip-sub-selector-resolution,selector resolution>> yields.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-map-subscribe-inbound,[dsn&#126;up-transport-someip-sub-map-subscribe-inbound&#126;1]>>~
+
+[#dsn-up-transport-someip-sub-map-subscribe-inbound]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-map-subscribe-inbound~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+In the SOME/IP-SD-to-uProtocol direction, the translator *MUST* map an admitted SOME/IP-SD `SubscribeEventGroup` eventgroup entry to a uSubscription `SubscribeRequest` message (<<eventgroup-entry-mapping,eventgroup entry mapping>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-map-ack-inbound,[dsn&#126;up-transport-someip-sub-map-ack-inbound&#126;1]>>~
+
+[#dsn-up-transport-someip-sub-map-ack-inbound]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-map-ack-inbound~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+In the SOME/IP-SD-to-uProtocol direction, the translator *MUST* map an admitted SOME/IP-SD `SubscribeEventGroupAck` eventgroup entry to a uSubscription `SubscribeResponse` message carrying status `SUBSCRIBED` (<<eventgroup-entry-mapping,eventgroup entry mapping>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-map-ack-outbound,[dsn&#126;up-transport-someip-sub-map-ack-outbound&#126;1]>>~
+
+[#dsn-up-transport-someip-sub-map-ack-outbound]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-map-ack-outbound~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+In the uProtocol-to-SOME/IP-SD direction, the translator *MUST* map a uSubscription `SubscribeResponse` message whose `status` is `SUBSCRIBED` to a SOME/IP-SD `SubscribeEventGroupAck` eventgroup entry (<<eventgroup-entry-mapping,eventgroup entry mapping>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-map-nack-inbound,[dsn&#126;up-transport-someip-sub-map-nack-inbound&#126;1]>>~
+
+[#dsn-up-transport-someip-sub-map-nack-inbound]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-map-nack-inbound~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+In the SOME/IP-SD-to-uProtocol direction, the translator *MUST* map an admitted SOME/IP-SD `SubscribeEventGroupNack` eventgroup entry to a uSubscription `SubscribeResponse` message carrying status `UNSUBSCRIBED` (refused subscription, distinct from a payload-free RPC failure status; <<eventgroup-entry-mapping,eventgroup entry mapping>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-map-nack-outbound,[dsn&#126;up-transport-someip-sub-map-nack-outbound&#126;1]>>~
+
+[#dsn-up-transport-someip-sub-map-nack-outbound]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-map-nack-outbound~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+In the uProtocol-to-SOME/IP-SD direction, the translator *MUST* map a uSubscription `SubscribeResponse` message whose `status` is `UNSUBSCRIBED` to a SOME/IP-SD `SubscribeEventGroupNack` eventgroup entry (<<eventgroup-entry-mapping,eventgroup entry mapping>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-map-stop-outbound,[dsn&#126;up-transport-someip-sub-map-stop-outbound&#126;3]>>~
+
+[#dsn-up-transport-someip-sub-map-stop-outbound]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-map-stop-outbound~3",oft-title="Outbound UnsubscribeRequest maps to one StopSubscribeEventGroup per concrete target eligible to end",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+In the uProtocol-to-SOME/IP-SD direction, the translator *MUST* map a uSubscription `UnsubscribeRequest` message to one SOME/IP-SD `StopSubscribeEventGroup` eventgroup entry (`TTL` `0`) for each concrete eventgroup target in its target-use records that is eligible to end for the request's topic: when the request's topic is concrete, that concrete target itself unless another active selector-expanded subscription tracked in the translator's target-use records still requires that target under the declared selector policy (`+dsn~up-transport-someip-sub-selector-policy~3+`); when the request's topic is a selector topic, each concrete target that the translator subscribed to for that selector topic and that the declared selector policy (`+dsn~up-transport-someip-sub-selector-policy~3+`) designates to end on that `UnsubscribeRequest` (retaining shared targets still used by another active subscribed request unless the declared policy specifies otherwise).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-map-stop-inbound,[dsn&#126;up-transport-someip-sub-map-stop-inbound&#126;1]>>~
+
+[#dsn-up-transport-someip-sub-map-stop-inbound]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-map-stop-inbound~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+In the SOME/IP-SD-to-uProtocol direction, the translator *MUST* map an admitted SOME/IP-SD `StopSubscribeEventGroup` eventgroup entry to a uSubscription `UnsubscribeRequest` message (<<eventgroup-entry-mapping,eventgroup entry mapping>>).
+--
+
+The lookup table below summarizes the directional pairings above for quick reference.
+
+.EventGroup Entry Type Mapping
+[[eventgroup-entry-mapping]]
+[cols="1m,1m,2a", options="header,autowidth"]
+|===
+h| Eventgroup Entry Type h| uSubscription Message h| Additional Details
+
+| `SubscribeEventGroup` | `SubscribeRequest` | Subscribes to one concrete target. A selector topic yields one entry per resolved target.
+
+| `SubscribeEventGroupAck` | `SubscribeResponse` (`status = SUBSCRIBED`) | Carries status `SUBSCRIBED` for an accepted subscription request. The SOME/IP-SD return code yields no status code and no envelope status (<<dsn-up-transport-someip-sub-ack-no-code-set,no code>>).
+
+| `SubscribeEventGroupNack` | `SubscribeResponse` (`status = UNSUBSCRIBED`) | Carries status `UNSUBSCRIBED` for a refused subscription request, distinct from a payload-free RPC failure status. No code and no reason are derived (<<dsn-up-transport-someip-sub-nack-no-code-set,no code>>, <<dsn-up-transport-someip-sub-nack-no-reason-derived,no reason>>), and the decline is counted once (<<dsn-up-transport-someip-sub-nack-declined-counted,at least once>>, <<dsn-up-transport-someip-sub-nack-declined-counted-at-most-once,at most once>>; xref:../../../up-l1/bindings/someip/caller-results-and-notifications.adoc#someip-counts[counted events]).
+
+| `StopSubscribeEventGroup` | `UnsubscribeRequest` | Ends one concrete eventgroup subscription; SOME/IP-SD defines no acknowledgement entry for it (<<someip-sd-unsubscribe-rpc-boundary,RPC termination boundary>>).
+
+|===
+
+[#someip-sd-unsubscribe-rpc-boundary]
+*`Unsubscribe()` RPC termination boundary (no SOME/IP-SD stop acknowledgement):*
+SOME/IP-SD defines no `StopSubscribeEventGroupAck` entry (`StopSubscribeEventGroup` is a one-way `SubscribeEventGroup` with `TTL = 0`), so no peer-to-peer SOME/IP-SD confirmation exists for a stop.
+
+* *Outbound (`UnsubscribeRequest` -> `StopSubscribeEventGroup`):* the uProtocol `Unsubscribe()` RPC terminates at the translator's service-translation boundary, not at the remote SOME/IP-SD peer.
+  - *Local acceptance / emission:* once the translator validates the request, updates its target-use records, and emits the required `StopSubscribeEventGroup` (`TTL = 0`) entries (which can be zero entries when every target of a departing selector remains in use by another active subscription under the declared policy), the translator returns an empty `OK` `UnsubscribeResponse`. That `OK` confirms *local translation and SD stop emission only*—not remote SOME/IP peer receipt or execution—so any calling uSubscription service treating the translator as a distinct peer clears `UNSUBSCRIBE_PENDING` upon local translator `OK`, while peer-side stop delivery remains unacknowledged at the SOME/IP-SD layer (distinct from a uSubscription-to-uSubscription peer RPC's remote confirmation rules in xref:overview-and-subscriber.adoc#def-usubscription-v4-unsubscribe-positive-confirmation[positive confirmation]).
+  - *Local failure or refusal:* if translation fails locally (for example, unmapped identifier, missing selector policy, or local send error), the translator returns an RPC failure `UCode` status per the service-translation boundary and emits no invalid SD entries; no `OK` confirmation is produced.
+  - *Caller timeout:* if the translator produces no reply within the caller's RPC timeout, the calling uSubscription service's `RpcClient` commits `UCode.DeadlineExceeded` and applies its 5-minute timeout and retry rules (xref:reset-objects-and-sequences.adoc#timeout-retry[timeout and retry logic]).
+* *Inbound (`StopSubscribeEventGroup` -> `UnsubscribeRequest`):* the translator invokes `UnsubscribeRequest` on the local uSubscription service. The resulting empty `OK` `UnsubscribeResponse` (or any local RPC failure or timeout) terminates at the translator and produces zero outbound SOME/IP-SD entries.
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-ack-no-code-set,[dsn&#126;up-transport-someip-sub-ack-no-code-set&#126;3]>>~
+
+[#dsn-up-transport-someip-sub-ack-no-code-set]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-ack-no-code-set~3",oft-title="A mapped acknowledgement derives nothing from the SD return code",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+When mapping a SOME/IP-SD `SubscribeEventGroupAck` to a uSubscription `SubscribeResponse` (<<eventgroup-entry-mapping,eventgroup entry mapping>>), the translator *MUST NOT* use the return code of the *SOME/IP-SD* header as the source of `UAttributes.commstatus` or of any `SubscribeResponse` field (including `topic`, which comes from <<common-field-mappings,identifier and endpoint mapping>>, and `status`, which comes solely from the `SubscribeEventGroupAck` entry kind under <<dsn-up-transport-someip-subscription-ack-status,ack status>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-nack-no-code-set,[dsn&#126;up-transport-someip-sub-nack-no-code-set&#126;3]>>~
+
+[#dsn-up-transport-someip-sub-nack-no-code-set]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-nack-no-code-set~3",oft-title="A mapped refusal derives nothing from the SD return code",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+When mapping a SOME/IP-SD `SubscribeEventGroupNack` to a uSubscription `SubscribeResponse` (<<eventgroup-entry-mapping,eventgroup entry mapping>>), the translator *MUST NOT* use the return code of the *SOME/IP-SD* header (which carries `E_OK` for a refusal as for an acknowledgement) as the source of `UAttributes.commstatus` or of any `SubscribeResponse` field (including `topic`, which comes from <<common-field-mappings,identifier and endpoint mapping>>, and `status`, which comes solely from the `SubscribeEventGroupNack` entry kind under <<dsn-up-transport-someip-subscription-nack-status,nack status>>).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-nack-no-reason-derived,[dsn&#126;up-transport-someip-sub-nack-no-reason-derived&#126;1]>>~
+
+[#dsn-up-transport-someip-sub-nack-no-reason-derived]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-nack-no-reason-derived~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+When mapping a SOME/IP-SD `SubscribeEventGroupNack` to a uSubscription `SubscribeResponse` (<<eventgroup-entry-mapping,eventgroup entry mapping>>), the translator *MUST NOT* derive a refusal reason for the `SubscribeResponse` (the return code of the *SOME/IP-SD* header carries `E_OK` for a refusal as for an acknowledgement).
+--
+
+[#someip-sd-nack-layers]
+.One refusal in all three layers
+====
+A uSubscription service asks for `//ecu/A1B/1/1/8001` and the SOME/IP-SD peer refuses with a `SubscribeEventGroupNack`.
+
+* *SOME/IP-SD header:* return code `E_OK`, exactly as for an acknowledgement. It says nothing about success or reason.
+* *RPC envelope:* the remote `Subscribe()` call executed successfully, so the RPC provider sets `UAttributes.commstatus` to `UCode.Ok`. The translator does not set it from the SD return code.
+* *Payload:* `SubscribeResponse(topic: "//ecu/A1B/1/1/8001", status: UNSUBSCRIBED)`. No other field exists to fill, and no refusal reason is invented.
+
+The translator counts this declined subscription once.
+A peer that never answers produces none of this; neither does a `SUBSCRIBE_PENDING` response in the other direction.
+====
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-nack-declined-counted,[dsn&#126;up-transport-someip-sub-nack-declined-counted&#126;1]>>~
+
+[#dsn-up-transport-someip-sub-nack-declined-counted]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-nack-declined-counted~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+When mapping an admitted SOME/IP-SD `SubscribeEventGroupNack` (<<eventgroup-entry-mapping,eventgroup entry mapping>>), the translator *MUST* count the declined subscription at least once (xref:../../../up-l1/bindings/someip/caller-results-and-notifications.adoc#someip-counts[counted events]).
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-nack-declined-counted-at-most-once,[dsn&#126;up-transport-someip-sub-nack-declined-counted-at-most-once&#126;1]>>~
+
+[#dsn-up-transport-someip-sub-nack-declined-counted-at-most-once]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-nack-declined-counted-at-most-once~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+When mapping an admitted SOME/IP-SD `SubscribeEventGroupNack` (<<eventgroup-entry-mapping,eventgroup entry mapping>>), the translator *MUST* count the declined subscription at most once (xref:../../../up-l1/bindings/someip/caller-results-and-notifications.adoc#someip-counts[counted events]).
+--
+
+[#someip-sd-common-fields]
+=== Common fields, endpoint options and identifiers
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-common-fields,[dsn&#126;up-transport-someip-subscription-common-fields&#126;2]>>~
+
+[#dsn-up-transport-someip-subscription-common-fields]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-common-fields~2",oft-title="Four serialized entry fields are mapped in every directional pairing",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+Where the translator maps between a SOME/IP-SD eventgroup entry and a uSubscription message under one of the directional rules of this part (<<dsn-up-transport-someip-subscription-mapping,outbound subscribe>>, <<dsn-up-transport-someip-sub-map-subscribe-inbound,inbound subscribe>>, <<dsn-up-transport-someip-sub-map-ack-outbound,outbound acknowledgement>>, <<dsn-up-transport-someip-sub-map-ack-inbound,inbound acknowledgement>>, <<dsn-up-transport-someip-sub-map-nack-outbound,outbound refusal>>, <<dsn-up-transport-someip-sub-map-nack-inbound,inbound refusal>>, <<dsn-up-transport-someip-sub-map-stop-outbound,outbound stop>>, <<dsn-up-transport-someip-sub-map-stop-inbound,inbound stop>>), the translator *MUST* map the four serialized entry fields as <<common-field-mappings,common field mappings>> maps them.
+
+.Common Field Mappings (the four serialized SD entry fields)
+[[common-field-mappings]]
+[cols="1m,3a", options="header,autowidth"]
+|===
+| Serialized SD entry field | Corresponding UUri field
+
+| ServiceID | `ue_type_id`, mapped directly or through the declared identifier table (<<dsn-up-transport-someip-subscription-identifier-values,identifier values>>)
+
+| InstanceID | `ue_instance_id`, mapped the same way within the concrete instance domain (`0x0001`–`0xFFFE`)
+
+| Major Version | `ue_version_major`, within the concrete major-version domain (`0x00`–`0xFE`)
+
+| EventGroupID | The topic's `resource_id`, resolved through the service contract's declared `1:1` eventgroup-to-event association
+|===
+--
+
+`EventID` is *not* a field of a SOME/IP-SD eventgroup entry, so it is not one of the rows above.
+It is carried in the lower 16 bits of the SOME/IP application header `MessageID` (xref:../../../up-l1/bindings/someip/stock-profile-and-identifiers.adoc#uri-mapping[URI mapping]), and it denotes the same topic `resource_id` as its associated `EventGroupID`.
+The `1:1` association between each `EventGroupID` and its single application `EventID` is supplied locally by the service contract and deployment configuration (see the party responsibilities in xref:../../../up-l1/bindings/someip/service-translation-send.adoc#req-up-transport-someip-service-translation[Who supplies what]).
+
+NOTE: A `1:1` eventgroup-to-event association is a property of the declared service contract. Providing it can require specific ECU firmware or SOME/IP library configuration; this specification does not depend on how it is provided.
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-endpoint-option,[dsn&#126;up-transport-someip-subscription-endpoint-option&#126;1]>>~
+
+[#dsn-up-transport-someip-subscription-endpoint-option]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-endpoint-option~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+Where the translator maps a uSubscription message to the eventgroup entry type of SOME/IP-SD that <<eventgroup-entry-mapping,eventgroup entry mapping>> pairs with it, the translator *MAY* translate `UUri.authority_name` to an IPv4 (and/or IPv6) Endpoint Option of the *SOME/IP-SD* message.
+The translation in the other direction is permitted as <<dsn-up-transport-someip-subscription-endpoint-option-inbound,Inbound eventgroup endpoint option mapping>> states.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-endpoint-option-inbound,[dsn&#126;up-transport-someip-subscription-endpoint-option-inbound&#126;1]>>~
+
+[#dsn-up-transport-someip-subscription-endpoint-option-inbound]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-endpoint-option-inbound~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+Where the translator maps an eventgroup entry type of SOME/IP-SD to the uSubscription message that <<eventgroup-entry-mapping,eventgroup entry mapping>> pairs with it, the translator *MAY* translate an IPv4 (and/or IPv6) Endpoint Option of the *SOME/IP-SD* message to `UUri.authority_name`.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-identifier-values,[dsn&#126;up-transport-someip-subscription-identifier-values&#126;1]>>~
+
+[#dsn-up-transport-someip-subscription-identifier-values]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-identifier-values~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+Where the translator maps between an eventgroup entry type of SOME/IP-SD and the uSubscription message that <<eventgroup-entry-mapping,eventgroup entry mapping>> pairs with it, the translator *MUST* map each concrete identifier value within the stock profile's identifier domains directly by default or through the service contract's declared identifier table and its inverse (xref:../../../up-l1/bindings/someip/stock-profile-and-identifiers.adoc#someip-identifiers[identifiers]).
+--
+
+.An inverse lookup with unequal identifiers and distinct `EventID`
+====
+The service contract and deployment declare:
+
+* `ServiceID` `0x1234` ↔ `ue_type_id` `0x0A1B`;
+* `EventGroupID` `0x0001` ↔ application `EventID` `0x8101` (carried in SOME/IP event `MessageID`, not in the SD entry) ↔ uProtocol topic `resource_id` `0x8001`;
+* peer endpoint mapping to authority `ecu` (resolved either from the SOME/IP-SD IPv4/IPv6 Endpoint Option under <<dsn-up-transport-someip-subscription-endpoint-option-inbound,inbound endpoint option mapping>> or, when endpoint-option translation is omitted, from the deployment's configured peer-endpoint-to-authority mapping per xref:../../../up-l1/bindings/someip/service-translation-send.adoc#req-up-transport-someip-service-translation[deployment endpoint configuration]).
+
+An outbound `SubscribeRequest` for topic `//ecu/A1B/1/1/8001` becomes a `SubscribeEventGroup` carrying serialized fields `ServiceID = 0x1234`, `InstanceID = 0x0001`, `Major Version = 1`, and `EventGroupID = 0x0001` (no `EventID` field appears in the SD entry; subsequent SOME/IP event packets use `EventID = 0x8101` in their application `MessageID`).
+An inbound `SubscribeEventGroupAck` with those SD fields maps back through the inverse identifier table (`ServiceID 0x1234` → `0x0A1B`, `EventGroupID 0x0001` → `EventID 0x8101` → `resource_id 0x8001`) and the endpoint/deployment authority mapping (`ecu`) to `SubscribeResponse(topic: "//ecu/A1B/1/1/8001", status: SUBSCRIBED)`. Copying `ServiceID` directly would give the wrong `ue_type_id` `0x1234`.
+====
+
+[#someip-sd-selectors]
+=== Selector topics
+
+uSubscription v4 accepts a topic whose `ue_instance_id` is `0xFFFF`, whose `ue_version_major` is `0xFF`, or both (xref:topics-states-and-notifications.adoc#usubscription-topics[topic rules]); a valid selector alone is never a reason for `InvalidArgument`.
+The uSubscription service keeps the topic exactly as requested, selector included, as the subscription's key, and it answers the client with that topic.
+A SOME/IP-SD entry, by contrast, always addresses one concrete service instance at one major version.
+The stock identifier domains (xref:../../../up-l1/bindings/someip/stock-profile-and-identifiers.adoc#someip-identifier-domains[SOME/IP identifier domains]) reserve `0xFFFF` as an instance ID and end the major-version domain at `0xFE`, so neither selector value can be written into an entry as if it were an identifier.
+The translator therefore stands between a selector and the wire: it resolves the selector to concrete targets or refuses it, and only concrete targets ever reach an entry.
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-selector-resolution,[dsn&#126;up-transport-someip-sub-selector-resolution&#126;1]>>~
+
+[[dsn-up-transport-someip-sub-selector-resolution]]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-selector-resolution~1",oft-title="Resolve or refuse a selector topic before any SD entry",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+Before mapping a `SubscribeRequest` or `UnsubscribeRequest` whose topic has `ue_instance_id` `0xFFFF`, `ue_version_major` `0xFF`, or both, the translator *MUST* either resolve the topic, under the selector policy that the deployment or service contract declares, to the discovered or configured concrete targets that match every fixed field of the topic, or refuse to translate it without emitting any SOME/IP-SD entry.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-selector-policy,[dsn&#126;up-transport-someip-sub-selector-policy&#126;3]>>~
+
+[[dsn-up-transport-someip-sub-selector-policy]]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-selector-policy~3",oft-title="Expand a selector only under a complete declared policy",oft-needs="impl,utest,uman",oft-tags="SomeIpTranslator"]
+--
+The translator *MUST* refuse to expand a selector topic into SOME/IP-SD entries unless the declared selector policy settles each of these points: whether each selector field is refused or expanded; where the concrete targets come from and what happens when none matches; how each concrete result is correlated with the originating request; which single status answers the originating request for complete, mixed, pending or incomplete, and late or duplicate concrete results; how long the translator waits for concrete results; which acknowledged concrete subscriptions the translator stops (`StopSubscribeEventGroup`, `TTL` `0`) when the originating request is answered `UNSUBSCRIBED` or incomplete, including late Acks and targets shared with other requests; and which concrete subscriptions a later `UnsubscribeRequest` for the selector topic (or for a concrete topic sharing a target with an active selector) ends, including targets shared with other active requests.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-sub-selector-correlation,[dsn&#126;up-transport-someip-sub-selector-correlation&#126;2]>>~
+
+[[dsn-up-transport-someip-sub-selector-correlation]]
+[.specitem,oft-sid="dsn~up-transport-someip-sub-selector-correlation~2",oft-title="Apply each concrete result only to its own originating request",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+When the translator maps an admitted `SubscribeEventGroupAck` or `SubscribeEventGroupNack` for a concrete target that it expanded from a selector topic, the translator *MUST* apply that result only to the single originating request and attempt that it correlates with by peer, `ServiceID`, `InstanceID`, `Major Version` and `EventGroupID` together with the attempt discriminator or duplicate-excluding per-target serialization that the declared selector policy defines (`+dsn~up-transport-someip-sub-selector-policy~3+`), so that a result it cannot attribute uniquely is applied to no request.
+--
+
+Each concrete result keeps its own per-entry meaning: an Ack maps to that target's topic with `SUBSCRIBED`, a Nack to that target's topic with `UNSUBSCRIBED`, and each Nack counts as one decline.
+Those per-entry results are intermediate. When a complete declared selector policy governs the request, the originating request receives one answer: the requested selector topic (xref:overview-and-subscriber.adoc#subscribe-validation[response topic]) with the single status that the declared policy assigns (including when zero concrete targets match—an _empty expansion_ under that policy).
+Neither the order in which results arrive nor a missing result can confirm a subscription by itself; no universal rule such as "any Ack wins" or "every Ack is needed" applies unless the policy declares it.
+
+*Missing-policy refusal versus empty expansion:*
+Keep these two zero-entry cases distinct at the requesting uSubscription boundary:
+
+* *Empty expansion under a complete declared selector policy:* a complete policy is declared, zero concrete targets match the selector, zero SOME/IP-SD entries are emitted, and the translator returns the requesting-side outcome declared by that policy (for example, `SubscribeResponse(topic: <selector>, status: UNSUBSCRIBED)` on `SubscribeRequest`, or an empty `OK` `UnsubscribeResponse` on `UnsubscribeRequest`).
+* *Missing-policy, incomplete-policy, or policy-refused selector:* no expansion policy authorizes translating that selector, so zero SOME/IP-SD entries are emitted and the translator refuses translation at its SOME/IP service-translation API boundary with an RPC failure status (`UCode`, such as `UCode.Unimplemented` or `UCode.FailedPrecondition` per the deployment's service-translation API boundary—distinct from a `SubscribeResponse` payload carrying `UNSUBSCRIBED`, and never `UCode.InvalidArgument`, because a valid selector is valid in uSubscription v4). On the calling uSubscription service, that RPC failure status leaves the remote subscription unestablished and never transitions tracked clients to `SUBSCRIBED` (xref:overview-and-subscriber.adoc#req-usubscription-v4-subscribe-remote-failure-not-subscribed[failure handling]).
+
+The remote retry and timeout rules of xref:reset-objects-and-sequences.adoc#timeout-retry[uSubscription] and the SOME/IP-SD peer's own subscription timeout keep their meaning.
+
+[NOTE]
+====
+Why insist on a declared policy rather than pick one?
+A selector can match one target or several, and several targets can disagree.
+Whether a mixed result means "subscribed" depends on what the subscriber needs, which only the service contract knows.
+Requiring the policy before the first entry is sent means a partial answer is never improvised after the fact.
+====
+
+.A major-version selector, a combined selector, correlation timelines, and overlapping selector stops
+====
+Assumptions: the deployment's declared policy expands both selector fields against discovered targets (answering an empty expansion with `SubscribeResponse(topic: <selector>, status: UNSUBSCRIBED)` and emitting zero entries), requires every target to acknowledge before the selector counts as subscribed, waits at most two seconds per concrete entry, stops with `StopSubscribeEventGroup` (`TTL` `0`) every target it acknowledged for a request answered `UNSUBSCRIBED` or incomplete (including a late Ack after refusal or timeout) unless another active subscribed request still uses that target in the translator's target-use records, and on `UnsubscribeRequest` stops only those concrete targets that become unused by every remaining active subscribed request.
+For attempt correlation under <<dsn-up-transport-someip-sub-selector-correlation,selector correlation>>, two realizable mechanisms illustrate the policy choice:
+
+* *Echoed attempt discriminator (used in Runs A, C1, and C2 below):* the translator carries a per-attempt 4-bit SOME/IP-SD Eventgroup Entry `Counter` value (`0x0`–`0xF`) echoed by the peer in `SubscribeEventGroupAck`/`SubscribeEventGroupNack` (or a distinct per-attempt client Endpoint Option port), and the policy forbids reusing a discriminator value on the same 5-tuple `(peer, ServiceID, InstanceID, Major Version, EventGroupID)` until the deployment's bounded duplicate-delivery window `W_dup` has elapsed.
+* *Duplicate-excluding per-target serialization (alternative without a discriminator):* at most one attempt is in flight per 5-tuple, and after an attempt resolves or times out the translator holds that 5-tuple quiescent for a guard interval `>= W_dup` before starting the next attempt, so any delayed duplicate arrives during the idle window and is discarded. Bare serialization without a `>= W_dup` guard interval fails unique attribution (Run B below).
+
+Discovery reports these instances of service `A1B` on `vehicle`: instance `1` at major version `1`, and instance `2` at major version `0xFE`.
+
+* *Major-version selector* `//vehicle/A1B/1/FF/9A10` (`R1`): the instance is fixed at `1`, so only targets at instance `1` qualify. One target matches, `(1, 1)`, and the translator emits one `SubscribeEventGroup`.
+* *Combined selector* `//vehicle/A1B/FFFF/FF/9A10` (`R2`): both targets match. The translator emits exactly two entries, `(1, 1)` and `(2, 0xFE)`. It never invents `(1, 0xFE)` or `(2, 1)` by combining the instance list with the version list, and it never writes `0xFFFF` or `0xFF` into an entry.
+* *Mixed result for `R2`:* `(1, 1)` acknowledges and `(2, 0xFE)` refuses. The Ack maps to `//vehicle/A1B/1/1/9A10` with `SUBSCRIBED`, the Nack to `//vehicle/A1B/2/FE/9A10` with `UNSUBSCRIBED`, and one decline is counted. Under this policy `R2` is answered `(//vehicle/A1B/FFFF/FF/9A10, UNSUBSCRIBED)`, whichever result arrives first, and—because no other request uses `(1, 1)`—the translator stops `(1, 1)` with one `StopSubscribeEventGroup` (`TTL` `0`).
+
+.Correlation, delayed duplicate, and timeout-release timelines on shared target `(1, 1)` (separate runs)
+[cols="2,3,2,2,1",options="header"]
+|===
+| Run / Step | Event | Active attempt on `(1, 1)` | Applied result | Stops emitted for `(1, 1)`
+
+| Run A.1 (echoed `Counter`)
+| `R1` sends `SubscribeEventGroup` (`Counter=1`) and receives `Ack(Counter=1)`
+| `R1 (Counter=1)` -> none
+| `R1` gets `SUBSCRIBED` on `(1, 1)`
+| `0`
+
+| Run A.2 (echoed `Counter`)
+| `R2` sends `SubscribeEventGroup` (`Counter=2`); delayed duplicate `Ack(Counter=1)` arrives before `R2` resolves
+| `R2 (Counter=2)`
+| Duplicate `Ack(Counter=1)` attributed to already-resolved `R1`; not applied to `R2`
+| `0`
+
+| Run A.3 (echoed `Counter`)
+| `Ack(Counter=2)` arrives
+| `R2 (Counter=2)` -> none
+| `R2` gets `SUBSCRIBED` on `(1, 1)`
+| `0`
+
+| Run B (bare serialization, no discriminator and no `>= W_dup` guard)
+| `R1` resolves and `R2` starts immediately; delayed duplicate Ack of `R1` arrives
+| `R2` (same 5-tuple, no discriminator)
+| Cannot be uniquely attributed; applied to neither `R1` nor `R2` (<<dsn-up-transport-someip-sub-selector-correlation,selector correlation>>)
+| `0`
+
+| Run C1 (timeout + late Ack while unshared)
+| `R1 (Counter=1)` times out at `2 s` (`R1` answered `UNSUBSCRIBED`); slot released; `R2 (Counter=2)` starts and is still pending; late `Ack(Counter=1)` arrives
+| `R2 (Counter=2)` (not yet `SUBSCRIBED`)
+| Late `Ack(Counter=1)` attributed to `R1` alone; no subscribed request uses `(1, 1)`
+| `1` (`TTL = 0`)
+
+| Run C2 (timeout + late Ack after `R2` subscribed)
+| `R1 (Counter=1)` times out at `2 s` (`R1` answered `UNSUBSCRIBED`); `R2 (Counter=2)` receives `Ack(Counter=2)` (`SUBSCRIBED`); late `Ack(Counter=1)` then arrives
+| None (`R2` holds `(1, 1)`)
+| Late `Ack(Counter=1)` attributed to `R1` alone; `(1, 1)` remains used by `R2`
+| `0`
+|===
+
+* *Overlapping selector stops (`R1` and `R2` both `SUBSCRIBED`):* translator target-use records hold `(1, 1) -> {R1, R2}` and `+(2, 0xFE) -> {R2}+`.
+  - *Step 1 — `UnsubscribeRequest` for `R2` (`//vehicle/A1B/FFFF/FF/9A10`):* `R2` leaves both targets. Target `(1, 1)` still has active user `+{R1}+` (`0` stops); target `(2, 0xFE)` becomes unused `{}` (`1` stop with `TTL = 0`). Total emitted stops: *1* (`(2, 0xFE)`). Remaining target-use set: `+(1, 1) -> {R1}+`.
+  - *Step 2 — `UnsubscribeRequest` for `R1` (`//vehicle/A1B/1/FF/9A10`):* `R1` leaves `(1, 1)`, which becomes unused `{}` (`1` stop with `TTL = 0`). Total emitted stops: *1* (`(1, 1)`). Remaining target-use set: empty `{}`.
+  - *Reverse departure order.* If `R1` unsubscribes first while `R2` stays active, `(1, 1)` remains `+{R2}+` -> *0* stops; when `R2` later unsubscribes, both `(1, 1)` and `(2, 0xFE)` become unused -> *2* stops.
+
+Another deployment can declare a different policy, for example accepting a selector as soon as any target acknowledges. This example fixes no such choice.
+A deployment that declares no expansion policy (or an incomplete one) refuses both selector topics at the translator's service-translation API boundary with an RPC failure `UCode` (never `InvalidArgument` and distinct from an empty-expansion `SubscribeResponse(UNSUBSCRIBED)`), and emits zero SOME/IP-SD entries.
+====
+
+[#someip-sd-entry-fields]
+=== Per-entry field values
+
+Each rule below sets one field, and the field always belongs to the message named in the _Field set on_ column: `TTL` lives in a SOME/IP-SD entry, `topic` and `status` live in a uSubscription `SubscribeResponse`, and `sample_period` stays with the local uSubscription service.
+
+.Per-entry field values
+[cols="2m,2m,2,2,3,3",options="header"]
+|===
+| Eventgroup entry type | uSubscription message | Field set on | Field | Mapped value | Rule
+
+| SubscribeEventGroup | SubscribeRequest | SD entry | `TTL` when `expiration` is absent | Permitted: `0xFFFFFF` (ignition cycle). A finite `expiration` follows the contract's conversion policy (<<someip-sd-ttl-conversion,TTL conversion>>). | <<dsn-up-transport-someip-subscription-request-ttl,Subscription request TTL>>
+| SubscribeEventGroup | SubscribeRequest | None (stays local) | `sample_period` | Not carried in SOME/IP-SD eventgroup entries; consumed locally by a forwarding `uStreamer` (xref:reset-objects-and-sequences.adoc#sample-period[sample period]) and not serialized on the SD wire | No SD wire field
+| SubscribeEventGroupAck | SubscribeResponse | `SubscribeResponse` | `topic` | Mapped topic URI | <<dsn-up-transport-someip-subscription-response-topic,Subscription response topic>>
+| SubscribeEventGroupNack | SubscribeResponse | `SubscribeResponse` | `topic` | Mapped topic URI | <<dsn-up-transport-someip-subscription-response-topic-nack,Subscription response topic nack>>
+| SubscribeEventGroupAck | SubscribeResponse | `SubscribeResponse` | `status` | `SUBSCRIBED` (`STATUS_SUBSCRIBED`) | <<dsn-up-transport-someip-subscription-ack-status,Subscription ack status>>
+| SubscribeEventGroupNack | SubscribeResponse | `SubscribeResponse` | `status` | `UNSUBSCRIBED` (`STATUS_UNSUBSCRIBED`) | <<dsn-up-transport-someip-subscription-nack-status,Subscription nack status>>
+| StopSubscribeEventGroup | UnsubscribeRequest | SD entry | `TTL` | `0` (terminated) | <<dsn-up-transport-someip-subscription-stop-ttl,Subscription stop TTL>>
+|===
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-request-ttl,[dsn&#126;up-transport-someip-subscription-request-ttl&#126;1]>>~
+
+[#dsn-up-transport-someip-subscription-request-ttl]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-request-ttl~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+For a `SubscribeEventGroup` eventgroup entry paired with a uSubscription `SubscribeRequest` message, if the request's `expiration` is absent, the translator *MAY* set `TTL` to `0xFFFFFF` to indicate that the subscription should remain for the duration of the ignition cycle.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-response-topic,[dsn&#126;up-transport-someip-subscription-response-topic&#126;1]>>~
+
+[#dsn-up-transport-someip-subscription-response-topic]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-response-topic~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+For a `SubscribeEventGroupAck` eventgroup entry paired with a uSubscription `SubscribeResponse` message, the translator *SHALL* set `topic` to the mapped topic.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-response-topic-nack,[dsn&#126;up-transport-someip-subscription-response-topic-nack&#126;1]>>~
+
+[#dsn-up-transport-someip-subscription-response-topic-nack]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-response-topic-nack~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+For a `SubscribeEventGroupNack` eventgroup entry paired with a uSubscription `SubscribeResponse` message, the translator *SHALL* set `topic` to the mapped topic.
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-ack-status,[dsn&#126;up-transport-someip-subscription-ack-status&#126;1]>>~
+
+[#dsn-up-transport-someip-subscription-ack-status]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-ack-status~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+For a `SubscribeEventGroupAck` eventgroup entry paired with a uSubscription `SubscribeResponse` message, the translator *SHALL* set `status` to `SUBSCRIBED`, which is `STATUS_SUBSCRIBED` in link:../../../up-core-api/uprotocol/core/usubscription/v4/usubscription.proto[the v4 proto].
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-nack-status,[dsn&#126;up-transport-someip-subscription-nack-status&#126;1]>>~
+
+[#dsn-up-transport-someip-subscription-nack-status]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-nack-status~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+For a `SubscribeEventGroupNack` eventgroup entry paired with a uSubscription `SubscribeResponse` message, the translator *SHALL* set `status` to `UNSUBSCRIBED`, which is `STATUS_UNSUBSCRIBED` in link:../../../up-core-api/uprotocol/core/usubscription/v4/usubscription.proto[the v4 proto].
+--
+
+[.rule-id]
+~<<dsn-up-transport-someip-subscription-stop-ttl,[dsn&#126;up-transport-someip-subscription-stop-ttl&#126;1]>>~
+
+[#dsn-up-transport-someip-subscription-stop-ttl]
+[.specitem,oft-sid="dsn~up-transport-someip-subscription-stop-ttl~1",oft-needs="impl,utest",oft-tags="SomeIpTranslator"]
+--
+For a `StopSubscribeEventGroup` eventgroup entry paired with a uSubscription `UnsubscribeRequest` message, the translator *SHALL* set `TTL` to 0 to indicate that the subscription has terminated.
+--
+
+A SOME/IP library often sets `TTL` to 0 on the `StopSubscribeEventGroup` entries it emits. The translator still owns that wire-level duty, and—because SOME/IP-SD supplies no stop acknowledgement—terminates the `Unsubscribe()` RPC locally as described under <<someip-sd-unsubscribe-rpc-boundary,`Unsubscribe()` RPC termination boundary>>.
+
+The rules above specify one required `TTL` value—`0` for `StopSubscribeEventGroup` (<<dsn-up-transport-someip-subscription-stop-ttl,required stop TTL>>)—and one permitted `TTL` value—`0xFFFFFF` when `SubscribeRequest.expiration` is absent (<<dsn-up-transport-someip-subscription-request-ttl,permitted ignition-cycle TTL>>).
+
+[#someip-sd-ttl-conversion]
+Converting between a finite `expiration` instant and a finite SOME/IP-SD `TTL` in seconds (clock source, rounding, range clamping, and already-expired input handling) is not fixed by this specification; the service contract and deployment define those local conversion rules (see the party responsibilities in xref:../../../up-l1/bindings/someip/service-translation-send.adoc#req-up-transport-someip-service-translation[Who supplies what]).
+
+.Illustrative contract-specific conversion for a finite expiration (UTC date `2026-06-15`)
+====
+Suppose a local service contract converts against the translator's clock and rounds remaining lifetime up to whole seconds within `1` to `0xFFFFFE`:
+
+* *Outbound:* a `SubscribeRequest` with `expiration` `2026-06-15T12:00:30.200Z`, translated at `2026-06-15T12:00:00.000Z`, gives `TTL` `31`.
+* *Inbound:* a `SubscribeEventGroup` with `TTL` `31`, received at `2026-06-15T12:00:00.000Z`, gives `expiration` `2026-06-15T12:00:31.000Z`.
+====

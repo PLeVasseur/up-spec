@@ -1,0 +1,779 @@
+= Ownership of Frame Storage and Decoded Values
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+On a Pluggable-Wire route, a Zero-Copy transmit slot, an Owned-route frame buffer, a Zero-Copy receive lease and a decoded value each have one owner at a time.
+Ownership begins at grant, reservation, delivery or decode, respectively—or, for a transferable object, at the instant of a successful ownership transfer, which ends the prior owner's hold and starts the new owner's hold at once.
+Until its current owner gives the item back, transfers it, or ends it, the Language Library prevents any other owner—including a former owner after transfer—from reaching, reusing or ending it.
+Each handle has its own hold; on Zero-Copy receive, the shared backing slot stays protected until the last lease over it has ended.
+
+[[sec-one-owner]]
+== One owner at a time
+
+The Language Library enforces ownership on each Pluggable-Wire route that it offers.
+Zero-Copy receive is the one place where storage is shared:
+
+* the middleware owns the immutable backing slot after publication;
+* each receiving endpoint uniquely owns its own `ReceivedFrame` lease handle;
+* several receivers can hold independent read-only leases on the same backing slot, and the slot is neither written, reused nor ended until every active lease is released.
+
+Holding a lease and protecting its backing slot are two different intervals.
+A lease handle is held from its delivery until its own receiver gives it back or ends it.
+The backing slot under it is protected for longer: at least for as long as any active lease over it remains (from delivery until the last active lease over it has ended, and staying unavailable under the Zero-Copy binding's full reuse rules while any queued receiver hold or deferred physical return remains).
+When one receiver ends its lease, that ends only its own hold; the other leases and the slot stay protected.
+
+Blocks and regions that a memory provider supplies have their own rules: what happens to a block when a hold ends is stated in xref:resources/memory-provider-usage.adoc#req-sdk-owned-frame-provider-ownership[provider block hold-end disposition], and how long supplied storage stays valid is stated in xref:resources/memory-provider-usage.adoc#req-sdk-owned-frame-provider-block-valid[supplied block validity] and xref:resources/memory-provider-usage.adoc#req-sdk-owned-frame-provider-region-valid[startup region validity].
+
+.One publication, two read-only leases
+====
+A prepared, live Zero-Copy route carries a serialized value to two pull receivers with queue space.
+The value fits a free slot, the sender supplies valid attributes and the route's encoding identifier, and encoding succeeds.
+
+. The binding grants the sending Language Library slot S for the known encoded length. The wire writes directly into S, and the library records the payload length. S has <<req-sdk-owned-frame-one-owner,one exclusive owner>>.
+. The library sends S on that route. When the binding reports successful publication, the sender loses access and the middleware owns the immutable slot.
+. In this run both pulls return frames over S. R1 owns lease L1 and R2 owns lease L2. Each receiver can read S through its <<req-sdk-owned-frame-one-owner-receive-lease,own lease handle>> (two receivers can read the same immutable slot through separate leases; sharing a lease handle itself could let one receiver release storage that another still uses).
+. R1 releases L1. That ends R1's hold on L1 and nothing else: L2 is still held by R2, and S is still protected because L2 is active.
+. R2 successfully decodes a value from S and becomes its <<req-sdk-owned-frame-one-owner-decoded-value,sole owner>>. R2 keeps L2 indefinitely. While L2 remains active, no other owner can <<req-sdk-owned-frame-held-not-reached,reach L2>>, <<req-sdk-owned-frame-held-not-reused,reuse S or L2>> or <<req-sdk-owned-frame-held-not-ended,end S or L2>>. R1 reading S again through a new, independent lease would not reach L2.
+====
+
+Send-outcome ownership transfer differs between the two Pluggable-Wire transport families.
+The table compares who owns and who controls storage; what each send returns, and every status it can report, belongs to the uP-L1 Zero-Copy and Owned transport chapters.
+
+.Send-outcome ownership before and after `send`
+[cols="2,2,3,3",options="header"]
+|===
+| Transport family | Outcome | Owner before `send` | Owner after `send`
+
+| Zero-Copy
+| Success
+| Sender exclusively owns the writable `TransmitSlot` (<<req-sdk-owned-frame-one-owner,frame storage has one owner>>).
+| Sender loses access; middleware owns the immutable backing slot, and each receiver uniquely owns its read-only `ReceivedFrame` lease handle (<<req-sdk-owned-frame-one-owner-receive-lease,Zero-Copy receive lease handle has one owner>>).
+
+| Zero-Copy
+| Failure before receiver exposure
+| Sender exclusively owns the writable `TransmitSlot` (<<req-sdk-owned-frame-one-owner,frame storage has one owner>>).
+| Sender loses access: the failed send consumes the slot, so the sender needs a new grant to send again. From then on the binding controls the slot; because no receiver saw it, the slot can become available again immediately on a live route (see reuse note below).
+
+| Zero-Copy
+| Failure after receiver exposure
+| Sender exclusively owns the writable `TransmitSlot` (<<req-sdk-owned-frame-one-owner,frame storage has one owner>>).
+| Sender loses access: the failed send consumes the slot, so the sender needs a new grant to send again. From then on the binding controls the slot, while each delivered lease is owned by its receiver (not the binding). The failure alone does not show that no receiver got the frame; physical slot reuse waits for all receiver holds and returns to finish (see reuse note below).
+
+| Owned
+| Success
+| Sender exclusively owns the frame buffer (<<req-sdk-owned-frame-one-owner,frame storage has one owner>>).
+| The middleware receives the attributes, payload presence and a copy of any present payload. The sending Language Library retains exclusive ownership of its original buffer until release. The binding has no access after return.
+
+| Owned
+| Error / failure
+| Sender exclusively owns the frame buffer (<<req-sdk-owned-frame-one-owner,frame storage has one owner>>).
+| The Language Library gives the frame buffer back to the caller with its attributes and payload unchanged, and the caller again owns it exclusively (`+req~sdk-handoff-send-failure-frame-kept~1+`, `+req~sdk-handoff-send-failure-frame-unchanged~1+`). The failure alone does not show that no receiver got a copy.
+|===
+
+NOTE: *Zero-Copy send-failure physical reuse conditions:* Under the uP-L1 Zero-Copy send-failure rule (`+req~utransport-zerocopy-send-failure-slot-back~2+`), a failure before exposure leaves no receiver queue interest, no lease, and no pending physical return on a live route, so the slot is available again at once; a failure after exposure can leave receiver leases or queued holds, and the binding makes the slot available again only once every delivered lease has ended, every queued hold has been cancelled or released, and every associated return (including any deferred return) has completed. The send-outcome rules cited by revisioned identifier here and in the table belong to the uP-L1 Zero-Copy and Owned transport chapters, which sit above this layer and import these ownership rules downward, so this page cites their identifiers without linking upward.
+
+.Items in this group
+[cols="2,4",options="header"]
+|===
+| Topic | Items
+
+| Frame storage (one owner at a time)
+| <<req-sdk-owned-frame-one-owner,Frame storage has one owner>>
+
+| Zero-Copy receive lease handle (one owner at a time)
+| <<req-sdk-owned-frame-one-owner-receive-lease,Zero-Copy receive lease has one owner>>
+
+| Value decoded from a frame (one owner at a time)
+| <<req-sdk-owned-frame-one-owner-decoded-value,One owner of a decoded value>>
+
+| Held storage, lease handle, backing slot, or decoded value (not reached, reused, or ended)
+| <<req-sdk-owned-frame-held-not-reached,No other owner reaches held storage>>, <<req-sdk-owned-frame-held-not-reused,No other owner reuses held storage>>, <<req-sdk-owned-frame-held-not-ended,No other owner ends held storage>>
+|===
+
+[.rule-id]
+~<<req-sdk-owned-frame-one-owner,[req&#126;sdk-owned-frame-one-owner&#126;2]>>~
+
+[[req-sdk-owned-frame-one-owner]]
+[.specitem,oft-sid="req~sdk-owned-frame-one-owner~2",oft-title="Frame storage has one owner at a time",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On each Pluggable-Wire route that it offers, a Language Library *MUST* give each Zero-Copy transmit slot and each Owned-route frame buffer one exclusive owner of its storage at a time, from the moment that the storage is granted or reserved until that owner gives it back or ends it (or, where transferable under its contract, atomically transfers ownership to a new owner).
+--
+
+[horizontal]
+Allocated to:: a Language Library, for each Pluggable-Wire route that it offers
+Verification:: test, review (<<case-ow1,OW1>>, <<case-ow7,OW7>>)
+
+[.rule-id]
+~<<req-sdk-owned-frame-one-owner-receive-lease,[req&#126;sdk-owned-frame-one-owner-receive-lease&#126;1]>>~
+
+[[req-sdk-owned-frame-one-owner-receive-lease]]
+[.specitem,oft-sid="req~sdk-owned-frame-one-owner-receive-lease~1",oft-title="Each Zero-Copy receive lease handle has one exclusive owner at a time",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On each Zero-Copy receive route that it offers, a Language Library *MUST* give each `ReceivedFrame` lease handle one exclusive owner at a time, from the moment that the lease handle is delivered until that owner gives it back or ends it.
+--
+
+[horizontal]
+Allocated to:: a Language Library, for each Zero-Copy receive route that it offers
+Verification:: test, review (<<case-ow1,OW1>>, <<case-ow7,OW7>>)
+
+[.rule-id]
+~<<req-sdk-owned-frame-one-owner-decoded-value,[req&#126;sdk-owned-frame-one-owner-decoded-value&#126;2]>>~
+
+[[req-sdk-owned-frame-one-owner-decoded-value]]
+[.specitem,oft-sid="req~sdk-owned-frame-one-owner-decoded-value~2",oft-title="Each value decoded from a frame has one owner at a time",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On each Pluggable-Wire route that it offers, a Language Library *MUST* give each value decoded from a frame one owner at a time from the moment that the value is decoded until its owner gives it back or ends it, with each successful transfer of a transferable decoded value ending the prior owner's hold and starting the new owner's hold at the same instant (while a non-transferable decoded value keeps its single hold with its initial owner until given back or ended).
+--
+
+[horizontal]
+Allocated to:: a Language Library, for each Pluggable-Wire route that it offers
+Verification:: test, review (<<case-ow2,OW2>>, <<case-ow8,OW8>>)
+
+[.rule-id]
+~<<req-sdk-owned-frame-held-not-reached,[req&#126;sdk-owned-frame-held-not-reached&#126;3]>>~
+
+[[req-sdk-owned-frame-held-not-reached]]
+[.specitem,oft-sid="req~sdk-owned-frame-held-not-reached~3",oft-title="No other owner reaches frame storage or a decoded value while it is held",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On each Pluggable-Wire route that it offers, while an owner holds a Zero-Copy transmit slot, an Owned-route frame buffer, a `ReceivedFrame` lease handle, or a value decoded from a frame, a holder that never releases included, a Language Library *MUST NOT* let another owner reach that held storage, handle, or value.
+
+Each object is held from its grant, reservation, delivery, or decode—or, for a transferable object, from the instant of a successful ownership transfer—until its current owner gives it back, transfers it, or ends it.
+For a transferable object, a successful transfer ends the prior owner's hold and starts the new owner's hold at the same instant, with neither overlap nor gap: from that instant, the prior owner is another owner who loses access, and no retained handle, alias, or duplicate handle from the prior owner can reach the object while the new owner holds it.
+A non-transferable handle admits no transfer event; its hold runs solely from acquisition until that original owner gives it back or ends it.
+To reach an object is to obtain access through which that object can be read, written or taken under control, whether through the current holder's handle, a former owner's alias, or a duplicate handle.
+A binding that reads an Owned frame buffer during a send under its transport contract does not thereby become its owner.
+On a Zero-Copy receive route, another receiver holding its own independent read-only `ReceivedFrame` lease handle to the same immutable middleware-owned backing slot does not reach the first receiver's lease handle.
+--
+
+[horizontal]
+Allocated to:: a Language Library, for each Pluggable-Wire route that it offers
+Verification:: test, review (<<case-ow3,OW3>>, <<case-ow4,OW4>>, <<case-ow9,OW9>>)
+
+[.rule-id]
+~<<req-sdk-owned-frame-held-not-reused,[req&#126;sdk-owned-frame-held-not-reused&#126;3]>>~
+
+[[req-sdk-owned-frame-held-not-reused]]
+[.specitem,oft-sid="req~sdk-owned-frame-held-not-reused~3",oft-title="No other owner reuses frame storage or a decoded value while it is held",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On each Pluggable-Wire route that it offers, while an owner holds a transmit slot, a frame buffer on an Owned route, a `ReceivedFrame` lease handle, or a value decoded from a frame, and on a Zero-Copy receive route while the immutable backing slot of any active lease is protected, a holder that never releases included, a Language Library *MUST NOT* let another owner reuse that held storage, handle, backing slot, or value.
+
+Each lease handle is held from its delivery until its own receiver gives it back or ends it; ending one lease does not end another.
+Under this Language Library rule, the immutable backing slot of a Zero-Copy receive lease is protected at least for as long as any active lease over that slot remains (from delivery until the last active lease over that slot has ended, staying protected after one lease ends while another remains); this active-lease protection floor does not authorize slot reuse while any queued receiver hold or deferred physical return remains under the Zero-Copy binding's full reuse rules.
+Independent read-only `ReceivedFrame` lease handles referencing the same immutable backing slot do not constitute reuse of the slot or of each other.
+--
+
+[horizontal]
+Allocated to:: a Language Library, for each Pluggable-Wire route that it offers
+Verification:: test, review (<<case-ow5,OW5>>, <<case-ow9,OW9>>)
+
+[.rule-id]
+~<<req-sdk-owned-frame-held-not-ended,[req&#126;sdk-owned-frame-held-not-ended&#126;3]>>~
+
+[[req-sdk-owned-frame-held-not-ended]]
+[.specitem,oft-sid="req~sdk-owned-frame-held-not-ended~3",oft-title="No other owner ends frame storage or a decoded value while it is held",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On each Pluggable-Wire route that it offers, while an owner holds a transmit slot, a frame buffer on an Owned route, a `ReceivedFrame` lease handle, or a value decoded from a frame, and on a Zero-Copy receive route while the immutable backing slot of any active lease is protected, a holder that never releases included, a Language Library *MUST NOT* let another owner end that held storage, handle, backing slot, or value.
+
+Each lease handle is held from its delivery until its own receiver gives it back or ends it; ending one lease does not end another.
+Under this Language Library rule, the immutable backing slot of a Zero-Copy receive lease is protected at least for as long as any active lease over that slot remains (from delivery until the last active lease over that slot has ended, staying protected after one lease ends while another remains); this active-lease protection floor does not authorize slot reuse or ending while any queued receiver hold or deferred physical return remains under the Zero-Copy binding's full reuse rules.
+--
+
+[horizontal]
+Allocated to:: a Language Library, for each Pluggable-Wire route that it offers
+Verification:: test, review (<<case-ow6,OW6>>, <<case-ow9,OW9>>)
+
+[[sec-one-owner-rationale]]
+=== Rationale
+
+Two receivers can read the same immutable slot through separate leases.
+Sharing a lease handle itself could let one receiver release storage that another still uses.
+Keeping the hold of each handle apart from the protection of the slot answers the question that a reader of OW5 and OW6 asks: after L1 ends while L2 survives, L1 is gone, but the slot is still protected because of L2.
+
+[[sec-one-owner-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-ow1]]OW1
+| test
+a|
+* For each supported route, trace each applicable object from acquisition to return or end. Use a granted transmit slot or a delivered lease on Zero-Copy, and a reserved frame buffer on Owned.
+* Check one exclusive owner at every step. Where concurrent leases are supported, check distinct handles over the same slot. Record why any variant is unreachable and check its exclusion in OW7.
+a|
+* <<req-sdk-owned-frame-one-owner,Frame storage has one owner>>
+* <<req-sdk-owned-frame-one-owner-receive-lease,Zero-Copy receive lease handle has one owner>>
+
+| [[case-ow2]]OW2
+| test
+| On each route that decodes a value, trace a successful decode through any supported transfer of a transferable decoded value and through return or end (keeping non-transferable decoded values separate, where no transfer occurs). Check that exactly one owner holds the value at every step, that a successful transfer ends the prior owner's hold and starts the new owner's hold at the same instant, and that the former owner loses access upon transfer.
+| <<req-sdk-owned-frame-one-owner-decoded-value,One owner of a decoded value>>
+
+| [[case-ow3]]OW3
+| test
+| Hold each applicable object from OW1 and OW2 in turn (including a transferable object after a successful transfer). Try to obtain read, write or control access to it through a second owner—including the former owner after transfer—using the holder's handle, a former owner's alias, and a duplicate handle. Check that the second owner gets no access to the held object, and confirm non-transferable handles admit no transfer path. An independent lease on the same slot is valid.
+| <<req-sdk-owned-frame-held-not-reached,Held storage is not reached by others>>
+
+| [[case-ow4]]OW4
+| test
+| Repeat OW3 with a holder that never gives the object back during the run. Exercise competing acquisitions and check that none grants access to that object.
+| <<req-sdk-owned-frame-held-not-reached,Held storage is not reached by others>>
+
+| [[case-ow5]]OW5
+| test
+| Withhold return as in OW4 and exercise allocation and reuse paths. Trace object identities and check that none reuses the held storage, `ReceivedFrame` lease handle, or decoded value. Where multiple independent leases over one immutable backing slot are supported, release all leases except one, check that the released handles are gone and that the backing slot is not reused while the remaining lease is active, and confirm that independent read-only leases to the same slot remain permitted.
+| <<req-sdk-owned-frame-held-not-reused,Held storage, handle, or value is not reused>>
+
+| [[case-ow6]]OW6
+| test
+| Withhold return as in OW4 and exercise cleanup paths. Trace end events and check that none ends the held storage, handle, backing slot or decoded value. On a shared slot release all other leases, check that releasing them ended no other lease, and check that the backing slot remains live while one lease remains.
+| <<req-sdk-owned-frame-held-not-ended,Held storage is not ended by others>>
+
+| [[case-ow7]]OW7
+| review
+| Inspect the library's slot, Owned buffer and lease creation, transfer and cleanup paths. Accept when each supported object has exactly one owner throughout its lifetime and excluded OW1 variants are unreachable.
+a|
+* <<req-sdk-owned-frame-one-owner,Frame storage has one owner>>
+* <<req-sdk-owned-frame-one-owner-receive-lease,Zero-Copy receive lease handle has one owner>>
+
+| [[case-ow8]]OW8
+| review
+| Inspect the decoder's result construction, ownership transfers and cleanup. Accept when each decoded value has one owner from decode until return or end.
+| <<req-sdk-owned-frame-one-owner-decoded-value,One owner of a decoded value>>
+
+| [[case-ow9]]OW9
+| review
+| Inspect the library's ownership transfers, access paths, pools and cleanup. Accept when no other owner can reach, reuse or end a held object, even indefinitely, and no active lease permits reuse or destruction of its backing slot.
+a|
+* <<req-sdk-owned-frame-held-not-reached,Held storage is not reached by others>>
+* <<req-sdk-owned-frame-held-not-reused,Held storage, handle, or value is not reused>>
+* <<req-sdk-owned-frame-held-not-ended,Held storage is not ended by others>>
+|===
+
+[[sec-slot-release-and-ownership-boundaries]]
+== Slot return and ownership boundaries
+
+The rules in this section apply wherever the Language Library manages a reusable library slot, a per-message lease, a message-owned value, or a message-owned allocation.
+They require no particular storage pool, table layout, or cleanup mechanism when a library does not use one, and any stricter return timing or retention contract on a specific route continues to apply.
+
+* *Reusable library slot:* a unit of capacity reserved and controlled by the Language Library for a particular use; returning it credits that reservation back to its pool. A shared backing slot and an individual lease handle can have different owners and lifetimes.
+* *Live dependency:* an outstanding use or protection of a slot's current reservation or contents under the applicable release contract, including an active call lease after logical call completion, a queued hold, a pending physical return, or an unfinished, stalled, or failed destruction.
+* *Ownership boundary:* ending ownership of a per-message lease, message-owned value, or message-owned allocation covers only resources whose lifetime that ownership controls, leaving unrelated runtime infrastructure and independent owners intact.
+
+.Items in this group
+[cols="2,4",options="header"]
+|===
+| Topic | Items
+
+| Reusable library slot return
+| <<req-sdk-reusable-slot-return,Slot returned after last dependency>>, <<req-sdk-lease-slot-return-once,Lease slot returned at most once>>, <<req-sdk-slot-dependencies-cleared,Slot withheld while dependency remains>>
+
+| Ownership confinement and surviving owners
+| <<req-sdk-release-ownership-boundary,Release stays within ending ownership>>, <<req-sdk-release-survivor-rights,Release revokes no independent right>>
+|===
+
+[.rule-id]
+~<<req-sdk-reusable-slot-return,[req&#126;sdk-reusable-slot-return&#126;1]>>~
+
+[[req-sdk-reusable-slot-return]]
+[.specitem,oft-sid="req~sdk-reusable-slot-return~1",oft-title="Reusable library slot is returned to its pool once its last live dependency ends",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Once the last live dependency on a reusable library slot's current reservation ends, including any caller hold and any pending release or destruction of its contents, the Language Library *MUST* return that slot to its pool under the applicable release contract.
+--
+
+[horizontal]
+Allocated to:: the Language Library, where it manages reusable library slots
+Verification:: test, review (<<case-osr1,OSR1>>)
+
+[.rule-id]
+~<<req-sdk-lease-slot-return-once,[req&#126;sdk-lease-slot-return-once&#126;1]>>~
+
+[[req-sdk-lease-slot-return-once]]
+[.specitem,oft-sid="req~sdk-lease-slot-return-once~1",oft-title="Reusable slot for a per-message lease grant is returned at most once",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+For each grant of a per-message lease, the Language Library *MUST* return its reusable slot at most once.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each per-message lease backed by a reusable slot
+Verification:: test, review (<<case-osr2,OSR2>>)
+
+[.rule-id]
+~<<req-sdk-slot-dependencies-cleared,[req&#126;sdk-slot-dependencies-cleared&#126;1]>>~
+
+[[req-sdk-slot-dependencies-cleared]]
+[.specitem,oft-sid="req~sdk-slot-dependencies-cleared~1",oft-title="Reusable library slot is withheld while any live dependency remains",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* withhold a reusable library slot from return or reuse while any live dependency on its current reservation remains, including any live call lease, pending release, or unfinished, stalled, or failed destruction.
+--
+
+[horizontal]
+Allocated to:: the Language Library, where it manages reusable library slots
+Verification:: test, review (<<case-osr3,OSR3>>)
+
+[.rule-id]
+~<<req-sdk-release-ownership-boundary,[req&#126;sdk-release-ownership-boundary&#126;1]>>~
+
+[[req-sdk-release-ownership-boundary]]
+[.specitem,oft-sid="req~sdk-release-ownership-boundary~1",oft-title="Ending a per-message lease, value, or allocation releases no runtime resource outside that ownership",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+When ending ownership of a per-message lease, a message-owned value, or a message-owned allocation, the Language Library *MUST NOT* release a runtime resource outside the ownership being ended.
+--
+
+[horizontal]
+Allocated to:: the Language Library, when ending a per-message lease, message-owned value, or message-owned allocation
+Verification:: test, review (<<case-osr4,OSR4>>)
+
+[.rule-id]
+~<<req-sdk-release-survivor-rights,[req&#126;sdk-release-survivor-rights&#126;1]>>~
+
+[[req-sdk-release-survivor-rights]]
+[.specitem,oft-sid="req~sdk-release-survivor-rights~1",oft-title="Releasing a lease or allocation revokes no independent ownership right",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+When releasing a per-message lease or a message-owned allocation, the Language Library *MUST NOT* revoke an ownership right held independently of that lease or allocation.
+--
+
+[horizontal]
+Allocated to:: the Language Library, when releasing a per-message lease or message-owned allocation
+Verification:: test, review (<<case-osr5,OSR5>>)
+
+[[sec-slot-release-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-osr1]]OSR1
+| test, review
+| Exercise immediate and delayed slot eligibility across per-message leases and non-lease value destruction. Check that each slot returns to its pool once the last live dependency ends under the applicable release contract.
+| <<req-sdk-reusable-slot-return,Reusable slot returned when last dependency ends>>
+
+| [[case-osr2]]OSR2
+| test, review
+| Drive competing release paths, repeated completion signals, and subsequent fresh grants of the same physical slot. Check that each grant returns its reusable slot at most once.
+| <<req-sdk-lease-slot-return-once,Per-message lease slot returned at most once>>
+
+| [[case-osr3]]OSR3
+| test, review
+| Pause after logical RPC completion with a live call lease, during a pending physical return, and during unfinished, stalled, or failed destruction. Check that the slot remains withheld from return and reuse until every live dependency has ended.
+| <<req-sdk-slot-dependencies-cleared,Reusable slot withheld while live dependency remains>>
+
+| [[case-osr4]]OSR4
+| test, review
+| Monitor routes, roles, tables, unrelated reservations, and other runtime infrastructure while ending per-message leases, message-owned values, and message-owned allocations. Check that zero runtime resources outside the ending ownership are released.
+| <<req-sdk-release-ownership-boundary,Release stays within ending ownership>>
+
+| [[case-osr5]]OSR5
+| test, review
+| Inventory all independent owners before releasing a per-message lease or message-owned allocation (including a second receiver's lease or surviving owner across moving allocations). Check that every independent ownership right remains valid and unrevoked after release.
+| <<req-sdk-release-survivor-rights,Release revokes no independent ownership right>>
+|===
+
+[[sec-value-destruction-and-external-cleanup]]
+== Value destruction and external cleanup
+
+The rules in this section govern destruction of initialized values managed by the Language Library, transition-fact ordering around ownership-ending transitions, route release-policy conformance, and calls into external cleanup code.
+
+[.rule-id]
+~<<def-sdk-ownership-ending-cleanup,[def&#126;sdk-ownership-ending-cleanup&#126;1]>>~
+
+[[def-sdk-ownership-ending-cleanup]]
+[.specitem,oft-sid="def~sdk-ownership-ending-cleanup~1",oft-title="Ownership-ending cleanup terms",oft-tags="FrameLanguageLibrary"]
+--
+The following terms apply to initialized values managed by the Language Library.
+
+* _Destruction_ is teardown of an initialized value that needs it. _Initiation_ is starting teardown inline or committing the value to a contract-permitted deferred path. A failed submission is no commitment. Submission alone is neither invocation of the destructor nor completion. Destruction starts at the first actual teardown action, including destructor entry when that is the first action. Completion means teardown has finished.
+* An _ownership-ending transition_ ends ownership of a value, even when an outer operation remains pending. The applicable transition facts are its outcome, the message identity decision when a message is involved, and the logical deadline decision under the governing commitment rule when applicable. The identity decision is the established identity or the explicit result that no identity could be established. Recording makes each applicable fact observable to subsequent processing in transition state without prescribing a layout, log or clock.
+* The _pre-destruction cutoff_ for each fact is before destruction starts, including on a deferred path. Any earlier governing cutoff for determination or recording takes precedence. Preservation covers the recorded facts through all destruction work, including deferred and reentrant work.
+* _External cleanup code_ lies outside the Language Library's control and is invoked during cleanup, including a wire, binding, adapter, allocation provider or transitive dependency. A _library exclusion_ is a library lock or exclusion held by the invoking execution context that can deny entry or progress. A lock held solely by a different context is outside that test.
+--
+
+.Items in this group
+[cols="2,4",options="header"]
+|===
+| Topic | Items
+
+| Value destruction initiation and multiplicity
+| <<req-sdk-ended-value-destruction,Destruction initiated for ended initialized value>>, <<req-sdk-value-destroy-once,Value destroyed at most once>>
+
+| Pre-destruction determination of transition facts
+| <<req-sdk-cleanup-determine-outcome,Transition outcome determined before destruction>>, <<req-sdk-cleanup-determine-message-identity,Message identity determined before destruction>>, <<req-sdk-cleanup-determine-deadline-decision,Logical deadline decision determined before destruction>>
+
+| Pre-destruction recording of transition facts
+| <<req-sdk-cleanup-record-outcome,Transition outcome recorded before destruction>>, <<req-sdk-cleanup-record-message-identity,Message identity recorded before destruction>>, <<req-sdk-cleanup-record-deadline-decision,Logical deadline decision recorded before destruction>>
+
+| Preservation of recorded transition facts through destruction
+| <<req-sdk-cleanup-preserve-outcome,Recorded transition outcome preserved>>, <<req-sdk-cleanup-preserve-message-identity,Recorded message identity preserved>>, <<req-sdk-cleanup-preserve-deadline-decision,Recorded logical deadline decision preserved>>
+
+| Route policy and external cleanup boundary
+| <<req-sdk-release-route-policy,Release follows owning route's policy>>, <<req-sdk-cleanup-consistent-state,Invariants restored before external cleanup>>, <<req-sdk-external-cleanup-reentry,External cleanup, reentry and progress exclusions>>
+|===
+
+[.rule-id]
+~<<req-sdk-ended-value-destruction,[req&#126;sdk-ended-value-destruction&#126;2]>>~
+
+[[req-sdk-ended-value-destruction]]
+[.specitem,oft-sid="req~sdk-ended-value-destruction~2",oft-title="Destruction is initiated when lease termination or serialized-route refusal ends ownership of an initialized decoded value",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+When termination of a lease or refusal of an operation on a serialized route ends ownership of an initialized decoded value that needs destruction or teardown, the Language Library *MUST* initiate its destruction. This item adopts the initiation, invocation and completion boundaries in <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, when lease termination or refusal on a serialized route ends ownership of an initialized decoded value
+Verification:: test, review (<<case-oec1,OEC1>>)
+
+[.rule-id]
+~<<req-sdk-value-destroy-once,[req&#126;sdk-value-destroy-once&#126;2]>>~
+
+[[req-sdk-value-destroy-once]]
+[.specitem,oft-sid="req~sdk-value-destroy-once~2",oft-title="Each managed initialized value is destroyed at most once across all execution paths",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* invoke destruction of each initialized value whose ownership it manages at most once across all execution paths. This item adopts the initiation, invocation and completion boundaries in <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each initialized value whose ownership it manages
+Verification:: test, review (<<case-oec2,OEC2>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-determine-outcome,[req&#126;sdk-cleanup-determine-outcome&#126;2]>>~
+
+[[req-sdk-cleanup-determine-outcome]]
+[.specitem,oft-sid="req~sdk-cleanup-determine-outcome~2",oft-title="Transition outcome is determined before destruction starts",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Before starting destruction for an ownership-ending transition, the Language Library *MUST* determine that transition's outcome. This item adopts the applicable transition fact and pre-destruction cutoff from <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each ownership-ending transition
+Verification:: review (<<case-oec3,OEC3>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-determine-message-identity,[req&#126;sdk-cleanup-determine-message-identity&#126;2]>>~
+
+[[req-sdk-cleanup-determine-message-identity]]
+[.specitem,oft-sid="req~sdk-cleanup-determine-message-identity~2",oft-title="Message identity is determined before destruction starts",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+For an ownership-ending transition involving a message, the Language Library *MUST* determine the message identity decision before starting destruction for that transition. This item adopts the applicable transition fact and pre-destruction cutoff from <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each ownership-ending transition involving a message
+Verification:: review (<<case-oec3,OEC3>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-determine-deadline-decision,[req&#126;sdk-cleanup-determine-deadline-decision&#126;2]>>~
+
+[[req-sdk-cleanup-determine-deadline-decision]]
+[.specitem,oft-sid="req~sdk-cleanup-determine-deadline-decision~2",oft-title="Logical deadline decision is determined before destruction starts",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Where an ownership-ending transition calls for a logical deadline decision, the Language Library *MUST* determine that decision under the transition's governing commitment rule before starting destruction for the transition. This item adopts the applicable transition fact and pre-destruction cutoff from <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each ownership-ending transition calling for a logical deadline decision
+Verification:: review (<<case-oec3,OEC3>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-record-outcome,[req&#126;sdk-cleanup-record-outcome&#126;2]>>~
+
+[[req-sdk-cleanup-record-outcome]]
+[.specitem,oft-sid="req~sdk-cleanup-record-outcome~2",oft-title="Transition outcome is recorded before destruction starts",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Before starting destruction for an ownership-ending transition, the Language Library *MUST* record that transition's outcome. This item adopts the applicable transition fact and pre-destruction cutoff from <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each ownership-ending transition
+Verification:: review (<<case-oec4,OEC4>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-record-message-identity,[req&#126;sdk-cleanup-record-message-identity&#126;2]>>~
+
+[[req-sdk-cleanup-record-message-identity]]
+[.specitem,oft-sid="req~sdk-cleanup-record-message-identity~2",oft-title="Message identity is recorded before destruction starts",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+For an ownership-ending transition involving a message, the Language Library *MUST* record the message identity decision before starting destruction for that transition. This item adopts the applicable transition fact and pre-destruction cutoff from <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each ownership-ending transition involving a message
+Verification:: review (<<case-oec4,OEC4>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-record-deadline-decision,[req&#126;sdk-cleanup-record-deadline-decision&#126;2]>>~
+
+[[req-sdk-cleanup-record-deadline-decision]]
+[.specitem,oft-sid="req~sdk-cleanup-record-deadline-decision~2",oft-title="Logical deadline decision is recorded before destruction starts",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+Where an ownership-ending transition calls for a logical deadline decision, the Language Library *MUST* record that decision before starting destruction for the transition. This item adopts the applicable transition fact and pre-destruction cutoff from <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each ownership-ending transition calling for a logical deadline decision
+Verification:: review (<<case-oec4,OEC4>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-preserve-outcome,[req&#126;sdk-cleanup-preserve-outcome&#126;2]>>~
+
+[[req-sdk-cleanup-preserve-outcome]]
+[.specitem,oft-sid="req~sdk-cleanup-preserve-outcome~2",oft-title="Recorded transition outcome stays unchanged throughout destruction",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* keep the recorded outcome of an ownership-ending transition unchanged throughout its destruction work. This item adopts the recorded fact and preservation interval from <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each ownership-ending transition
+Verification:: test (<<case-oec5,OEC5>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-preserve-message-identity,[req&#126;sdk-cleanup-preserve-message-identity&#126;2]>>~
+
+[[req-sdk-cleanup-preserve-message-identity]]
+[.specitem,oft-sid="req~sdk-cleanup-preserve-message-identity~2",oft-title="Recorded message identity stays unchanged throughout destruction",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* keep the message identity decision recorded for an ownership-ending transition unchanged throughout its destruction work. This item adopts the recorded fact and preservation interval from <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each ownership-ending transition involving a message
+Verification:: test (<<case-oec5,OEC5>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-preserve-deadline-decision,[req&#126;sdk-cleanup-preserve-deadline-decision&#126;2]>>~
+
+[[req-sdk-cleanup-preserve-deadline-decision]]
+[.specitem,oft-sid="req~sdk-cleanup-preserve-deadline-decision~2",oft-title="Recorded logical deadline decision stays unchanged throughout destruction",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* keep the logical deadline decision recorded for an ownership-ending transition unchanged throughout its destruction work. This item adopts the recorded fact and preservation interval from <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each ownership-ending transition calling for a logical deadline decision
+Verification:: test (<<case-oec5,OEC5>>)
+
+[.rule-id]
+~<<req-sdk-release-route-policy,[req&#126;sdk-release-route-policy&#126;1]>>~
+
+[[req-sdk-release-route-policy]]
+[.specitem,oft-sid="req~sdk-release-route-policy~1",oft-title="Release of a message-owned value or frame hold follows the owning route's resource and failure policy",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+When releasing a message-owned value or frame hold governed by an owning route's declared resource and failure policy, the Language Library *MUST* follow that policy for the release.
+--
+
+[horizontal]
+Allocated to:: the Language Library, for each release governed by an owning route's declared resource and failure policy
+Verification:: test, review (<<case-oec6,OEC6>>)
+
+[.rule-id]
+~<<req-sdk-cleanup-consistent-state,[req&#126;sdk-cleanup-consistent-state&#126;2]>>~
+
+[[req-sdk-cleanup-consistent-state]]
+[.specitem,oft-sid="req~sdk-cleanup-consistent-state~2",oft-title="Language Library restores state invariants before invoking external cleanup code",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST* restore its state invariants before invoking external cleanup code. For the external call and invoking context this item adopts the definitions in <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, at every call boundary into external cleanup code
+Verification:: test, review (<<case-oec7,OEC7>>)
+
+[.rule-id]
+~<<req-sdk-external-cleanup-reentry,[req&#126;sdk-external-cleanup-reentry&#126;2]>>~
+
+[[req-sdk-external-cleanup-reentry]]
+[.specitem,oft-sid="req~sdk-external-cleanup-reentry~2",oft-title="External cleanup is not invoked while the invoking context holds a library exclusion needed for reentry or independent progress",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST NOT* invoke external cleanup code while the invoking execution context holds a library lock or other library exclusion needed by a permitted reentrant call into the Language Library or by independent progress guaranteed under the applicable contract for operations isolated from that cleanup. For the external call and invoking context this item adopts the definitions in <<def-sdk-ownership-ending-cleanup,ownership-ending cleanup terms>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library, at every call boundary into external cleanup code
+Verification:: test, review (<<case-oec8,OEC8>>)
+
+[[sec-value-destruction-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-oec1]]OEC1
+| test, review
+| Trigger lease termination and serialized-route refusal on initialized decoded values needing teardown (including permitted deferred paths and excluding transfers to a continuing owner). Check that destruction is initiated for each ended value. Inspect the commit path and pause a permitted deferred handoff after acceptance. Count the commitment as initiation only. Verify no entry or completion merely from submission, resume to actual teardown, and check that a rejected submission alone never receives initiation credit.
+| <<req-sdk-ended-value-destruction,Destruction initiated for ended initialized value>>
+
+| [[case-oec2]]OEC2
+| test, review
+| Trace a single initialized value identity across inline, deferred, reentrant, exceptional-return, and stalled cleanup paths. Check that destruction is invoked at most once. Count actual invocations separately from deferred submissions and resumes. Inspect all paths for a second invocation.
+| <<req-sdk-value-destroy-once,Value destroyed at most once across all paths>>
+
+| [[case-oec3]]OEC3
+| review
+| Inspect inline and paused deferred paths for the outcome, the message identity decision when a message is involved (including an explicit unavailable result for an unidentifiable message), and any applicable deadline decision. Check independently that each is determined before the first teardown action and by any stricter governing cutoff. Distinguish a fact fixed between submission and entry when no earlier cutoff applies from a late fact first fixed at entry or after a binding handoff cutoff.
+a|
+* <<req-sdk-cleanup-determine-outcome,Transition outcome determined before destruction>>
+* <<req-sdk-cleanup-determine-message-identity,Message identity determined before destruction>>
+* <<req-sdk-cleanup-determine-deadline-decision,Logical deadline decision determined before destruction>>
+
+| [[case-oec4]]OEC4
+| review
+| Inspect inline and paused deferred paths for the outcome, the message identity decision when a message is involved (including an explicit unavailable result for an unidentifiable message), and any applicable deadline decision. Check independently that each is recorded in observable transition state before the first teardown action and by any stricter governing cutoff. Distinguish a fact fixed between submission and entry when no earlier cutoff applies from a late fact first fixed at entry or after a binding handoff cutoff.
+a|
+* <<req-sdk-cleanup-record-outcome,Transition outcome recorded before destruction>>
+* <<req-sdk-cleanup-record-message-identity,Message identity recorded before destruction>>
+* <<req-sdk-cleanup-record-deadline-decision,Logical deadline decision recorded before destruction>>
+
+| [[case-oec5]]OEC5
+| test
+| Pause a destructor at a barrier (including with a reentrant callback and a clock advance crossing the deadline) and inspect the recorded outcome, message identity, and logical deadline decision before, during, and after destruction (including through an adapter). Check that each recorded value stays unchanged. Include a paused deferred handoff and a malformed message whose identity decision records that no identity could be established. After recording, check each applicable fact across resume, entry, callback and completion.
+a|
+* <<req-sdk-cleanup-preserve-outcome,Recorded transition outcome preserved>>
+* <<req-sdk-cleanup-preserve-message-identity,Recorded message identity preserved>>
+* <<req-sdk-cleanup-preserve-deadline-decision,Recorded logical deadline decision preserved>>
+
+| [[case-oec6]]OEC6
+| test, review
+| Exercise immediate and deferred value destruction and refusal-path releases of decoded values and frame holds against the owning route's declared resource and failure policy. Check conformance on every release path. Inspect each release path against its declared route policy.
+| <<req-sdk-release-route-policy,Release follows owning route's resource and failure policy>>
+
+| [[case-oec7]]OEC7
+| test, review
+| Invoke external cleanup (including adapters and reached dependencies) with a reentrant query and an exceptional exit. Check that Language Library data-structure invariants are fully restored before each external call. Inspect every external call boundary, including transitive calls, for prior invariant restoration.
+| <<req-sdk-cleanup-consistent-state,Invariants restored before external cleanup>>
+
+| [[case-oec8]]OEC8
+| test, review
+| From inside external cleanup, perform a permitted reentrant call into the Language Library and execute an isolated operation guaranteed independent progress under the applicable contract. Check that the invoking context holds no library lock or exclusion blocking either, while allowing an unrelated lock held solely by another execution context. Inspect exclusion ownership on each invoking context and both reentry and independent-progress paths.
+| <<req-sdk-external-cleanup-reentry,No blocking library exclusion held across external cleanup>>
+|===
+
+[[sec-serialized-refusal-release]]
+== Release on serialized refusal
+
+The rules in this section govern the Language Library's release of holdings acquired for a frame or operation that is refused on a serialized route (including a refused frame skipped by a continuing receive operation).
+
+* *Refused operation's holdings:* the initialized decoded values and holds on binding-owned frame storage acquired and still held by the Language Library for the refused frame or operation at the instant of the refusal decision. Uninitialized values, borrowed views with no independent return duty, ownership already transferred, and items left with or restored to an independent continuing owner under the applicable contract are excluded.
+* *Pending cleanup and handoff:* releasing a value or hold ends the refused operation's ownership and can proceed through contract-permitted pending cleanup or a binding's deferred return contract. Initiating a handoff does not by itself imply physical completion or make the backing slot available, and resuming a stalled handoff continues that same return rather than initiating a second one.
+
+.Items in this group
+[cols="2,4",options="header"]
+|===
+| Topic | Items
+
+| Decoded values held for a refused frame or operation
+| <<req-sdk-refusal-decoded-release,Refusal cleanup of retained decoded values>>, <<req-sdk-refusal-decoded-release-once,Decoded value released at most once>>
+
+| Binding-owned frame storage held for a refused frame or operation
+| <<req-sdk-refusal-frame-release,Frame storage holds released on refusal>>, <<req-sdk-refusal-frame-return-contract,Storage returned through binding contract>>, <<req-sdk-refusal-frame-return-once,At-most-once frame storage return>>
+|===
+
+[.rule-id]
+~<<req-sdk-refusal-decoded-release,[req&#126;sdk-refusal-decoded-release&#126;1]>>~
+
+[[req-sdk-refusal-decoded-release]]
+[.specitem,oft-sid="req~sdk-refusal-decoded-release~1",oft-title="Initialized decoded values held for a refused serialized-route frame or operation are released",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+When refusing a frame or operation on a serialized route, the Language Library *MUST* release each initialized decoded value acquired and still held for that frame or operation unless the applicable contract leaves the value with an independent owner. Release can proceed through pending cleanup that retains responsibility for the value until completion.
+--
+
+[horizontal]
+Allocated to:: the Language Library, when refusing a frame or operation on a serialized route
+Verification:: test, review (<<case-orf1,ORF1>>)
+
+[.rule-id]
+~<<req-sdk-refusal-decoded-release-once,[req&#126;sdk-refusal-decoded-release-once&#126;1]>>~
+
+[[req-sdk-refusal-decoded-release-once]]
+[.specitem,oft-sid="req~sdk-refusal-decoded-release-once~1",oft-title="Each initialized decoded value held for a refused serialized-route frame or operation is released at most once",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+When refusing a frame or operation on a serialized route, the Language Library *MUST* release each initialized decoded value acquired and still held for that frame or operation at most once.
+--
+
+[horizontal]
+Allocated to:: the Language Library, when refusing a frame or operation on a serialized route
+Verification:: test, review (<<case-orf2,ORF2>>)
+
+[.rule-id]
+~<<req-sdk-refusal-frame-release,[req&#126;sdk-refusal-frame-release&#126;1]>>~
+
+[[req-sdk-refusal-frame-release]]
+[.specitem,oft-sid="req~sdk-refusal-frame-release~1",oft-title="Holds on binding-owned frame storage for a refused serialized-route frame or operation are released",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+When refusing a frame or operation on a serialized route, the Language Library *MUST* release each hold it acquired and still holds on binding-owned frame storage for that frame or operation unless the applicable contract leaves the hold with an independent owner. Release of the library's hold can precede completion of physical return by the binding.
+--
+
+[horizontal]
+Allocated to:: the Language Library, when refusing a frame or operation on a serialized route
+Verification:: test, review (<<case-orf3,ORF3>>)
+
+[.rule-id]
+~<<req-sdk-refusal-frame-return-contract,[req&#126;sdk-refusal-frame-return-contract&#126;1]>>~
+
+[[req-sdk-refusal-frame-return-contract]]
+[.specitem,oft-sid="req~sdk-refusal-frame-return-contract~1",oft-title="Released binding-owned frame storage is returned through the binding's frame-return contract",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+When refusing a frame or operation on a serialized route, the Language Library *MUST* return each hold it acquired and still holds on binding-owned frame storage for that frame or operation through the binding's applicable frame-return contract unless the applicable contract leaves the hold with an independent owner.
+--
+
+[horizontal]
+Allocated to:: the Language Library, when refusing a frame or operation on a serialized route
+Verification:: test, review (<<case-orf4,ORF4>>)
+
+[.rule-id]
+~<<req-sdk-refusal-frame-return-once,[req&#126;sdk-refusal-frame-return-once&#126;1]>>~
+
+[[req-sdk-refusal-frame-return-once]]
+[.specitem,oft-sid="req~sdk-refusal-frame-return-once~1",oft-title="At most one return is initiated per binding-owned frame storage hold on serialized refusal",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+When refusing a frame or operation on a serialized route, the Language Library *MUST* initiate at most one return per hold it acquired and still holds on binding-owned frame storage for that frame or operation.
+--
+
+[horizontal]
+Allocated to:: the Language Library, when refusing a frame or operation on a serialized route
+Verification:: test, review (<<case-orf5,ORF5>>)
+
+[[sec-serialized-refusal-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-orf1]]ORF1
+| test, review
+| Freeze the initialized decoded-value inventory at refusal on a serialized route (including post-decode refusal and partial initialization where value A is initialized and value B is uninitialized). Check that every initialized value held for the refused work is released (directly or via pending cleanup) while uninitialized values and independent owners are untouched.
+| <<req-sdk-refusal-decoded-release,Initialized decoded values released on serialized refusal>>
+
+| [[case-orf2]]ORF2
+| test, review
+| Drive a stalled release and repeated completion signals for each initialized decoded value held at refusal on a serialized route. Check that each initialized value is released at most once and uninitialized entries undergo zero releases.
+| <<req-sdk-refusal-decoded-release-once,Each initialized decoded value released at most once>>
+
+| [[case-orf3]]ORF3
+| test, review
+| Inventory all holds on binding-owned frame storage at refusal on a serialized route (including retained frames and a control with a borrowed view or caller-kept Owned buffer). Check that every library hold for the refused work is released without disturbing independent owners.
+| <<req-sdk-refusal-frame-release,Binding-owned frame storage holds released on serialized refusal>>
+
+| [[case-orf4]]ORF4
+| test, review
+| Instrument the binding's frame-return contract (including a valid pending deferred return) and verify that every released frame-storage hold on serialized refusal is handed back through that contract rather than an unauthorized path or omission.
+| <<req-sdk-refusal-frame-return-contract,Released frame storage returned through binding's frame-return contract>>
+
+| [[case-orf5]]ORF5
+| test, review
+| Pause and resume a pending return for a binding-owned frame storage hold on serialized refusal and verify that at most one return is initiated per hold (keeping distinct holds on the same backing independent).
+| <<req-sdk-refusal-frame-return-once,At-most-once frame storage return>>
+|===

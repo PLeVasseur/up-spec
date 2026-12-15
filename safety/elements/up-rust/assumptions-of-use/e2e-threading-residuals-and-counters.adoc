@@ -1,0 +1,514 @@
+= up-rust SEooC: Assumptions of use: E2E threading, residuals and client counters
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+E2E route state expects single-threaded sending and single-threaded decoding; the wire rejects overlapping calls it observes, but does not detect non-overlapping misuse across threads. E2E CRCs detect corruption and provide no authentication. They cover no byte of the message's outer header, and only two outer fields are checked at all, indirectly: the admitted source, through the expected data ID derived from it, and, on an RPC response, the outer commstatus, through equality with the CRC-protected status. The integrator accepts the stated residuals, each under its route condition. In Report, Enforce and Locked, ASIL RPC E2E clients start from a counter that the integrator advances at every sender construction and makes durable before use, kept across restarts and boots, and never taken from the wall clock.
+
+Part of xref:README.adoc[up-rust SEooC: Assumptions of use].
+
+[[sec-aou-e2e-threading-residuals-and-counters]]
+== E2E threading, accepted residuals and client counters
+
+Threading and residual duties bind every route that selects the E2E wire. The client-counter duties bind only ASIL RPC routes in Report, Enforce and Locked.
+
+.E2E threading, residuals and RPC client-counter obligations
+[cols="2,4,3",options="header"]
+|===
+| Area | Integrator obligation | Governing assumptions
+
+| Single-threaded E2E state
+| Use one sending thread per publish, notification and request route at a time and at most one decoding thread per E2E route at a time; on a pull binding decode on the consuming thread, on a push binding on one delivery thread
+| <<aou-seooc-e2e-one-thread,One sending thread>> through <<aou-seooc-e2e-push-delivery-thread-decodes,One push delivery thread>>
+
+| Unprotected fields and CRC limits
+| Accept that the CRC covers no byte of the outer header and that only the source and, on an RPC response, the outer commstatus are compared indirectly; accept the header-source comparison against the protected data ID, the absence of CRC authentication and faults that no E2E check can see
+| <<aou-seooc-e2e-unprotected-accepted,Unprotected fields accepted>> through <<aou-seooc-e2e-undetectable-faults-accepted,Undetectable faults accepted>>
+
+| Stated E2E and RPC residuals
+| Accept the stated wire residuals and, where each applies, the RPC-route residuals, the false final answer behind a Streamer, the late-run residual without strict older-incarnation refusal, the false-declaration lockout with that refusal, the misaddressed-copy answer when a client declares several servers, and the CRC-excluded padding change on native-composition routes
+| <<aou-seooc-e2e-residuals-accepted,Wire residuals accepted>> through <<aou-seooc-e2e-residual-native-padding-accepted,Native padding residual accepted>>
+
+| Durable ASIL RPC client counters
+| In Report, Enforce and Locked: declare ASIL RPC E2E clients increasing from a counter kept across restarts and boots, advanced at every sender construction and durable before use, never from the wall clock; after replacing a client ECU, restart that client's servers, which clears their receiver history but not the sender's start history
+| <<aou-seooc-e2e-client-counter,Clients declared increasing>> through <<aou-seooc-e2e-client-ecu-replaced,Replaced ECU restarts servers>>
+|===
+
+=== Single-threaded sending and decoding
+
+The wire's sending and receiving state for a route expects one thread at a time; it refuses a concurrent overlap that it detects, and cannot detect cross-thread access that does not overlap.
+
+[.rule-id]
+~<<aou-seooc-e2e-one-thread,[aou&#126;seooc-e2e-one-thread&#126;2]>>~
+
+[[aou-seooc-e2e-one-thread]]
+[.specitem,oft-sid="aou~seooc-e2e-one-thread~2",oft-title="On a route that selects the E2E wire, one sending thread per publish, notification and request route runs at a time",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* use one sending thread per publish, notification and request route at a time.
+
+The sending roles concerned are the three sequence-originating roles that own an E2E sending counter (xref:../../../requirements/up-rust/up-l1/wires/e2e/sending-state-and-counters.adoc#req-ssr-e2e-sender-state[one E2E counter per E2E value]): a publisher on its publish route, a notifier on each of its notification routes (one route and one E2E value per destination) and an RPC client on its request route. An RPC server's responses echo their requests' counters and incarnations, so a server originates no sequence and is not covered here. This duty is the integrator's thread discipline on the route; the wire's overlap check below is a separate, partial detection, not a substitute for it. Decoding is covered separately by <<aou-seooc-e2e-one-decoding-thread,at most one decoding thread per E2E route>>.
+"At a time" means that one thread owns the route's E2E sending value for the whole period in which it encodes on it. Moving that ownership to another thread keeps this duty only where the first thread's last encode completes, and is made visible to the second thread through synchronization, before the second thread's first encode; any other use of a second thread is a second sending thread.
+--
+
+*Violation:*
+
+* What the wire can see of a second sending thread is limited to its value check: where two encodes of one value overlap, the encode that finds the other in progress is refused by name, before the counter moves (xref:../../../requirements/up-rust/up-l1/wires/e2e/sending-state-and-counters.adoc#req-ssr-e2e-concurrent-encode-refused[overlapping E2E encodes fail by name before advancing]).
+* A second sending thread whose encodes do not overlap, or a transfer of ownership without the required synchronization, is *undetectable* by the wire: frames can then reach the receiver out of their sending order, and are judged by their counters (xref:../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-detects[Header, CRC and data ID precede counter judgment], xref:../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-detects-judges-counter[Non-response routes judge counters after integrity checks]).
+* On a client, what ends a call that receives no accepted response is stated in xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-cause[pending calls terminate when their TTL expires], xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-advisory[TTL call expiry prioritizes advisory refusal answer kinds] and xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-last-refusal[TTL expiry without advisories names the last refusal].
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-one-decoding-thread,[aou&#126;seooc-e2e-one-decoding-thread&#126;1]>>~
+
+[[aou-seooc-e2e-one-decoding-thread]]
+[.specitem,oft-sid="aou~seooc-e2e-one-decoding-thread~1",oft-title="On a route that selects the E2E wire, the integrator uses at most one decoding thread per route at a time",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* run at most one decoding thread per E2E route at a time.
+--
+
+*Violation:*
+
+* What the wire can see of a second decoding thread is limited to its slot check: where two decodes of one slot overlap, the frame that finds its slot held is refused and *counted* as contended, and concurrent decoders cannot corrupt the slot's state (xref:../../../requirements/up-rust/up-l1/wires/e2e/receiving-slots-and-refusals.adoc#req-ssr-e2e-slot-under-lock[E2E wire mutates slot state only under try-lock] and xref:../../../requirements/up-rust/up-l1/wires/e2e/receiving-slots-and-refusals.adoc#req-ssr-e2e-slot-not-corrupted[concurrent decodes never corrupt E2E slot state], xref:../../../requirements/up-rust/up-l1/wires/e2e/receiving-slots-and-refusals.adoc#req-ssr-e2e-contended-refused[frames finding held slots fail as contended], xref:../../../requirements/up-rust/up-l1/wires/e2e/receiving-slots-and-refusals.adoc#req-ssr-e2e-contended-counted[frames finding held slots count as contended] and xref:../../../requirements/up-rust/up-l1/wires/e2e/receiving-slots-and-refusals.adoc#req-ssr-e2e-contended-not-waited[frames finding held slots never wait]).
+* A second decoding thread whose decodes do not overlap is *undetectable* by the wire: frames can then be judged out of their arrival order, by their counters (xref:../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-detects[Header, CRC and data ID precede counter judgment], xref:../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-detects-judges-counter[Non-response routes judge counters after integrity checks]).
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-pull-consuming-thread-decodes,[aou&#126;seooc-e2e-pull-consuming-thread-decodes&#126;1]>>~
+
+[[aou-seooc-e2e-pull-consuming-thread-decodes]]
+[.specitem,oft-sid="aou~seooc-e2e-pull-consuming-thread-decodes~1",oft-title="On a pull binding with the E2E wire, the integrator decodes on the consuming thread",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route on a pull binding, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* perform E2E decoding on the consuming thread, as the binding's qualification record states (xref:../../../assurance/qualification-records-and-permits.adoc#req-ssr-binding-readme[binding README duties]).
+--
+
+*Violation:*
+
+* Decoding on a thread other than the consuming thread on a pull binding is *undetectable* by the E2E wire unless two decodes of one slot overlap; what happens on overlapping or non-overlapping concurrent decodes is stated in <<aou-seooc-e2e-one-decoding-thread,at most one decoding thread per E2E route>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-push-delivery-thread-decodes,[aou&#126;seooc-e2e-push-delivery-thread-decodes&#126;1]>>~
+
+[[aou-seooc-e2e-push-delivery-thread-decodes]]
+[.specitem,oft-sid="aou~seooc-e2e-push-delivery-thread-decodes~1",oft-title="On a push binding with the E2E wire, the integrator decodes on one delivery thread",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route on a push binding, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* perform E2E decoding on one delivery thread, as the binding's qualification record states (xref:../../../assurance/qualification-records-and-permits.adoc#req-ssr-binding-readme[binding README duties]).
+--
+
+*Violation:*
+
+* Decoding on a thread other than the binding's delivery thread on a push binding is *undetectable* by the E2E wire unless two decodes of one slot overlap; what happens on overlapping or non-overlapping concurrent decodes is stated in <<aou-seooc-e2e-one-decoding-thread,at most one decoding thread per E2E route>>.
+
+[horizontal]
+ASIL:: B
+
+=== Unprotected header fields and stated residuals
+
+A CRC detects data corruption, not a sender that writes a consistent header, so fields outside the protected data ID remain the integrator's responsibility to accept or protect. Each stated residual below is a fault — or fault combination — that the wire's checks cannot detect or detect only with a stated probability; the integrator accepts each residual that applies to the route.
+
+Two kinds of coverage are different, and this section keeps them apart. *Byte coverage* is what the CRC computes over: on an RPC route, the method header inside the frame and the composition-protected inner bytes, never a byte of the outer header. *Indirect comparison* is a check that an outer field agrees with a protected one: the expected data ID, derived from the admitted source, against the protected data ID, and on an RPC response the outer `commstatus` against the protected status. An indirect comparison detects a disagreement; it does not protect the outer bytes.
+
+NOTE: *Worked example: what a corrupted outer header does on an E2E RPC route.* In each case below, every admission check before the one named passes. _Response, case 1:_ a response's outer TTL is corrupted from 100 ms to 60,000 ms in transit; neither the CRC nor any E2E comparison involves the TTL, so the E2E wire accepts the frame, and only the element's other checks of the TTL apply. _Response, case 2:_ if instead a response's outer `commstatus` is corrupted from `0` to `5` while the protected status inside the frame stays `0`, the client's comparison finds the disagreement and refuses the response as a status mismatch, *counted*. _Request, a separate case:_ if a request's outer source is changed to another declared client's URI, the expected data ID that the server derives from that source differs from the protected data ID, and the request is refused as an identity mismatch, *counted*, unless the two identities collide.
+
+[.rule-id]
+~<<aou-seooc-e2e-unprotected-accepted,[aou&#126;seooc-e2e-unprotected-accepted&#126;2]>>~
+
+[[aou-seooc-e2e-unprotected-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-unprotected-accepted~2",oft-title="On a route that selects the E2E wire, the integrator accepts that the E2E CRC covers no byte of the outer message header",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept the residual that the E2E wire's CRC covers no byte of the message's outer header, the message's outer metadata outside the E2E frame.
+
+Two outer fields are compared indirectly, and neither comparison covers the outer bytes themselves: the receiver compares the expected data ID, which it derives from the admitted source and the applicable derivation inputs, with the CRC-protected data ID in the frame (<<aou-seooc-e2e-source-compared-accepted,header source is compared with protected data ID>>); and, on an RPC response, the client compares the effective outer `commstatus` with the protected header status and accepts the response only where they are equal (xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-client-acceptance[E2E client accepts responses meeting all acceptance conditions]).
+The outer sink, message type, message ID, TTL, priority and token have no such comparison, and no E2E claim covers any other outer field, such as `traceparent`.
+Separately, on an RPC route the response CRC covers the E2E method header inside the frame, bytes [0,40) including its own copy of the type, result and status, together with the composition-protected inner bytes; the stored CRC at bytes [40,48) is excluded (xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-coverage[E2E response CRC covers the message type], xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-result[E2E response CRC covers the result] and xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-commstatus[E2E response CRC covers the commstatus]).
+The element's other metadata, admission, correlation and routing checks of the outer header remain in force; accepting this residual exempts no outer field from them.
+
+What a client accepts on an RPC route that selects the E2E wire, what it does with the Streamer's best-effort error response to an undispatchable request (which carries no end-to-end protection), and what then completes or ends its call, is stated in:
+
+* xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-rpc-echo[E2E RPC routes use the method header] through xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-counter-echoed[E2E responses echo the request counter], xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-incarnation-echoed[E2E responses echo the request incarnation] through xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-response-crc-covers-commstatus[E2E response CRC covers the response commstatus code], and xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-client-acceptance[E2E client accepts responses meeting all acceptance conditions] through xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-client-refuses-other[E2E client refuses responses failing any acceptance condition] in xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc[RPC method header echo and client checks].
+* xref:../../../../up-l2/streamer/loss-accounting-and-rpc-errors.adoc#req-up-streamer-rpc-error-response[Undispatchable RPC request answered best effort].
+* xref:../../../requirements/up-rust/up-l2/api/rpc-response-checks.adoc#req-ssr-rpc-check-at-arrival[Responses complete calls only after wire acceptance].
+* xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-cause[TTL end names cause] through xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-last-refusal[TTL end names last refusal].
+
+--
+
+*Violation:*
+
+* A response that a client refuses is *counted*.
+Which responses a client refuses, what a refused response does to its call, and what ends a call that receives no accepted response, is stated in xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-client-acceptance[E2E client accepts responses meeting all acceptance conditions], xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-client-refuses-other[E2E client refuses responses failing any acceptance condition], xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-client-refusal-named[E2E client names refusal causes without completing mismatches], xref:../../../requirements/up-rust/up-l2/api/rpc-response-checks.adoc#req-ssr-rpc-check-at-arrival[responses complete calls only after wire acceptance], xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-refused-counted[refused responses count once under their refusing cause], xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-cause[pending calls terminate when their TTL expires], xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-advisory[TTL call expiry prioritizes advisory refusal answer kinds] and xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-last-refusal[TTL expiry without advisories names the last refusal].
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-source-compared-accepted,[aou&#126;seooc-e2e-source-compared-accepted&#126;1]>>~
+
+[[aou-seooc-e2e-source-compared-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-source-compared-accepted~1",oft-title="On a route that selects the E2E wire, the integrator accepts that, of the message header, the source is compared with the protected data ID",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept that, of the message header, the source is compared with the protected data ID (xref:../../../requirements/up-rust/up-l1/wires/e2e/expected-data-id-and-setup.adoc#req-ssr-e2e-expected-id-derived[Element derives an expected data ID per frame] and xref:../../../requirements/up-rust/up-l1/wires/e2e/expected-data-id-and-setup.adoc#req-ssr-e2e-expected-id-given[element supplies each frame's expected data ID], "The expected data ID").
+--
+
+*Violation:*
+
+* An otherwise non-corrupt frame whose protected header data ID is declared for the route yet differs from the expected data ID derived from its admitted source is refused as an identity mismatch and *counted* (corruption takes precedence as `corrupt`, and a non-corrupt undeclared header data ID is refused earlier as `undeclared data ID`; xref:../../../requirements/up-rust/up-l1/wires/e2e/expected-data-id-and-setup.adoc#req-ssr-e2e-acceptance-identity-mismatch[identity mismatch refusal]); where two identities collide, the comparison passes, and the wrong source is *undetectable* by it. What a client then does with a refused response is stated under <<aou-seooc-e2e-unprotected-accepted,the CRC covers no outer header byte>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-no-authentication-accepted,[aou&#126;seooc-e2e-no-authentication-accepted&#126;1]>>~
+
+[[aou-seooc-e2e-no-authentication-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-no-authentication-accepted~1",oft-title="On a route that selects the E2E wire, the integrator accepts that the E2E wire's CRC is no authentication",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept that a CRC is no authentication, so a sender that can write a consistent header and consistent metadata is not detected by the E2E wire.
+--
+
+*Violation:*
+
+* A sender that can write a consistent header and consistent metadata passes the CRC and every comparison, and is *undetectable* by the wire. What a client does with a response that it does refuse is stated under <<aou-seooc-e2e-unprotected-accepted,the CRC covers no outer header byte>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-undetectable-faults-accepted,[aou&#126;seooc-e2e-undetectable-faults-accepted&#126;1]>>~
+
+[[aou-seooc-e2e-undetectable-faults-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-undetectable-faults-accepted~1",oft-title="On a route that selects the E2E wire, the integrator accepts faults that no end-to-end check can see",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept faults that no end-to-end check can see, such as a sender that puts wrong data under a correct check.
+--
+
+*Violation:*
+
+* Take a frame that is otherwise admissible — fresh, within its TTL, correctly addressed and in sequence — whose sender put a semantically wrong but structurally valid value under a correct check. The E2E checks find nothing to refuse in that value, so the semantic error is *undetectable* by the wire and by the element. The same frame can still be refused for an independent reason, such as staleness or expiry; what this residual says is only that the wrong value itself is invisible to the E2E checks. A publication can carry it as easily as a response.
+* Evidence for this item is therefore the integrator's own record that it accepted the residual for the route; a wire refusal count is no evidence either way, and a count of zero shows nothing about this fault.
+
+[horizontal]
+ASIL:: B
+
+[[sec-aou-e2e-residual-outcomes]]
+*Outcomes shared by the stated residuals.*
+A stated residual is, by definition, a case that the wire's checks do not detect, or detect only with a stated probability. What the wire does still refuse and count around those cases is the same for every residual item below, so it is stated once here; each residual item's *Violation* text says only what is specific to it.
+
+Each frame that the wire refuses is *counted* once, and named, as the E2E refusal-counting requirements below state (E2E wire refusal naming and non-allocation requirements below; E2E older-incarnation refusal requirements below), and, on stateful non-response routes (a topic's or a notification's receive route and an RPC server's request route), lost frames, gaps, restarts and resyncs are *counted* per declared sender in the wire's storage (E2E diagnostic-figure requirements below). An RPC client has no receiving slot and keeps no such per-sender history: a response that it refuses is counted under its refusal name, separately from the correlation of responses to calls.
+
+* E2E refusal-counting requirements:
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-refusal-counted[End-to-end refusals are named]
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-once[Element counts E2E refusals once without heap]
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-at-most-once[E2E wire refusals count at most once]
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-heap-free[E2E wire refusal counting uses no heap memory]
+* E2E wire refusal naming and non-allocation requirements:
+** xref:../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-refusal-named[Each E2E refusal names what failed]
+** xref:../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-refusal-without-heap[Refusal naming uses no heap]
+** xref:../../../../up-l1/wires/e2e/frame-checks-and-refusals.adoc#req-wire-e2e-refusal-without-panic[Refusal naming never terminates abnormally]
+* E2E older-incarnation refusal requirements:
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/native-protection-and-sets.adoc#req-ssr-e2e-older-incarnation-refused[Strict older-incarnation check refuses requests behind newest adoption]
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/native-protection-and-sets.adoc#req-ssr-e2e-older-incarnation-classed-retired[Strict older-incarnation refusal classes retired requests as retired]
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/native-protection-and-sets.adoc#req-ssr-e2e-older-incarnation-classed-older[Strict older-incarnation refusal classes non-retired requests as older]
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/native-protection-and-sets.adoc#req-ssr-e2e-older-incarnation-not-other-routes[Strict older-incarnation refusal applies on no other route]
+** xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-retired-stale[Retired frames are stale on non-strict routes]
+** xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-other-incarnation-stale[Unrecognized-incarnation frames are stale unless completing a run]
+* E2E diagnostic-figure requirements:
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/diagnostic-figures.adoc#req-ssr-e2e-figures[E2E wire figures span encode through decode]
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/diagnostic-figures.adoc#req-ssr-e2e-figures-gaps[E2E wire tracks gap figures per declared sender]
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/diagnostic-figures.adoc#req-ssr-e2e-figures-restarts[E2E wire tracks restart figures per declared sender]
+** xref:../../../requirements/up-rust/up-l1/wires/e2e/diagnostic-figures.adoc#req-ssr-e2e-figures-resyncs[E2E wire tracks resync figures per declared sender]
+* A request that the E2E wire refuses is *counted* once at the server, under the refusal's name: corrupt, undeclared data ID, identity mismatch or its kind; which answer it gets, and which request gets none, is stated in xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-answers[server answers E2E-refused requests except corrupt or mismatch], xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-at-most-one-answer[server sends at most one answer per refusal], xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-no-answer-corrupt-or-mismatch[server leaves corrupt and mismatch requests unanswered], xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-undeclared-invalid-argument[server answers non-corrupt undeclared data IDs with InvalidArgument], xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-refusal-answer[server answers other E2E refusals with wire answers] and xref:../../../requirements/up-rust/up-l2/api/rpc-server-refusals-and-sets.adoc#req-ssr-peer-rpc-undeclared-data-id-answered[non-corrupt undeclared data ID requests answer InvalidArgument].
+* An undetected corruption of a frame's header is *undetectable* by the wire.
+The refusals that follow it are *counted* (xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-resync[deployment data declares whether sender starts increase], xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-rule-subject-to-older-refusal[run rule yields to strict older-incarnation refusal], xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-rule-without-older-refusal[run rule applies alone without strict refusal]; xref:../../../requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-once[element counts E2E refusals once without heap], xref:../../../requirements/up-rust/up-l1/wires/e2e/refusals-and-unprotected.adoc#req-ssr-e2e-e2e-counter-at-most-once[E2E wire refusals count at most once]).
+* An adopted late run is *counted* as a resync (xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-adopted-resync-counted[run completion counts a resync]).
+
+[.rule-id]
+~<<aou-seooc-e2e-residuals-accepted,[aou&#126;seooc-e2e-residuals-accepted&#126;1]>>~
+
+[[aou-seooc-e2e-residuals-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-residuals-accepted~1",oft-title="On a route that selects the E2E wire, the integrator accepts the wire's stated residuals",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept the residuals of equal incarnations across a restart, undetected header corruption, replay of displaced frames and unprotected TTL and message ID, under the conditions below.
+
+The residuals are:
+
+* two equal incarnations across a restart. An incarnation is the sender's 48-bit start value followed by 32 bits of initialization entropy, so two incarnations can be equal only where the start values are equal; given equal start values, and only under the stated entropy contract (xref:../../../requirements/up-rust/basics/platform/init-services-and-entropy.adoc#req-ssr-platform-entropy[initialization entropy comes from a declared source], xref:../../../requirements/up-rust/basics/platform/init-services-and-entropy.adoc#req-ssr-platform-entropy-contract-stated[initialization entropy uses source with stated contract], xref:../../../requirements/up-rust/basics/platform/init-services-and-entropy.adoc#req-ssr-platform-entropy-os-collision-stated[OS entropy contract states restart collision probability], xref:../../../requirements/up-rust/basics/platform/init-services-and-entropy.adoc#req-ssr-platform-entropy-persistent-storage-stated[persistent entropy contract states storage across restarts], xref:../../../requirements/up-rust/basics/platform/init-services-and-entropy.adoc#req-ssr-platform-entropy-persistent-advance-stated[persistent entropy contract states advancement across restarts], xref:../../../requirements/up-rust/basics/platform/init-services-and-entropy.adoc#req-ssr-platform-non-repetition[non-repetition across starts rests on checked persistence] and xref:../../../requirements/up-rust/basics/platform/init-services-and-entropy.adoc#req-ssr-platform-non-repetition-not-entropy[non-repetition never rests on a random seed alone]), the chance that a start's 32 bits of entropy repeat an earlier start's is what the source's stated contract supports.
+The 32-bit width alone bounds nothing, because a biased or correlated source can repeat more often. Only as an illustration under independent, uniformly distributed draws: the chance that one start repeats one particular earlier start with the same start value is 2^-32^, and the chance that it repeats any of n such earlier starts is at most n × 2^-32^.
+A sender whose starts are strictly increasing never has equal start values, and an RPC server's responses echo their requests' incarnations and read neither start value nor entropy;
+* one undetected corruption of a frame's header, at the CRC's undetected-error rate, with what follows it (xref:../../../../up-l1/wires/e2e/replay-window.adoc#sec-scope-aou-wire-e2e-window-judgement[E2E sequence-window judgement]; E2E resynchronization and run-rule requirements below);
+** E2E resynchronization and run-rule requirements:
+*** xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-resync[Deployment data declares whether sender starts increase]
+*** xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-rule-subject-to-older-refusal[Run rule yields to strict older-incarnation refusal]
+*** xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-rule-without-older-refusal[Run rule applies alone without strict refusal]
+* a replayed run of a displaced incarnation's old frames, after two faults: the old frames are stored and replayed in their original order (first fault), and the replay reaches the receiver while that incarnation is neither the reference nor retired, for example after the receiver lost its newer reference (second fault); the run rule listed above then adopts the replayed run once it is long enough, but only where its frames are eligible for that rule. Where the strict older-incarnation refusal applies, a request of an incarnation older than the newest adopted is refused and extends no run (xref:../../../requirements/up-rust/up-l1/wires/e2e/native-protection-and-sets.adoc#req-ssr-e2e-older-no-run-extended[strict older-incarnation refusal extends no resynchronization run]); the late-run and lockout cases are stated in <<aou-seooc-e2e-residual-late-run-accepted,integrator accepts the late-run resync residual>> and <<aou-seooc-e2e-residual-strict-lockout-accepted,integrator accepts the false-declaration lockout residual>>;
+* the TTL and the message ID outside the CRC, so the TTL's bound on a late run needs the two wall clocks to agree within the TTL (<<timing-watchdogs-and-monitors.adoc#aou-seooc-wall-clock-synchronized,wall clock stays synchronized with every peer>>).
+--
+
+*Violation:*
+
+* Two equal incarnations, an undetected header corruption and a replayed run of old frames are each *undetectable* by the wire as such; an adopted replayed run is *counted* as a resync, and the refusals and counts around it are as stated under <<sec-aou-e2e-residual-outcomes,outcomes shared by the stated residuals>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-residuals-rpc-accepted,[aou&#126;seooc-e2e-residuals-rpc-accepted&#126;1]>>~
+
+[[aou-seooc-e2e-residuals-rpc-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-residuals-rpc-accepted~1",oft-title="On an RPC route that selects the E2E wire, the integrator accepts the RPC-route residuals",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for an RPC route, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept the residuals of all response copies being refused, a request arriving more than 63 counters late and multiple duplication of a request.
+
+The residuals are:
+
+* an RPC call whose every response copy is refused (xref:../../../requirements/up-rust/up-l2/api/rpc-response-checks.adoc#req-ssr-rpc-check-at-arrival[responses complete calls only after wire acceptance]; xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-cause[pending calls terminate when their TTL expires], xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-advisory[TTL call expiry prioritizes advisory refusal answer kinds] and xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-last-refusal[TTL expiry without advisories names the last refusal]);
+* a request more than 63 counters late (xref:../../../../up-l1/wires/e2e/replay-window.adoc#sec-scope-aou-wire-e2e-window-judgement[E2E sequence-window judgement]; xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-final-advisory-class[E2E wire classes undeliverable tag refusals as final] and xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-advisory-class-otherwise[E2E wire classes non-final refusals as advisory]; xref:../../../requirements/up-rust/up-l2/api/rpc-server-requests.adoc#req-ssr-rpc-refusal-answer-checked[refusal answers undergo normal response checks before acting]);
+* a request duplicated more than once, whose extra answers can overflow the client's response queue (queue-overflow and Class 2 permit-policy requirements below; xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-queue-headroom[E2E client response queues keep one extra slot]; xref:../../../requirements/up-rust/up-l2/api/rpc-response-checks.adoc#req-ssr-rpc-tie-first[admitted responses tie first without recording early refusals]; xref:../../../requirements/up-rust/up-l2/api/rpc-response-checks.adoc#req-ssr-rpc-check-at-arrival[responses complete calls only after wire acceptance]).
+** Queue-overflow and Class 2 permit-policy requirements: every requirement in xref:../../../requirements/up-rust/up-l1/runtime/qos-timing-and-overflow.adoc#sec-scope-e2e-residuals-rpc-accepted[queue-overflow and Class 2 permit handling].
+--
+
+*Violation:*
+
+* A call that is still pending because every response copy is refused, with no earlier terminal event, ends with expiry at its TTL (xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-cause[pending calls terminate when their TTL expires]); the ending names the last admitted, wire-accepted advisory refusal answer kind of the current tenure where there is one, otherwise the latest qualifying tied refusal of the current tenure where one occurred, and otherwise it is a bare expiry naming no cause — a copy refused before or by the tie is no qualifying tied refusal and records nothing (xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-advisory[TTL call expiry prioritizes advisory refusal answer kinds], xref:../../../requirements/up-rust/up-l2/api/rpc-response-admission-and-outcomes.adoc#req-ssr-rpc-ttl-end-names-last-refusal[TTL expiry without advisories names the last refusal]); a request more than 63 counters late, or an extra copy of a duplicated request, is refused and *counted*, and the refusals and counts around it are as stated under <<sec-aou-e2e-residual-outcomes,outcomes shared by the stated residuals>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-residual-streamer-restart-accepted,[aou&#126;seooc-e2e-residual-streamer-restart-accepted&#126;2]>>~
+
+[[aou-seooc-e2e-residual-streamer-restart-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-residual-streamer-restart-accepted~2",oft-title="On an RPC route behind a Streamer that selects the E2E wire, the integrator accepts the false-final-answer across server restart residual",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for an RPC route behind a Streamer, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept the residual of a false final answer across a server restart, which takes three faults at once.
+
+The three faults, in order: (1) a server instance delivers a request to its application, but its response does not reach the client; (2) that server restarts while the call is still open, so the new instance's wire history no longer holds the request's tag; (3) a further copy of the same request reaches the new instance through the Streamer and is refused in one of the final cases of xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-final-advisory-class[E2E wire classes undeliverable tag refusals as final].
+Assume that the new instance's final answer reaches the client while the call is still open and passes every normal check: call correlation, response admission and E2E verification (xref:../../../requirements/up-rust/up-l2/api/rpc-server-requests.adoc#req-ssr-rpc-refusal-answer-checked[refusal answers undergo normal response checks before acting]). Assume also that acceptance of that response commits as the first qualifying terminal event for the still-pending call tenure at or before its deadline `D` (`+t <= D+`).
+The client then completes the call on that final answer (xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-final-completes[client completes RPC calls upon final refusal answers]), although the earlier instance did deliver the request: the final class is proven only for the instance that gives it, whose wire history no longer holds the earlier delivery.
+--
+
+*Violation:*
+
+* A false final answer that passes every normal check and wins the timely terminal decision completes the call, and is *undetectable* by the client and its wire; the refusals and counts around it are as stated under <<sec-aou-e2e-residual-outcomes,outcomes shared by the stated residuals>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-residual-late-run-accepted,[aou&#126;seooc-e2e-residual-late-run-accepted&#126;2]>>~
+
+[[aou-seooc-e2e-residual-late-run-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-residual-late-run-accepted~2",oft-title="On an E2E route without the strict older-incarnation refusal, the integrator accepts the late-run resync residual",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route without the strict older-incarnation refusal, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept the residual of a late run of requests arriving at an RPC server's request route on which the server has an established reference for the client, from a client incarnation that is eligible for the run rule — not the reference's incarnation, not retired, and not one that the immediate-restart branch delivers at once, which for a sender declared increasing excludes an incarnation newer than `newest_adopted` (xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-other-incarnation-stale[unrecognized-incarnation frames are stale unless completing a run]) — where the run is uninterrupted by a frame of another candidate incarnation, a reset or a replacement, and consists of a seed request that starts the run at zero followed by `+resync_frames+` requests each carrying a counter strictly greater than the run's previous highest, each request passing its TTL check (xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-started[other-incarnation frames start a new run], xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-started-at-zero[a new run starts at zero], xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-extended[greater-counter frames extend the run by one]); duplicate or decreasing counters inside the run are extra stale refusals that do not extend it. Of that run, the request that completes the run is delivered and adopted, the reference moves to it, and one resync is counted, while the run's earlier requests are refused as stale and answered as final or advisory (xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-adopted[run-completing frame is adopted], xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-adopted-delivered[run-completing frame is delivered], xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-adopted-reference-moved[run completion moves the reference to the frame], xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-adopted-resync-counted[run completion counts a resync], xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-adopted-one-resync[run completion counts at most one resync], xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-adopted-newest-kept[run completion keeps the newest adopted incarnation] and xref:../../../../up-l1/wires/e2e/incarnations-and-resync.adoc#req-wire-e2e-run-adopted-retired-kept[run completion keeps the retired incarnation]; xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-final-advisory-class[E2E wire classes undeliverable tag refusals as final] and xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-advisory-class-otherwise[E2E wire classes non-final refusals as advisory]).
+--
+
+*Violation:*
+
+* The request that completes a late run is delivered as new and the run is *counted* as a resync; the wire cannot tell it from a genuine resynchronization, so the lateness is *undetectable*; the refusals and counts around it are as stated under <<sec-aou-e2e-residual-outcomes,outcomes shared by the stated residuals>>.
+
+[horizontal]
+ASIL:: B
+
+NOTE: *Scope of the late-run residual.* This item is the request-specific case: a valid request carries a positive TTL (a request whose TTL is 0 is invalid, not unexpiring; xref:../../../requirements/up-rust/up-l1/route-observation/servicing-period-and-ttl-admission.adoc#req-ssr-qos-ttl[expired frames are not delivered]), every candidate frame of a run, request or not, passes the TTL check that applies to it, and only refused requests are answered. On a topic's or a notification's receive route, the same run rule judges publications, with no answers; that general case is the replayed run accepted under <<aou-seooc-e2e-residuals-accepted,the wire's stated residuals>>. An RPC client keeps no receiving slot and no run, so neither case arises at a response client. For example, at `+resync_frames+ = 2`, with an established reference, an eligible incarnation that is neither retired nor subject to immediate restart, an empty run slot and no intervening reset or replacement, three late requests `c = 7, 8, 9` give: `7` and `8` refused as stale and answered, `9` delivered and adopted, the reference moved to `9`, and one resync counted. By contrast, `c = 7, 7, 8` reach only count 1: the second `7` is a duplicate, refused as stale without extending the run, so no request is adopted yet.
+
+[.rule-id]
+~<<aou-seooc-e2e-residual-strict-lockout-accepted,[aou&#126;seooc-e2e-residual-strict-lockout-accepted&#126;1]>>~
+
+[[aou-seooc-e2e-residual-strict-lockout-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-residual-strict-lockout-accepted~1",oft-title="On an E2E route with the strict older-incarnation refusal, the integrator accepts the false-declaration lockout residual",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route with the strict older-incarnation refusal, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept the residual of a client locked out by a false declaration of increasing starts (xref:../../../requirements/up-rust/up-l1/wires/e2e/native-protection-and-sets.adoc#req-ssr-e2e-older-incarnation-refused[strict older-incarnation check refuses requests behind newest adoption]; xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-answers[server answers E2E-refused requests except corrupt or mismatch], xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-at-most-one-answer[server sends at most one answer per refusal], xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-no-answer-corrupt-or-mismatch[server leaves corrupt and mismatch requests unanswered], xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-undeclared-invalid-argument[server answers non-corrupt undeclared data IDs with InvalidArgument] and xref:../../../requirements/up-rust/up-l1/wires/e2e/server-refusal-answers.adoc#req-ssr-e2e-server-refusal-answer[server answers other E2E refusals with wire answers]).
+--
+
+*Violation:*
+
+* Each request of the locked-out client is refused, *counted* and answered as its refusal class requires, and the lockout persists because those requests start no resynchronization run; the refusals and counts around it are as stated under <<sec-aou-e2e-residual-outcomes,outcomes shared by the stated residuals>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-residual-multi-server-accepted,[aou&#126;seooc-e2e-residual-multi-server-accepted&#126;1]>>~
+
+[[aou-seooc-e2e-residual-multi-server-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-residual-multi-server-accepted~1",oft-title="On an E2E route where a client declares several servers for one method, the integrator accepts the misaddressed-copy answer residual",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route and a client declares several servers for one method, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept the residual of an answer from another declared server to a misaddressed copy (xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-client-acceptance[E2E client accepts responses meeting all acceptance conditions] and xref:../../../requirements/up-rust/up-l1/wires/e2e/rpc-method-headers.adoc#req-ssr-e2e-client-refuses-other[E2E client refuses responses failing any acceptance condition]).
+--
+
+*Violation:*
+
+* An answer from another declared server to a misaddressed copy meets every acceptance condition and is *undetectable* by the client's wire; the refusals and counts around it are as stated under <<sec-aou-e2e-residual-outcomes,outcomes shared by the stated residuals>>.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-residual-native-padding-accepted,[aou&#126;seooc-e2e-residual-native-padding-accepted&#126;1]>>~
+
+[[aou-seooc-e2e-residual-native-padding-accepted]]
+[.specitem,oft-sid="aou~seooc-e2e-residual-native-padding-accepted~1",oft-title="On an E2E route that selects the native protection composition, the integrator accepts the CRC-excluded padding and alignment-gap residual",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+Where the E2E wire is selected for a route that selects the native protection composition, whether or not the integrator adds a mechanism of its own on that route, the integrator *SHALL* accept the residual of a change confined to the bytes that its CRC excludes (the value's padding and the alignment gap), which changes no value and no verdict and is outside its promise of detection (xref:../../../requirements/up-rust/up-l1/wires/e2e/arrival-history.adoc#req-ssr-e2e-corruption-detected[E2E receiver detects inter-hop protected-frame byte corruption]).
+--
+
+*Violation:*
+
+* A change confined to the bytes with no detection promise (the value's padding and the inner alignment gap—not the stored CRC check octets, whose modification is detected as `corrupt` under xref:../../../requirements/up-rust/up-l1/wires/e2e/arrival-history.adoc#req-ssr-e2e-corruption-detected[E2E receiver detects inter-hop protected-frame byte corruption], e.g. NV10 versus WV03 at octet 47) changes no value and no verdict, so nothing reports it; the refusals and counts around it are as stated under <<sec-aou-e2e-residual-outcomes,outcomes shared by the stated residuals>>.
+
+[horizontal]
+ASIL:: B
+
+=== Persistent ASIL RPC client counters
+
+Persistence alone does not make starts strictly increasing: a counter that is stored durably but advanced once per boot gives two sender constructions in one boot the same start. A client counter guarantees that every new start exceeds every earlier one only where the integrator advances it at every sender construction and makes the new value durable before that construction uses it. In the Report, Enforce and Locked states, an ASIL RPC client takes none of its starts from the wall clock.
+
+[.rule-id]
+~<<aou-seooc-e2e-client-counter,[aou&#126;seooc-e2e-client-counter&#126;1]>>~
+
+[[aou-seooc-e2e-client-counter]]
+[.specitem,oft-sid="aou~seooc-e2e-client-counter~1",oft-title="In strict states, the integrator declares the clients of each ASIL RPC E2E route increasing",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+In the Report, Enforce and Locked states, the integrator *SHALL* declare the clients of each ASIL RPC route that selects the E2E wire increasing.
+What setup refuses on a route that selects the E2E wire, in each strict state, is stated in:
+
+* xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-deadline[E2E event-only detector route refused at setup] through xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-detector-no-deadline-names-endpoint[E2E deadline-less detector refusal names each offending endpoint].
+* xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-deadline-and-event-only[Deadline with event-only declaration always refused] through xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-deadline-event-only-setting-named[Deadline and event-only refusal names the setting] and xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-refused[Enforce state refuses unbounded E2E RPC response route] through xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc#req-ssr-qos-e2e-client-finding-names-endpoint[E2E RPC response finding names each offending endpoint] in xref:../../../requirements/up-rust/up-l1/runtime/synchronous-traffic-and-qos-declarations.adoc[Synchronous traffic and route QoS declarations].
+* xref:../strict-mode/enforce-capability-and-selections.adoc#req-ssr-strict-rule-e2e-rpc-clients[Enforce refuses E2E ASIL RPC without monotonic clients].
+* xref:../strict-mode/enforce-authority-and-report-state.adoc#req-ssr-strict-rules-report-state[Report state reports all rule findings] through xref:../strict-mode/enforce-authority-and-report-state.adoc#req-ssr-strict-rules-report-no-refusal[Report state refuses nothing for rule findings].
+
+--
+
+*Violation:*
+
+An ASIL RPC route that selects the E2E wire and whose clients are not declared increasing from a counter is *refused at setup* in the Enforce and Locked states, and reported as a finding in the Report state (xref:../strict-mode/enforce-capability-and-selections.adoc#req-ssr-strict-rule-e2e-rpc-clients[Enforce refuses E2E ASIL RPC without monotonic clients]; xref:../strict-mode/enforce-authority-and-report-state.adoc#req-ssr-strict-rules-report-state[Report state reports all rule findings] and xref:../strict-mode/enforce-authority-and-report-state.adoc#req-ssr-strict-rules-report-no-refusal[Report state refuses nothing for rule findings]). The non-refusing `Report` finding is a supplementary setup observation. In `Off` this strict-policy aspect is *undetectable* by the inactive strict check (xref:../strict-mode/states.adoc#req-ssr-strict-off-no-check[Off runs no strict checks]).
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-client-counter-source-declared,[aou&#126;seooc-e2e-client-counter-source-declared&#126;1]>>~
+
+[[aou-seooc-e2e-client-counter-source-declared]]
+[.specitem,oft-sid="aou~seooc-e2e-client-counter-source-declared~1",oft-title="In strict states, the integrator declares the clients of each ASIL RPC E2E route increasing from a counter",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+In the Report, Enforce and Locked states, the integrator *SHALL* declare the clients of each ASIL RPC route that selects the E2E wire as increasing from a counter (the counter that <<aou-seooc-e2e-client-counter-persistent,ASIL RPC E2E client starts use persistent counter>> has the integrator keep across restarts and boots).
+--
+
+*Violation:*
+
+See <<aou-seooc-e2e-client-counter,client counter declaration>> under "Violation" for Enforce/Locked setup refusal and Report-state findings. The non-refusing `Report` finding is a supplementary setup observation. In `Off` this strict-policy aspect is *undetectable* by the inactive strict check (xref:../strict-mode/states.adoc#req-ssr-strict-off-no-check[Off runs no strict checks]).
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-client-counter-persistent,[aou&#126;seooc-e2e-client-counter-persistent&#126;1]>>~
+
+[[aou-seooc-e2e-client-counter-persistent]]
+[.specitem,oft-sid="aou~seooc-e2e-client-counter-persistent~1",oft-title="In strict states, the integrator sources ASIL RPC E2E client starts from a counter kept across restarts and boots",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+In the Report, Enforce and Locked states, for each ASIL RPC route that selects the E2E wire, the integrator *SHALL* source the clients' increasing start values from a counter kept across restarts and boots.
+--
+
+*Violation:*
+
+* Whether the declared counter actually persists across reset or restart is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-client-counter-no-wall-clock,[aou&#126;seooc-e2e-client-counter-no-wall-clock&#126;1]>>~
+
+[[aou-seooc-e2e-client-counter-no-wall-clock]]
+[.specitem,oft-sid="aou~seooc-e2e-client-counter-no-wall-clock~1",oft-title="In strict states, the integrator does not source ASIL RPC E2E client starts from the wall clock",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+In the Report, Enforce and Locked states, for each ASIL RPC route that selects the E2E wire, the integrator *SHALL NOT* source the clients' start values from the wall clock.
+--
+
+*Violation:*
+
+* Whether a declared increasing start is actually derived from a wall clock is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+[.rule-id]
+~<<aou-seooc-e2e-client-counter-durable,[aou&#126;seooc-e2e-client-counter-durable&#126;1]>>~
+
+[[aou-seooc-e2e-client-counter-durable]]
+[.specitem,oft-sid="aou~seooc-e2e-client-counter-durable~1",oft-title="In the Report, Enforce and Locked states, the counter of an E2E RPC route's clients is made durable before use",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+The counter in this item is the counter from which <<aou-seooc-e2e-client-counter-source-declared,ASIL RPC E2E clients increase from a counter>> has the integrator declare the clients of an ASIL RPC route that selects the E2E wire increasing.
+In the Report, Enforce and Locked states, the integrator *SHALL* make that counter durable before use.
+--
+
+*Violation:*
+
+* A counter that is not made durable before use is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+Only a counter that is durable before use gives every start of a client a greater value than every earlier one.
+
+[.rule-id]
+~<<aou-seooc-e2e-client-counter-per-sender,[aou&#126;seooc-e2e-client-counter-per-sender&#126;2]>>~
+
+[[aou-seooc-e2e-client-counter-per-sender]]
+[.specitem,oft-sid="aou~seooc-e2e-client-counter-per-sender~2",oft-title="In the Report, Enforce and Locked states, the persistent counter of an E2E RPC route's clients is advanced at every sender construction, never only per boot",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+The counter in this item is the counter from which <<aou-seooc-e2e-client-counter-source-declared,ASIL RPC E2E clients increase from a counter>> has the integrator declare the clients of an ASIL RPC route that selects the E2E wire increasing.
+In the Report, Enforce and Locked states, the integrator *SHALL* advance the sender's persistent counter at every sender construction, never only once per boot (making the advanced value durable before use is governed separately by <<aou-seooc-e2e-client-counter-durable,the counter is made durable before use>>).
+--
+
+*Violation:*
+
+* A counter kept per boot, or a persistent counter that fails to advance on a subsequent sender construction within the same boot, is *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+A counter kept per boot can repeat within a single boot: two sender constructions in the same boot read the same value, even where the counter is persistent and advanced once per boot, so the second construction's start is not greater than the first's.
+Advancing it at every sender construction—together with pre-use durability governed separately by <<aou-seooc-e2e-client-counter-durable,the counter is made durable before use>>—gives every construction a start greater than every earlier one, across restarts, boots and constructions alike.
+
+[.rule-id]
+~<<aou-seooc-e2e-client-ecu-replaced,[aou&#126;seooc-e2e-client-ecu-replaced&#126;1]>>~
+
+[[aou-seooc-e2e-client-ecu-replaced]]
+[.specitem,oft-sid="aou~seooc-e2e-client-ecu-replaced~1",oft-title="In the Report, Enforce and Locked states, after a client ECU of an E2E RPC route is replaced, that client's servers are restarted",oft-needs="uman",oft-tags="SafetyManual,SafetyGateUpRust"]
+--
+In the Report, Enforce and Locked states, after replacing a client ECU of an ASIL RPC route that selects the E2E wire, the integrator *SHALL* restart that client's servers.
+--
+
+*Violation:*
+
+* Servers not restarted after a client ECU is replaced are *undetectable* by the element.
+
+[horizontal]
+ASIL:: B
+
+*Rationale.*
+Replacing a client ECU does not by itself create a new sender. Where the replacement keeps the declared sender identity, its data ID on the route, each new start still has to exceed every earlier start of that sender, including the starts made before the replacement, as <<e2e-senders-and-declarations.adoc#aou-seooc-e2e-starts-increasing,strictly increasing starts>> requires; so the durable high-water mark is carried forward to the replacement, or a counter above it is established, before first use, and from then on it is advanced and made durable at each construction. Without that, reusing the old identity with an increasing declaration is unsupported and cannot meet the strict client condition. The frame counter, which starts at zero in each new incarnation, is a separate matter.
+A genuinely distinct sender, declared and admitted with its own data ID, has its own start history and needs its own checked peer setup; reusing the same data ID does not make a replacement distinct.
+The server restart is still required after a replacement in either case. It clears the servers' receiver history for that client, so no record of the old ECU's frames remains; it changes no earlier start value and supplies no exception to the every-earlier-start rule.
+
+NOTE: *Worked example: replacing a client ECU.* The old ECU's durable client counter stands at 1,000 when the ECU fails. The replacement keeps the client's data ID. Before its first construction, the integrator's service procedure writes the high-water mark 1,000 into the replacement's durable store; the first construction advances it to 1,001 and makes 1,001 durable before using it as the start value, and the servers are restarted. A replacement that instead started from 0 under the same data ID with an increasing declaration would violate <<aou-seooc-e2e-client-counter-persistent,counter kept across restarts and boots>> and the every-earlier-start rule, whatever the server restart cleared.

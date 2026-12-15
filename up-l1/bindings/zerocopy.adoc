@@ -1,0 +1,1125 @@
+= Zero-Copy bindings
+:toc: preamble
+
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+A Zero-Copy binding lets a reader view shared memory that a writer populated directly, without copying payload bytes across the binding boundary.
+Whatever wire a route uses, the binding keeps every held transmit slot exclusive and disjoint from all other held slots and held frames, keeps every held slot and every held received frame live, mapped, contiguous, fixed-address, and route-aligned (with each receive handle having one owner while separate receive leases can share one immutable read-only backing slot, per xref:../../basics/ownership.adoc#req-sdk-owned-frame-one-owner[frame storage ownership]), ends a slot or frame—if it ends—through at most one defined transition, gives zero-byte payloads non-null aligned addresses, and refuses slot granting in route preparation rather than presenting copied storage as granted.
+In compositions that invoke transmit-slot sizing, each Zero-Copy binding declares whether its transmit slots are shortenable or fixed-size, keeping physical payload extent changes distinct from logical `setPayloadLength(n)` calls and keeping each extent the same size or smaller at every step while held.
+
+Part of xref:README.adoc[uP-L1 bindings].
+Zero-Copy classification is defined in the xref:../../basics/resources/modes-and-lifetimes.adoc#req-sdk-shared-vocabulary[shared transport vocabulary], frame ownership is governed by xref:../../basics/ownership.adoc#req-sdk-owned-frame-one-owner[frame storage ownership], and initialized-byte obligations before consuming operations live in xref:common.adoc[Common binding contract].
+
+[[sec-zc-held-storage]]
+== Storage while a slot or frame is held
+
+[[sec-zc-held-storage-rationale]]
+While a transmit slot is held, the binding guarantees exclusive, disjoint, and stable writable storage so that the Language Library can build an in-place writer on it.
+While a received frame is held, each receive lease handle has a single owner, while separate receive leases can view the same immutable read-only backing slot so long as neither the binding nor its middleware writes it in this process (for example, two subscribers holding separate leases over one published shared-memory slot, both disjoint from every held transmit slot).
+Because caller code cannot verify those invariants at runtime, the Language Library accepts them only across an explicitly documented low-level interface whose properties are argued at source level and established before runtime transition—never by growing or moving storage in runtime mode (xref:../../basics/resources/modes-and-lifetimes.adoc#req-sdk-mode-no-setup-at-runtime[no runtime setup declarations]) and never by relying on a lease holder's cleanup handler running.
+If a holder leaks a transmit slot or received frame without performing its applicable terminal transition (neither `send` nor unsent `release()` for a transmit slot, no explicit `release()` for a retained push frame or pulled frame, or a borrowed push callback that never returns), that slot or frame stays charged to its route for the life of the process and its storage is never handed out again.
+
+.Held storage invariants by subject
+[cols="2,4,4",options="header"]
+|===
+| Subject | Storage invariant topic while held | Rules
+| Held transmit slot | Disjoint from every other held slot and every held frame in this process; live, mapped, at one fixed address, writable through current physical payload extent (at least `requested_bytes` at grant, and at least any route-declared minimum slot extent, within `max_slot_bytes`), contiguous and route-aligned | <<req-binding-lending-lent-storage,disjoint from slots>>, <<req-binding-lending-loan-apart-from-frames,disjoint from frames>>, <<req-binding-lending-loan-live,stays live>>, <<req-binding-lending-loan-mapped,stays mapped>>, <<req-binding-lending-loan-one-address,fixed address>>, <<req-binding-lending-loan-size-alignment,writable size>>, <<req-binding-lending-loan-contiguous,contiguous>>, <<req-binding-lending-loan-aligned,route-aligned>>
+| Slot exclusivity | Handed out through that slot alone, with no second caller read path or write path in this process | <<req-binding-lending-loan-single-access,single access path>>, <<req-binding-lending-loan-no-second-safe-read,no second read>>, <<req-binding-lending-loan-no-second-safe-write,no second write>>
+| Fresh transmit slot | Binding is permitted to grant fresh storage uninitialized; Language Library never reads it as a typed value or forms a value reference before initialization | <<req-binding-lending-fresh-loan-uninitialized,fresh slot uninitialized permission>>, <<req-binding-lending-fresh-loan-not-read,no typed read>>, <<req-binding-lending-fresh-loan-no-value-ref,no value reference>>
+| Held received frame | Live, mapped, at one fixed address, readable for full length, contiguous and route-aligned; written by neither the binding nor its middleware in this process | <<req-binding-lending-frame-live,stays live>>, <<req-binding-lending-frame-mapped,stays mapped>>, <<req-binding-lending-frame-one-address,fixed address>>, <<req-binding-lending-frame-readable,full-length readable>>, <<req-binding-lending-frame-contiguous,contiguous>>, <<req-binding-lending-frame-aligned,route-aligned>>, <<req-binding-lending-frame-unwritten,binding unwritten>>, <<req-binding-lending-frame-unwritten-by-middleware,middleware unwritten>>
+|===
+
+[.rule-id]
+~<<def-p1-deferred-return,[def&#126;p1-deferred-return&#126;1]>>~
+
+[[def-p1-deferred-return]]
+[.specitem,oft-sid="def~p1-deferred-return~1",oft-title="Deferred return and non-waiting release",oft-tags="Binding"]
+--
+A _deferred return_ is the return of a frame to the middleware that a release of the frame's lease leaves to the binding as pending cleanup, and that the binding completes later, outside the releasing call.
+Until it completes, that pending cleanup stays charged to the frame's route (xref:../../basics/resources/heap-allocators-and-cleanup.adoc#req-sdk-heap-pending-cleanup-charged-binding[pending cleanup stays charged to its route]).
+
+A _non-waiting release_ (one of xref:../../basics/resources/resource-guarantees.adoc#req-sdk-guarantee-four-kinds[the four stronger resource guarantees]) is a release of a frame's lease that returns to its caller without waiting for the frame's return; where that return cannot complete within the releasing call, it is a deferred return.
+--
+
+[.rule-id]
+~<<req-binding-lending-lent-storage,[req&#126;binding-lending-lent-storage&#126;2]>>~
+
+[[req-binding-lending-lent-storage]]
+[.specitem,oft-sid="req~binding-lending-lent-storage~2",oft-title="A held transmit slot is kept apart from every other held slot of this process",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage apart from every other held slot of this process.
+
+In this item and each item that imports it, a transmit slot is [[term-held]]_held_ from the moment the binding grants it until its applicable terminal transition completes—consumption by `send` (without calling `release()`) or give-back of an unsent slot via `release()`—and a received frame is _held_ from the moment the binding hands it to the Language Library until its subsequent physical return to the middleware completes (after its applicable lease-ending transition: callback return from `FrameSink.onFrame` for a borrowed push frame without any sink `release()` call, or explicit `release()` for a retained push frame or a pulled frame, plus any pending-cleanup interval under <<def-p1-deferred-return,deferred return>> after caller read access has ended; see xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-sdk-lending-transport-interface-declared[Zero-Copy binding interface]).
+A _leaked_ transmit slot or received frame is one whose holder never performs its applicable terminal transition (neither `send` nor unsent `release()` for a transmit slot; no explicit `release()` for a retained push frame or pulled frame; or a borrowed push callback that never returns), so its subsequent physical return never occurs and it stays held for the life of the process.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-apart-from-frames,[req&#126;binding-lending-loan-apart-from-frames&#126;1]>>~
+
+[[req-binding-lending-loan-apart-from-frames]]
+[.specitem,oft-sid="req~binding-lending-loan-apart-from-frames~1",oft-title="A held transmit slot is kept apart from every held frame of this process",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage apart from every held frame of this process.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-live,[req&#126;binding-lending-loan-live&#126;1]>>~
+
+[[req-binding-lending-loan-live]]
+[.specitem,oft-sid="req~binding-lending-loan-live~1",oft-title="A held slot's storage stays live",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage live.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-mapped,[req&#126;binding-lending-loan-mapped&#126;1]>>~
+
+[[req-binding-lending-loan-mapped]]
+[.specitem,oft-sid="req~binding-lending-loan-mapped~1",oft-title="A held slot's storage stays mapped",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage mapped.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-one-address,[req&#126;binding-lending-loan-one-address&#126;1]>>~
+
+[[req-binding-lending-loan-one-address]]
+[.specitem,oft-sid="req~binding-lending-loan-one-address~1",oft-title="A held slot's storage stays at one address",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage at one address.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-size-alignment,[req&#126;binding-lending-loan-size-alignment&#126;4]>>~
+
+[[req-binding-lending-loan-size-alignment]]
+[.specitem,oft-sid="req~binding-lending-loan-size-alignment~4",oft-title="A held slot's storage is valid for writes through its current writable payload extent",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage valid for writes through its current <<term-physical-payload-extent,physical payload extent>>—at least `requested_bytes` at grant (xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-at-least-requested[granted slot holds at least requested bytes]) and at least any separate minimum slot extent explicitly declared for the route (within the route's `max_slot_bytes` ceiling under xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-capability-max-slot[per-route max slot bytes]), and narrowed to the shortened extent after any lawful Language Library-directed physical shortening on a shortenable-slot binding (<<req-binding-lending-loan-shrink-permitted,permitted physical shortening>>).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-contiguous,[req&#126;binding-lending-loan-contiguous&#126;1]>>~
+
+[[req-binding-lending-loan-contiguous]]
+[.specitem,oft-sid="req~binding-lending-loan-contiguous~1",oft-title="A held slot's storage is in one piece",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage in one piece.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-aligned,[req&#126;binding-lending-loan-aligned&#126;1]>>~
+
+[[req-binding-lending-loan-aligned]]
+[.specitem,oft-sid="req~binding-lending-loan-aligned~1",oft-title="A held slot's storage is at an address with the route's declared alignment",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage at an address with the alignment that the route declares.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-single-access,[req&#126;binding-lending-loan-single-access&#126;1]>>~
+
+[[req-binding-lending-loan-single-access]]
+[.specitem,oft-sid="req~binding-lending-loan-single-access~1",oft-title="A held slot's storage is handed out in this process through that slot alone",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage handed out in this process through that slot alone.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: dynamic memory-model verification (<<case-hs2,HS2>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-no-second-safe-read,[req&#126;binding-lending-loan-no-second-safe-read&#126;1]>>~
+
+[[req-binding-lending-loan-no-second-safe-read]]
+[.specitem,oft-sid="req~binding-lending-loan-no-second-safe-read~1",oft-title="A held slot's storage has no second way for caller code to read it",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage in this process with no second way for caller code to read that storage.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: dynamic memory-model verification (<<case-hs2,HS2>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-no-second-safe-write,[req&#126;binding-lending-loan-no-second-safe-write&#126;1]>>~
+
+[[req-binding-lending-loan-no-second-safe-write]]
+[.specitem,oft-sid="req~binding-lending-loan-no-second-safe-write~1",oft-title="A held slot's storage has no second way for caller code to write it",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a transmit slot is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the slot's storage in this process with no second way for caller code to write that storage.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: dynamic memory-model verification (<<case-hs2,HS2>>)
+
+[.rule-id]
+~<<req-binding-lending-fresh-loan-uninitialized,[req&#126;binding-lending-fresh-loan-uninitialized&#126;1]>>~
+
+[[req-binding-lending-fresh-loan-uninitialized]]
+[.specitem,oft-sid="req~binding-lending-fresh-loan-uninitialized~1",oft-title="A Zero-Copy binding may grant a fresh slot's storage uninitialized",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding *MAY*, whatever wire the route uses, grant the storage of a fresh slot uninitialized, and promises no value of its bytes.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding (permission; gives no duty)
+Verification:: dynamic memory-model verification (<<case-hs2,HS2>>)
+
+[.rule-id]
+~<<req-binding-lending-fresh-loan-not-read,[req&#126;binding-lending-fresh-loan-not-read&#126;1]>>~
+
+[[req-binding-lending-fresh-loan-not-read]]
+[.specitem,oft-sid="req~binding-lending-fresh-loan-not-read~1",oft-title="A fresh slot is not read as a typed value before a value is initialized there",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST NOT* read a fresh slot's storage as a typed value before a value is initialized there (xref:../wires/native/frame-return-and-examples.adoc#req-wire-native-loan-no-read-before-write[transmit slot is never read before written]).
+
+Which bytes of a sample are initialized before a path that consumes it, and by which part, is stated in these items:
+
+* xref:common.adoc#req-binding-lending-initialized-extent[Binding awaits the Language Library's initialized-extent fact]
+* xref:common.adoc#req-binding-lending-handoff-waits-binding-fact[Binding awaits its own initialized-extent fact before consuming]
+* xref:common.adoc#req-binding-lending-handoff-no-write-after[Nothing writes sample storage after consumption]
+* xref:common.adoc#req-binding-lending-producer-extent-initialized[Language Library initializes every owned-extent byte]
+* xref:common.adoc#req-binding-lending-producer-fields-by-in-place-write[Value fields are established by one in-place write]
+* xref:common.adoc#req-binding-lending-producer-wire-bytes-by-wire[Wire-written owned-extent bytes are established by that wire]
+* xref:common.adoc#req-binding-lending-producer-other-bytes-by-own-code[Other owned-extent bytes are established by controlled code]
+* xref:common.adoc#req-binding-lending-complement-initialized[Binding establishes initialization of its complement bytes]
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: dynamic memory-model verification (<<case-hs2,HS2>>)
+
+[.rule-id]
+~<<req-binding-lending-fresh-loan-no-value-ref,[req&#126;binding-lending-fresh-loan-no-value-ref&#126;1]>>~
+
+[[req-binding-lending-fresh-loan-no-value-ref]]
+[.specitem,oft-sid="req~binding-lending-fresh-loan-no-value-ref~1",oft-title="No reference as a value is made to a fresh slot's storage before a value is initialized there",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+The Language Library *MUST NOT* make a reference to a fresh slot's storage as a value before a value is initialized there (xref:../wires/native/frame-return-and-examples.adoc#req-wire-native-loan-no-read-before-write[transmit slot is never read before written]).
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: dynamic memory-model verification (<<case-hs2,HS2>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-live,[req&#126;binding-lending-frame-live&#126;1]>>~
+
+[[req-binding-lending-frame-live]]
+[.specitem,oft-sid="req~binding-lending-frame-live~1",oft-title="A held frame's storage stays live",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a received frame is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the frame's storage live.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-mapped,[req&#126;binding-lending-frame-mapped&#126;1]>>~
+
+[[req-binding-lending-frame-mapped]]
+[.specitem,oft-sid="req~binding-lending-frame-mapped~1",oft-title="A held frame's storage stays mapped",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a received frame is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the frame's storage mapped.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-one-address,[req&#126;binding-lending-frame-one-address&#126;1]>>~
+
+[[req-binding-lending-frame-one-address]]
+[.specitem,oft-sid="req~binding-lending-frame-one-address~1",oft-title="A held frame's storage stays at one address",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a received frame is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the frame's storage at one address.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-readable,[req&#126;binding-lending-frame-readable&#126;1]>>~
+
+[[req-binding-lending-frame-readable]]
+[.specitem,oft-sid="req~binding-lending-frame-readable~1",oft-title="A held frame's storage is valid for reads of the frame's whole length",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a received frame is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the frame's storage valid for reads of the frame's whole length.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-contiguous,[req&#126;binding-lending-frame-contiguous&#126;1]>>~
+
+[[req-binding-lending-frame-contiguous]]
+[.specitem,oft-sid="req~binding-lending-frame-contiguous~1",oft-title="A held frame's storage is in one piece",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a received frame is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the frame's storage in one piece.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-aligned,[req&#126;binding-lending-frame-aligned&#126;1]>>~
+
+[[req-binding-lending-frame-aligned]]
+[.specitem,oft-sid="req~binding-lending-frame-aligned~1",oft-title="A held frame's storage is at an address with the route's alignment",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a received frame is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the frame's storage at an address with the route's alignment.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-hs1,HS1>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-unwritten,[req&#126;binding-lending-frame-unwritten&#126;1]>>~
+
+[[req-binding-lending-frame-unwritten]]
+[.specitem,oft-sid="req~binding-lending-frame-unwritten~1",oft-title="A held frame's storage is not written by the binding",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a received frame is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the frame's storage unwritten by the binding in this process.
+
+Which other processes can write there is decided by the deployment's process isolation; the rules for zero-copy views and for decoding in shared memory keep a writer off a sent frame's storage.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: dynamic memory-model verification (<<case-hs2,HS2>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-unwritten-by-middleware,[req&#126;binding-lending-frame-unwritten-by-middleware&#126;1]>>~
+
+[[req-binding-lending-frame-unwritten-by-middleware]]
+[.specitem,oft-sid="req~binding-lending-frame-unwritten-by-middleware~1",oft-title="A held frame's storage is not written by the binding's middleware",oft-needs="impl,utest",oft-tags="Binding"]
+--
+For as long as a received frame is <<term-held,held>>, each Zero-Copy binding *MUST*, whatever wire the route uses, keep the frame's storage unwritten by the binding's middleware in this process.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: dynamic memory-model verification (<<case-hs2,HS2>>)
+
+[[sec-zc-held-storage-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+| [[case-hs1]]HS1 | test
+a|
+* *Setup:* Configure the Zero-Copy binding contract suite with multiple concurrent transmit slots and received frames on a prepared route, including a deferred-return route where supported with deferred cleanup paused after caller lease release.
+* *Stimulus:* Acquire slots and receive frames concurrently, recording base addresses, sizes, alignment, contiguity, liveness and readability across every held handle; for received frames on a deferred-return route, continue inspecting backing storage through binding instrumentation (never dereferencing a released caller handle) throughout the pending-cleanup interval until physical return completes.
+* *Expect:* Every held slot occupies a live, mapped, contiguous, fixed address disjoint from every other held slot and every held frame, writable through its current physical payload extent (at least `requested_bytes` at grant and at least any route-declared minimum slot extent, within `max_slot_bytes`) at the declared alignment; every held frame stays live, mapped, contiguous, at one fixed route-aligned address, readable for its entire length, and disjoint from concurrent transmit slots all the way through physical return completion.
+a|
+* <<req-binding-lending-lent-storage,Held transmit slots stay apart from other slots>>
+* <<req-binding-lending-loan-apart-from-frames,Held transmit slots stay apart from held frames>>
+* <<req-binding-lending-loan-live,A held slot's storage stays live>>
+* <<req-binding-lending-loan-mapped,A held slot's storage stays mapped>>
+* <<req-binding-lending-loan-one-address,A held slot's storage stays at one address>>
+* <<req-binding-lending-loan-size-alignment,Held slot writable extent>>
+* <<req-binding-lending-loan-contiguous,A held slot's storage is in one piece>>
+* <<req-binding-lending-loan-aligned,Held slot storage has the declared route alignment>>
+* <<req-binding-lending-frame-live,A held frame's storage stays live>>
+* <<req-binding-lending-frame-mapped,A held frame's storage stays mapped>>
+* <<req-binding-lending-frame-one-address,A held frame's storage stays at one address>>
+* <<req-binding-lending-frame-readable,Held frame storage is readable at full length>>
+* <<req-binding-lending-frame-contiguous,A held frame's storage is in one piece>>
+* <<req-binding-lending-frame-aligned,Held frame storage is route-aligned>>
+| [[case-hs2]]HS2 | dynamic memory-model verification
+a|
+* *Setup:* Run the Zero-Copy test double under dynamic memory-model verification covering normal slot/frame lifecycles, leaked leases whose release handler never runs, and fresh slots granted uninitialized.
+* *Stimulus:* Exercise concurrent slot access, fresh slot initialization, and frame holding while checking aliasing, uninitialized reads/references, and writes from the binding or middleware.
+* *Expect:* Held slot storage is reachable exclusively through that slot with no second caller read or write path; fresh slots granted uninitialized undergo no typed read and no value reference prior to initialization; neither the binding nor its middleware writes any byte of a held frame in this process; leaked leases keep their storage unreclaimed.
+a|
+* <<req-binding-lending-loan-single-access,Held slot storage is reachable via one slot>>
+* <<req-binding-lending-loan-no-second-safe-read,Held slot storage has no second read path>>
+* <<req-binding-lending-loan-no-second-safe-write,Held slot storage has no second write path>>
+* <<req-binding-lending-fresh-loan-uninitialized,Fresh slot uninitialized permission>>
+* <<req-binding-lending-fresh-loan-not-read,Fresh slots are not read as typed values>>
+* <<req-binding-lending-fresh-loan-no-value-ref,No value reference to uninitialized fresh slot storage>>
+* <<req-binding-lending-frame-unwritten,Binding never writes held frame storage>>
+* <<req-binding-lending-frame-unwritten-by-middleware,Middleware never writes held frame storage>>
+|===
+
+[[sec-zc-ending]]
+== How a slot and a frame end
+
+When a held transmit slot or held received frame ends, it ends through at most one permitted terminal transition: a transmit slot ends only by `send` (without calling `release()`) or unsent lease `release()`, and a received frame ends only by its applicable lease-ending transition—callback return from `FrameSink.onFrame` for a borrowed push frame (without any sink `release()` call), or explicit `release()` for a retained push frame or pulled frame—followed by its physical return to the middleware through its release handler or <<def-p1-deferred-return,deferred return>>.
+A leaked slot or frame whose holder never performs that applicable terminal transition never ends, stays charged to its route, and keeps its backing storage unreclaimed for the life of the process.
+No other operation ends a held slot or frame, and no caller operation can write a consumed grant's storage through the consumed handle or derived views after `send` consumes it.
+
+.Lifecycle endings for held slots and frames
+[cols="2,2,3,3",options="header"]
+|===
+| Held handle | Permitted ending | Outcome and exclusivity | Rules
+| Transmit slot (sent) | `send` (no `release()`) | Consumes the slot at most once; leaves no caller operation able to write through the consumed grant or derived views (and protects the published backing until lawful reclamation) | <<req-binding-lending-send-consumes,send consumes slot>>, <<req-binding-lending-send-ends-once,ends at most once>>, <<req-binding-lending-send-no-safe-write-after,no write after send>>
+| Transmit slot (unsent) | Release of unsent slot's lease (`release()`) | Gives the slot back to the binding at most once; no other ending exists for a held slot | <<req-binding-lending-unsent-loan-given-back,unsent release gives back>>, <<req-binding-lending-unsent-loan-given-back-once,given back once>>, <<req-binding-lending-no-other-ending,no other slot ending>>
+| Received frame | Borrowed push callback return (no sink `release()`) or explicit `release()` (retained push / pull) | Ends caller access and initiates physical return to the middleware at most once via its release handler or <<def-p1-deferred-return,deferred return>>; no other ending exists for a held frame | <<req-binding-lending-frame-drop-returns,lease release returns>>, <<req-binding-lending-frame-drop-returns-once,returned once>>, <<req-binding-lending-frame-drop-return-channel,handler or deferred return>>, <<req-binding-lending-frame-no-other-ending,no other frame ending>>
+|===
+
+.Leaked lease vs. released lease awaiting deferred return
+====
+* *Leaked lease:* The holder never performs the applicable terminal transition for a transmit slot (neither `send` nor unsent `release()`) or received frame (no explicit `release()` for a retained or pulled frame, or a borrowed push callback that never returns). The route stays charged and the backing storage remains unreclaimed and unissued for the life of the process (<<case-hs2,HS2>>). Ordinary completion via `send` or borrowed push callback return is not a leak.
+* *Deferred return:* The holder performs the applicable lease-ending transition for a received frame (explicit `release()` on a retained/pull route, or callback return on a borrowed push route) on a non-waiting route. Caller access through the handle ends immediately at that transition, while physical return to the middleware remains pending; throughout that pending-cleanup interval, the route stays charged and all held-frame storage invariants (live, mapped, fixed-address, unwritten, unreclaimed, and unissued for any new publication) remain in force until the binding completes physical return outside the releasing call (<<def-p1-deferred-return,deferred return>>).
+====
+
+[.rule-id]
+~<<req-binding-lending-send-consumes,[req&#126;binding-lending-send-consumes&#126;1]>>~
+
+[[req-binding-lending-send-consumes]]
+[.specitem,oft-sid="req~binding-lending-send-consumes~1",oft-title="A send ends a held slot by consuming it",oft-needs="impl,utest",oft-tags="Binding"]
+--
+When a send happens for a <<term-held,held>> slot, each Zero-Copy binding *MUST*, whatever wire the route uses, ensure that the send ends that slot by consuming it.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: compile-fail, test (<<case-ed1,ED1>>)
+
+[.rule-id]
+~<<req-binding-lending-send-ends-once,[req&#126;binding-lending-send-ends-once&#126;1]>>~
+
+[[req-binding-lending-send-ends-once]]
+[.specitem,oft-sid="req~binding-lending-send-ends-once~1",oft-title="A send ends a held slot at most once",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Where a send ends a <<term-held,held>> slot under <<req-binding-lending-send-consumes,send ends a held slot by consuming it>>, each Zero-Copy binding *MUST*, whatever wire the route uses, ensure that the send ends that slot at most once.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: compile-fail, test (<<case-ed1,ED1>>)
+
+[.rule-id]
+~<<req-binding-lending-send-no-safe-write-after,[req&#126;binding-lending-send-no-safe-write-after&#126;2]>>~
+
+[[req-binding-lending-send-no-safe-write-after]]
+[.specitem,oft-sid="req~binding-lending-send-no-safe-write-after~2",oft-title="No caller operation can write through a consumed slot grant or mutate its published backing before lawful reclamation",oft-needs="impl,utest",oft-tags="Binding"]
+--
+After a send consumes a <<term-held,held>> transmit slot under <<req-binding-lending-send-consumes,send ends a held slot by consuming it>>, each Zero-Copy binding *MUST*, whatever wire the route uses, permanently prevent any caller operation from writing through that consumed grant handle or any view derived from it—while keeping that publication's backing storage unwritten through any other grant until lawful reclamation completes (once no receiver queue still keeps a frame on that slot, every receiver lease on it has ended, and every associated physical return has completed, after which a fresh `grantSlot` begins a distinct sample and grant identity that may lawfully reuse the underlying address without restoring access through the consumed grant; see xref:common.adoc#sec-initialized-bytes[source vs. destination sample freeze] and xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-send-failure-no-early-regrant[no early regrant]).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: compile-fail, test (<<case-ed1,ED1>>)
+
+[.rule-id]
+~<<req-binding-lending-unsent-loan-given-back,[req&#126;binding-lending-unsent-loan-given-back&#126;1]>>~
+
+[[req-binding-lending-unsent-loan-given-back]]
+[.specitem,oft-sid="req~binding-lending-unsent-loan-given-back~1",oft-title="Releasing an unsent slot's lease ends the slot by giving it back",oft-needs="impl,utest",oft-tags="Binding"]
+--
+When an unsent slot's lease is released, each Zero-Copy binding *MUST*, whatever wire the route uses, ensure that that release ends the <<term-held,held>> slot by giving the slot back.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-ed2,ED2>>)
+
+[.rule-id]
+~<<req-binding-lending-unsent-loan-given-back-once,[req&#126;binding-lending-unsent-loan-given-back-once&#126;1]>>~
+
+[[req-binding-lending-unsent-loan-given-back-once]]
+[.specitem,oft-sid="req~binding-lending-unsent-loan-given-back-once~1",oft-title="Releasing an unsent slot's lease gives the slot back at most once",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Where the release of an unsent slot's lease ends a <<term-held,held>> slot under <<req-binding-lending-unsent-loan-given-back,releasing an unsent slot's lease gives it back>>, each Zero-Copy binding *MUST*, whatever wire the route uses, ensure that that release gives the slot back at most once.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-ed2,ED2>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-drop-returns,[req&#126;binding-lending-frame-drop-returns&#126;1]>>~
+
+[[req-binding-lending-frame-drop-returns]]
+[.specitem,oft-sid="req~binding-lending-frame-drop-returns~1",oft-title="Releasing a frame's lease ends the frame by returning it to the middleware",oft-needs="impl,utest",oft-tags="Binding"]
+--
+When a <<term-held,held>> frame's lease is released, each Zero-Copy binding *MUST*, whatever wire the route uses, ensure that that release returns the frame to the middleware (either synchronously through its release handler or by completing a <<def-p1-deferred-return,deferred return>> under <<req-binding-lending-frame-drop-return-channel,lease release returns the frame through its handler>>, with the extended hold in <<req-binding-lending-lent-storage,held transmit slots stay apart from other slots>> and the storage protections in <<req-binding-lending-frame-unwritten,binding never writes held frame storage>> and <<req-binding-lending-frame-unwritten-by-middleware,middleware never writes held frame storage>> keeping backing storage unreclaimed and unwritten until physical return completes).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-ed2,ED2>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-drop-returns-once,[req&#126;binding-lending-frame-drop-returns-once&#126;1]>>~
+
+[[req-binding-lending-frame-drop-returns-once]]
+[.specitem,oft-sid="req~binding-lending-frame-drop-returns-once~1",oft-title="Releasing a frame's lease returns the frame to the middleware at most once",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Where the release of a <<term-held,held>> frame's lease returns the frame to the middleware under <<req-binding-lending-frame-drop-returns,lease release returns the frame to the middleware>>, each Zero-Copy binding *MUST*, whatever wire the route uses, ensure that that release returns the frame at most once.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-ed2,ED2>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-drop-return-channel,[req&#126;binding-lending-frame-drop-return-channel&#126;1]>>~
+
+[[req-binding-lending-frame-drop-return-channel]]
+[.specitem,oft-sid="req~binding-lending-frame-drop-return-channel~1",oft-title="Releasing a frame's lease returns the frame through its release handler or the deferred return that completes it",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Where the release of a <<term-held,held>> frame's lease returns the frame to the middleware under <<req-binding-lending-frame-drop-returns,lease release returns the frame to the middleware>>, each Zero-Copy binding *MUST*, whatever wire the route uses, ensure that the return occurs through the frame's release handler or the <<def-p1-deferred-return,deferred return>> that completes it.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-ed2,ED2>>)
+
+[.rule-id]
+~<<req-binding-lending-no-other-ending,[req&#126;binding-lending-no-other-ending&#126;1]>>~
+
+[[req-binding-lending-no-other-ending]]
+[.specitem,oft-sid="req~binding-lending-no-other-ending~1",oft-title="A held slot ends in no way other than a send or the release of an unsent slot's lease",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding *MUST NOT*, whatever wire the route uses, end a <<term-held,held>> slot in any way other than a send or the release of an unsent slot's lease.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: review (<<case-ed3,ED3>>)
+
+[.rule-id]
+~<<req-binding-lending-frame-no-other-ending,[req&#126;binding-lending-frame-no-other-ending&#126;1]>>~
+
+[[req-binding-lending-frame-no-other-ending]]
+[.specitem,oft-sid="req~binding-lending-frame-no-other-ending~1",oft-title="A held frame ends in no way other than the release of the frame's lease",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding *MUST NOT*, whatever wire the route uses, end a <<term-held,held>> frame's lease or physical backing retention in any way other than the release of the frame's lease (and the synchronous or <<def-p1-deferred-return,deferred return>> that release triggers).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: review (<<case-ed3,ED3>>)
+
+[[sec-zc-ending-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+| [[case-ed1]]ED1 | compile-fail, test | *Setup:* Prepare a positive control (populate and send a held slot once, then complete all receiver delivery, lease release, and physical return so the backing is lawfully reclaimed and re-granted as a fresh transmit slot) plus negative cases against the Zero-Copy slot handle API—attempting a second send of the consumed slot and attempting a write through the consumed slot handle or a view derived from it both immediately after send and after lawful reclamation and fresh re-grant—and instrument the binding's internal consume/reclaim transition for a single send. *Stimulus:* For APIs enforcing move/consumption statically (for example, transfer of ownership checked at compile time), compile the positive control and negative programs; for APIs enforcing consumption at runtime, execute the negative attempts on the consumed slot handle and derived views before and after lawful reclamation; separately execute the positive control and count internal consume/reclaim transitions performed on that slot. *Expect:* The positive control succeeds, triggers exactly one internal consume/reclaim transition, protects the published backing against any write while receiver queues, leases, or physical returns remain active, and allows a fresh `grantSlot` to lawfully write the reclaimed address as a distinct grant once reclamation completes; every negative case fails compilation where static enforcement applies, or is rejected at runtime without triggering a second send or writing any byte through the consumed grant handle or its derived views (even after lawful reclamation). | <<req-binding-lending-send-consumes,Send ends a held slot by consuming it>>; <<req-binding-lending-send-ends-once,Send ends a held slot at most once>>; <<req-binding-lending-send-no-safe-write-after,No caller can write a slot after send>>
+| [[case-ed2]]ED2 | test | *Setup:* Configure the binding contract suite with return/give-back counters and storage-reclaim/write probes on unsent transmit slots and received frames (including deferred-return routes where supported, pausing deferred-return completion to observe the pending-cleanup interval). *Stimulus:* Release an unsent slot's lease and release a received frame's lease; on a deferred-return route, inspect caller access, route charge, and backing storage (address, alignment, mapping, contiguity, liveness, readability, and separation from concurrent grants) through binding instrumentation—never dereferencing a released caller handle—both immediately after lease release (while physical return is still pending) and after the deferred return completes. *Expect:* The unsent slot is given back exactly once; on lease release of a received frame, caller handle access ends immediately while the route stays charged and the backing storage remains live, mapped, contiguous, fixed-address, route-aligned, disjoint from concurrent grants, unwritten, and unissued for any new publication throughout pending cleanup until physical return to the middleware completes exactly once through the release handler or deferred return. | <<req-binding-lending-unsent-loan-given-back,Releasing an unsent slot's lease gives it back>>; <<req-binding-lending-unsent-loan-given-back-once,Unsent slot is given back at most once>>; <<req-binding-lending-frame-drop-returns,Lease release returns the frame to the middleware>>; <<req-binding-lending-frame-drop-returns-once,Lease release returns the frame at most once>>; <<req-binding-lending-frame-drop-return-channel,Lease release returns the frame through its handler>>
+| [[case-ed3]]ED3 | review | *Artifact:* Source code of every path in the Zero-Copy binding that creates, ends or returns a transmit slot or received frame. *Accept when:* Held transmit slots end exclusively by send or unsent lease release, held frames end exclusively by lease release, and no storage invariant relies on a caller's release handler actually running. | <<req-binding-lending-no-other-ending,Held slots end only by send or release>>; <<req-binding-lending-frame-no-other-ending,Held frames end only by lease release>>
+|===
+
+[[sec-zc-empty]]
+== Empty payloads
+
+Even a zero-byte transmit slot or received frame carries a valid pointer for the Language Library to form slices or typed zero-sized views: the address is never null and always satisfies the route's declared alignment.
+
+.Empty-payload address guarantees
+[cols="2,3,4",options="header"]
+|===
+| Zero-byte object | Required address properties | Rules
+| Empty transmit slot | Non-null address satisfying the route's declared alignment | <<req-binding-lending-empty-payload-address,non-null empty slot>>, <<req-binding-lending-empty-loan-aligned,aligned empty slot>>
+| Empty received frame | Non-null address satisfying the route's declared alignment | <<req-binding-lending-empty-frame-non-null,non-null empty frame>>, <<req-binding-lending-empty-frame-aligned,aligned empty frame>>
+|===
+
+[.rule-id]
+~<<req-binding-lending-empty-payload-address,[req&#126;binding-lending-empty-payload-address&#126;1]>>~
+
+[[req-binding-lending-empty-payload-address]]
+[.specitem,oft-sid="req~binding-lending-empty-payload-address~1",oft-title="An empty slot has a non-null address",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding *MUST*, whatever wire the route uses, give a slot of zero bytes an address that is not null.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-ep1,EP1>>)
+
+[.rule-id]
+~<<req-binding-lending-empty-loan-aligned,[req&#126;binding-lending-empty-loan-aligned&#126;1]>>~
+
+[[req-binding-lending-empty-loan-aligned]]
+[.specitem,oft-sid="req~binding-lending-empty-loan-aligned~1",oft-title="An empty slot has an address with the route's alignment",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding *MUST*, whatever wire the route uses, give a slot of zero bytes an address that has the route's alignment.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-ep1,EP1>>)
+
+[.rule-id]
+~<<req-binding-lending-empty-frame-non-null,[req&#126;binding-lending-empty-frame-non-null&#126;1]>>~
+
+[[req-binding-lending-empty-frame-non-null]]
+[.specitem,oft-sid="req~binding-lending-empty-frame-non-null~1",oft-title="An empty frame has a non-null address",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding *MUST*, whatever wire the route uses, give a frame of zero bytes an address that is not null.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-ep1,EP1>>)
+
+[.rule-id]
+~<<req-binding-lending-empty-frame-aligned,[req&#126;binding-lending-empty-frame-aligned&#126;1]>>~
+
+[[req-binding-lending-empty-frame-aligned]]
+[.specitem,oft-sid="req~binding-lending-empty-frame-aligned~1",oft-title="An empty frame has an address with the route's alignment",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding *MUST*, whatever wire the route uses, give a frame of zero bytes an address that has the route's alignment.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-ep1,EP1>>)
+
+[[sec-zc-refusal]]
+== Refusal to grant slots
+
+When a Zero-Copy binding cannot uphold every mandatory granted-storage property for a route—the <<sec-scope-zero-copy-binding-mandatory-properties,mandatory Zero-Copy binding properties>>, the leak, pre-mapping and stability properties, and the empty-payload rules—it refuses slot granting during route preparation and names both the route and the unmet property.
+The binding never conceals a copy behind a granted-slot API.
+
+.Route-preparation refusal and no-copy guide
+[cols="2,3,4",options="header"]
+|===
+| Condition | Required binding behavior | Rules
+| Any mandatory granted-storage property cannot be kept for a route | Refuse to grant slots in route preparation, naming both the route and the property that cannot be kept | <<req-binding-lending-refused,refuse slot granting>>, <<req-binding-lending-refusal-route-named,name refused route>>, <<req-binding-lending-refusal-property-named,name unmet property>>
+| Storage copied into or out of by the binding | Never present copied storage as a granted Zero-Copy slot | <<req-binding-lending-copy-not-lent,no copied storage as granted>>
+|===
+
+[.rule-id]
+~<<req-binding-lending-refused,[req&#126;binding-lending-refused&#126;2]>>~
+
+[[req-binding-lending-refused]]
+[.specitem,oft-sid="req~binding-lending-refused~2",oft-title="A binding that cannot keep the granted-storage properties for a route refuses to grant slots for it",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding that cannot keep the properties defined below for a route *MUST*, whatever wire the route uses, refuse to grant slots for that route in route preparation.
+
+The mandatory binding properties are listed below (the <<sec-scope-zero-copy-binding-mandatory-properties,mandatory Zero-Copy binding properties>>, the leak, pre-mapping, and stability properties `G1`–`G17`, and the empty-payload items; in `G1`–`G7`, a _leaked_ or _unended_ slot or frame means one whose holder has not performed its applicable terminal transition as defined in <<req-binding-lending-lent-storage,held transmit slots stay apart from other slots>>—neither `send` nor unsent `release()` for a transmit slot, no explicit `release()` for a retained push frame or pulled frame, or a borrowed push callback that has not returned—so ordinary completion by `send` or borrowed push callback return is not a leak):
+
+* all requirements in <<sec-scope-zero-copy-binding-mandatory-properties,mandatory Zero-Copy binding properties>>;
+* `G1`: a leaked transmit slot or received frame (whose holder never performs its applicable terminal transition) stays charged to its route;
+* `G2`: storage of a leaked or unended slot or frame is never granted again;
+* `G3`: storage of a leaked or unended transmit slot or received frame is never recycled or delivered again for a new publication, and an unended `ReceivedFrame` lease handle is never delivered a second time (separate subscribers holding independent read-only `ReceivedFrame` lease handles to the same immutable middleware-owned backing slot for the same publication are permitted under xref:../../basics/ownership.adoc#req-sdk-owned-frame-held-not-reused[held storage, handle, or value is not reused]);
+* `G4`: storage of a leaked or unended slot or frame is never returned by another path;
+* `G5`: storage of a leaked or unended slot or frame is never destroyed by another path;
+* `G6`: storage of a leaked or unended transmit slot is never given a second owner;
+* `G7`: an unended `ReceivedFrame` lease handle is never given a second owner, and its immutable backing storage is never given a writable owner while any lease remains active;
+* `G8`: the binding's own transmit storage is sized before the transition returns;
+* `G9`: the binding's own transmit storage is mapped before the transition returns;
+* `G10`: setup-present backing is sized before the transition returns;
+* `G11`: setup-present backing is mapped before the transition returns;
+* `G12`: the binding does not grow payload storage dynamically;
+* `G13`: the binding does not remap the storage of any held transmit slot;
+* `G14`: the binding does not remap the storage of any held received frame;
+* `G15`: the binding does not move the storage of any held transmit slot;
+* `G16`: the binding does not move the storage of any held received frame;
+* `G17`: the binding does not reclaim peer-owned backing;
+* <<req-binding-lending-empty-payload-address,an empty slot has a non-null address>>;
+* <<req-binding-lending-empty-loan-aligned,Empty slots have route-aligned addresses>>;
+* <<req-binding-lending-empty-frame-non-null,An empty frame has a non-null address>>;
+* <<req-binding-lending-empty-frame-aligned,Empty frames have route-aligned addresses>>.
+
+The binding keeps those properties without relying on a release handler running, and keeping them does not require exercising the permission of <<req-binding-lending-fresh-loan-uninitialized,fresh slot uninitialized permission>>.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-rf1,RF1>>)
+
+[.rule-id]
+~<<req-binding-lending-refusal-route-named,[req&#126;binding-lending-refusal-route-named&#126;1]>>~
+
+[[req-binding-lending-refusal-route-named]]
+[.specitem,oft-sid="req~binding-lending-refusal-route-named~1",oft-title="A route-preparation refusal to grant slots names the route",oft-needs="impl,utest",oft-tags="Binding"]
+--
+When a Zero-Copy binding refuses to grant slots for a route in route preparation under <<req-binding-lending-refused,bindings refuse slots when granted-storage properties fail>>, the binding *MUST*, whatever wire the route uses, name the route in that refusal.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-rf1,RF1>>)
+
+[.rule-id]
+~<<req-binding-lending-refusal-property-named,[req&#126;binding-lending-refusal-property-named&#126;1]>>~
+
+[[req-binding-lending-refusal-property-named]]
+[.specitem,oft-sid="req~binding-lending-refusal-property-named~1",oft-title="A route-preparation refusal to grant slots names the property",oft-needs="impl,utest",oft-tags="Binding"]
+--
+When a Zero-Copy binding refuses to grant slots for a route in route preparation under <<req-binding-lending-refused,bindings refuse slots when granted-storage properties fail>>, the binding *MUST*, whatever wire the route uses, name the property that it cannot keep in that refusal.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-rf1,RF1>>)
+
+[.rule-id]
+~<<req-binding-lending-copy-not-lent,[req&#126;binding-lending-copy-not-lent&#126;1]>>~
+
+[[req-binding-lending-copy-not-lent]]
+[.specitem,oft-sid="req~binding-lending-copy-not-lent~1",oft-title="Storage that a binding copies into or out of is not presented as granted",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding *MUST NOT*, whatever wire the route uses, present storage that it copies into or out of as granted.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: review (<<case-rf2,RF2>>)
+
+[[sec-zc-refusal-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+| [[case-rf1]]RF1 | test | *Setup:* Configure (a) a negative route fixture whose requirements prevent the Zero-Copy binding from keeping at least one mandatory granted-storage property in <<req-binding-lending-refused,slot grant refusal conditions>> (for example, `G13` no remapping of held transmit-slot storage, or `G3` where a backing slot held by an unreleased receive lease would be recycled for a new publication), and (b) a positive multi-subscriber control on the same publication where a second subscriber receives its own independent read-only `ReceivedFrame` lease handle over the same immutable backing slot while the first subscriber holds its lease. *Stimulus:* Run route preparation for each negative fixture and run the two-subscriber control. *Expect:* Each negative fixture refuses to grant slots during route preparation and names both the route identifier and the specific unmet property (e.g., `G13` or `G3`), while the positive control allows both independent read-only leases to the same publication without violating `G3` or `G7` and never recycles that backing for a new publication until all leases release. | <<req-binding-lending-refused,Bindings refuse slots when granted-storage properties fail>>; <<req-binding-lending-refusal-route-named,Slot-grant refusal names the route>>; <<req-binding-lending-refusal-property-named,Slot-grant refusal names the property>>
+| [[case-rf2]]RF2 | review | *Artifact:* Every site in the Zero-Copy binding that grants transmit slots or claims Zero-Copy backing, together with all slot-granting and send/receive copy paths. *Accept when:* Zero storage that the binding copies into or out of is ever returned or presented as a granted Zero-Copy slot, and no granted-storage claim relies on a release handler running. | <<req-binding-lending-copy-not-lent,Copied storage is not presented as granted>>
+| [[case-ep1]]EP1 | test | *Setup:* Prepare a Zero-Copy route with a known alignment requirement and acquire a zero-byte transmit slot and a zero-byte received frame. *Stimulus:* Inspect the payload base address of both the empty transmit slot and the empty received frame. *Expect:* Both addresses are non-null and aligned to the route's declared alignment. | <<req-binding-lending-empty-payload-address,An empty slot has a non-null address>>; <<req-binding-lending-empty-loan-aligned,Empty slots have route-aligned addresses>>; <<req-binding-lending-empty-frame-non-null,An empty frame has a non-null address>>; <<req-binding-lending-empty-frame-aligned,Empty frames have route-aligned addresses>>
+|===
+
+[[sec-zc-slot-sizing]]
+== Slot sizing
+
+[[sec-zc-slot-sizing-rationale]]
+Some compositions—such as a header-only protected response—write frames shorter than a slot's full payload capacity.
+Zero-Copy bindings differ in whether a held transmit slot's <<term-physical-payload-extent,physical payload extent>> can shrink before publication or stays fixed at creation.
+The definitions in <<def-binding-zerocopy-payload-extent-vs-length,physical payload extent vs. recorded payload length>> separate physical backing from logical `setPayloadLength(n)` across all Zero-Copy routes, while the sizing capability rules below apply strictly in an <<req-binding-lending-loan-sizing,invoking composition>> (never adding duties to Owned bindings, non-invoking Zero-Copy bindings, or classic protocol actors).
+
+[.rule-id]
+~<<def-binding-zerocopy-payload-extent-vs-length,[def&#126;binding-zerocopy-payload-extent-vs-length&#126;3]>>~
+
+[[def-binding-zerocopy-payload-extent-vs-length]]
+[.specitem,oft-sid="def~binding-zerocopy-payload-extent-vs-length~3",oft-title="Distinction between physical payload extent, current writable payload region, and recorded payload length on a Zero-Copy transmit slot",oft-tags="Binding,FrameLanguageLibrary"]
+--
+A transmit slot's [[term-physical-payload-extent]]_physical payload extent_ is the backing payload byte extent of the granted slot recorded in the binding's physical layout contract and participating in its initialized-extent complement (xref:common.adoc#sec-initialized-bytes[initialized bytes before a consuming operation]).
+At grant, the slot's current writable payload region (`writable_region`) covers `[0, initial_extent)` with `+requested_bytes <= initial_extent <= max_slot_bytes+` (xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-at-least-requested[granted slot holds at least requested bytes], xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-capability-max-slot[per-route max slot bytes]) and at least any separate minimum slot extent explicitly declared for the route (<<req-binding-lending-loan-size-alignment,held slot writable extent>>).
+Only a binding declaring shortenable transmit slots shrinks this extent while held (<<req-binding-lending-loan-shrink-permitted,permitted physical shortening>>); after a lawful Library-directed physical shortening to extent `S`, the slot's current writable payload region ends at `S` (`[0, S)`, `writable_region.len() == S`), the payload start address and all non-payload positions stay fixed, and physically surrendered bytes `[S, old_extent)` move into the xref:common.adoc#term-binding-complement[binding's complement].
+
+A transmit slot's [[term-recorded-payload-length]]_recorded payload length_ is the logical published payload length `n` recorded by `setPayloadLength(n)` for `+0 <= n <= current writable_region.len()+` (xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-set-length-recorded[setPayloadLength records payload length for send]); calling `setPayloadLength(n)` or `clearPayload()` never shrinks or moves the physical payload extent and surrenders no trailing bytes to the binding's complement.
+--
+
+The table below summarizes how declared sizing modes govern physical payload extents and recorded payload lengths in invoking compositions.
+
+.Transmit-slot sizing guide for invoking compositions
+[cols="2,3,3,3",options="header"]
+|===
+| Declared sizing mode (in <<req-binding-lending-loan-sizing,invoking compositions>>) | <<term-physical-payload-extent,Physical payload extent>> behavior | Logical <<term-recorded-payload-length,recorded payload length>> (`setPayloadLength(n)`) & Language Library action | Rules
+| Shortenable transmit slots (with supported resulting extents in capability) | Shrinks only before consumption when the Language Library shortens it to a declared supported extent not below an already-recorded present payload length (and every such lawful request to a declared supported extent succeeds); recorded in physical layout; surrendered bytes initialized (and zeroed where required) before send; non-payload extents and payload start stay fixed; each extent stays the same size or shrinks at every step while held (even below acquisition size) | `setPayloadLength(n)` records logical published length against `current writable_region.len()` without shrinking or moving physical extents or surrendering bytes; Language Library moves no non-payload extent, keeps payload start fixed, and grows no extent | <<req-binding-lending-loan-sizing,sizing declaration>>, <<req-binding-lending-loan-sizing-supported-extents,supported extents>>, <<req-binding-lending-loan-sizing-in-capability,capability placement>>, <<req-binding-lending-loan-shrink-permitted,permitted shrink>>, <<req-binding-lending-loan-shrink-supported-succeeds,supported shrink succeeds>>, <<req-binding-lending-loan-shrink-preserves-recorded-length,shrink preserves recorded length>>, <<req-binding-lending-loan-shortened-recorded,physical recording>>, <<req-binding-lending-loan-surrendered-initialized,surrendered bytes initialized>>, <<req-binding-lending-loan-surrendered-zeroed,surrendered bytes zeroed>>, <<req-binding-lending-loan-no-move-grow,binding non-payload fixed>>, <<req-binding-lending-loan-element-no-move-non-payload,library non-payload fixed>>, <<req-binding-lending-loan-payload-start-fixed,binding payload start fixed>>, <<req-binding-lending-loan-element-payload-start-fixed,library payload start fixed>>, <<req-binding-lending-loan-no-extent-grow,binding non-growth>>, <<req-binding-lending-loan-element-no-extent-grow,library non-growth>>
+| Fixed-size transmit slots (in capability) | Physical payload extent neither moves nor changes size while held | Language Library requests each slot at the exact target payload length (`0` for absent or present-empty) and sets recorded payload length to that exact requested length when payload is present (absent payloads remain clearable) | <<req-binding-lending-loan-sizing,sizing declaration>>, <<req-binding-lending-loan-sizing-in-capability,capability placement>>, <<req-binding-lending-fixed-loan-stable,fixed payload immobile>>, <<req-binding-lending-fixed-loan-size-unchanged,fixed payload size unchanged>>, <<req-binding-lending-producer-exact-loan-length,exact-length slot request>>, <<req-binding-zerocopy-fixed-slot-present-length,exact recorded length>>
+|===
+
+.Publishing a 48-byte logical payload on shortenable vs. fixed-size slots
+====
+*Assumed inputs:* An <<term-invoking-composition,invoking composition>> publishes a 48-byte logical payload (`target_length = 48`). In each example below, `max_slot_bytes` is the route's upper bound (not a minimum grant size), `requested_bytes` is the argument passed to `grantSlot`, `initial_extent` is the physical writable payload capacity granted (`+requested_bytes <= initial_extent <= max_slot_bytes+`), and recorded length is the logical length set by `setPayloadLength(n)` (non-payload header bytes are accounted for separately by the binding).
+
+* *On a shortenable binding (route `max_slot_bytes = 128`, no higher minimum slot extent, declared supported physical extents `{128, 96, 64, 32}`):*
+.. As a positive control for `96`, a fresh slot granted with `requested_bytes = 128` (`initial_extent = 128`) shortens directly to `96` bytes because `96` is in the declared supported set and no present payload length exceeds `96` (<<req-binding-lending-loan-shrink-supported-succeeds,supported shrink succeeds>>).
+.. For the 48-byte payload, the Language Library acquires a slot with `requested_bytes = 128` (`initial_extent = 128`), non-payload header at address `H`, and payload start at address `A`.
+.. The Language Library physically shortens the payload extent from `128` to `64` bytes (the smallest declared supported physical extent at least `48`). The binding records `64` in its physical representation, narrows the current writable payload region to `[0, 64)`, moves surrendered bytes `[64, 128)` into the binding's complement (initializing them and zeroing them where required by caller or binding contract), and keeps `H` and `A` fixed.
+.. Against that shortened `64`-byte writable extent, `setPayloadLength(64)` succeeds, whereas `setPayloadLength(65)` fails with `UCode.InvalidArgument` leaving payload state unchanged (xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-set-length-over-capacity-refused[over-capacity length refused]). Calling `setPayloadLength(48)` records only logical length `48`; the physical extent stays `64`, bytes `[48, 64)` remain Language Library-owned (not surrendered to the binding's complement), and `H` and `A` stay fixed.
+.. *Reverse order (shrink below already-recorded length):* If a fresh 128-byte slot already has `setPayloadLength(96)` recorded as present, an attempted physical shortening `+128 -> 64+` cannot take effect: the physical extent stays `128` and the recorded payload stays present at `96` bytes (<<req-binding-lending-loan-shrink-preserves-recorded-length,shrink preserves recorded length>>). To shorten to `64`, the Language Library first calls `clearPayload()` or `+setPayloadLength(<= 64)+` and then shortens `+128 -> 64+`.
+.. Any attempt by the binding or Language Library to grow the physical extent from `64` back up to `96` bytes—even though `96` is a supported extent smaller than the original `128`-byte acquisition size—is forbidden because each extent stays the same size or shrinks at every step while held (<<req-binding-lending-loan-no-extent-grow,binding non-growth>>, <<req-binding-lending-loan-element-no-extent-grow,library non-growth>>).
+* *On a fixed-size binding (route `max_slot_bytes = 128`, free slot available):*
+.. The Language Library reads the capability, sees fixed-size slots, and requests a slot at the exact target payload length `requested_bytes = 48` (`0` for an absent or present-empty payload; <<req-binding-lending-producer-exact-loan-length,exact-length slot request>>). Under xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-grant-available[free fitting slot granted] and xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-at-least-requested[granted slot holds at least requested bytes], the binding grants a slot with `+48 <= initial_extent <= 128+`; no exact-capacity refusal branch exists at `grantSlot`.
+.. *Exact-capacity grant (`initial_extent = 48` for `requested_bytes = 48`, route `max_slot_bytes = 128`):* The writable payload region is `[0, 48)`, which neither moves nor changes size while held (<<req-binding-lending-fixed-loan-stable,fixed payload immobile>>, <<req-binding-lending-fixed-loan-size-unchanged,fixed payload size unchanged>>). Calling `setPayloadLength(48)` records a present logical payload length of `48` with zero remaining writable tail (before `send`, a subsequent update or `clearPayload()` remains possible); a subsequent successful `send` with that final state publishes `[0, 48)`.
+.. *Larger fixed-capacity grant (`initial_extent = 64` from a 64-byte fixed pool slot class for `requested_bytes = 48`, route `max_slot_bytes = 128`):* The fixed writable payload region is `[0, 64)`, which neither moves nor changes size while held. For a present payload, the Language Library calls `setPayloadLength(48)` so the recorded payload length equals the exact requested target length `48` (<<req-binding-zerocopy-fixed-slot-present-length,exact recorded length>>; absent payloads remain clearable via `clearPayload()`), and a subsequent successful `send` with that final state publishes `[0, 48)`. Trailing bytes `[48, 64)` remain outside the recorded payload but inside the Language Library-owned writable extent; recording `48` never surrenders them to the binding's complement, and the Language Library establishes their initialization where required.
+====
+
+[.rule-id]
+~<<req-binding-lending-loan-sizing,[req&#126;binding-lending-loan-sizing&#126;1]>>~
+
+[[req-binding-lending-loan-sizing]]
+[.specitem,oft-sid="req~binding-lending-loan-sizing~1",oft-title="A Zero-Copy binding in an invoking composition declares whether a transmit slot's payload extent can be shortened or is fixed",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Each Zero-Copy binding participating in an <<term-invoking-composition,invoking composition>> *MUST* declare whether a held transmit slot's payload extent can be shortened before sending or is fixed at slot creation.
+
+In this item and each item that imports it, an [[term-invoking-composition]]_invoking composition_ is a composition where a caller or profile invokes transmit-slot sizing (such as writing a variable-extent or header-only protected response).
+The items that import this definition bind the Language Library and each Zero-Copy binding on an invoking composition only, and add no capability declaration duty to Owned bindings, non-invoking Zero-Copy bindings or classic protocol actors.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-sz1,SZ1>>, <<case-sz2,SZ2>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-sizing-supported-extents,[req&#126;binding-lending-loan-sizing-supported-extents&#126;1]>>~
+
+[[req-binding-lending-loan-sizing-supported-extents]]
+[.specitem,oft-sid="req~binding-lending-loan-sizing-supported-extents~1",oft-title="A Zero-Copy binding declaring shortenable transmit slots declares its supported resulting extents",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Where a Zero-Copy binding participating in an <<term-invoking-composition,invoking composition>> declares under <<req-binding-lending-loan-sizing,Zero-Copy binding declares shortenable or fixed transmit slots>> that a held transmit slot's payload extent can be shortened before sending, the binding *MUST* declare with that declaration its supported resulting extents.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: review (<<case-sz2,SZ2>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-sizing-in-capability,[req&#126;binding-lending-loan-sizing-in-capability&#126;1]>>~
+
+[[req-binding-lending-loan-sizing-in-capability]]
+[.specitem,oft-sid="req~binding-lending-loan-sizing-in-capability~1",oft-title="A Zero-Copy binding in an invoking composition makes its transmit-slot sizing declaration as part of its capability",oft-needs="impl,utest",oft-tags="Binding"]
+--
+Where a Zero-Copy binding participating in an <<term-invoking-composition,invoking composition>> makes the transmit-slot sizing declaration required by <<req-binding-lending-loan-sizing,Zero-Copy binding declares shortenable or fixed transmit slots>>, the binding *MUST* make that declaration as part of its capability.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: review (<<case-sz2,SZ2>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-shrink-permitted,[req&#126;binding-lending-loan-shrink-permitted&#126;2]>>~
+
+[[req-binding-lending-loan-shrink-permitted]]
+[.specitem,oft-sid="req~binding-lending-loan-shrink-permitted~2",oft-title="A shortenable slot's payload may shrink only before consumption, to a supported non-growing extent not below recorded length, and only when the Language Library shortens it",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, the slot's <<term-physical-payload-extent,physical payload extent>> *MAY* shrink while held before consumption only when the Language Library shortens it to a declared supported resulting extent that does not exceed the immediately preceding extent and is not smaller than any already-recorded present <<term-recorded-payload-length,recorded payload length>> (<<req-binding-lending-loan-shrink-supported-succeeds,supported shrink succeeds>>, <<req-binding-lending-loan-shrink-preserves-recorded-length,shrink preserves recorded length>>).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-sz3,SZ3>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-shrink-supported-succeeds,[req&#126;binding-lending-loan-shrink-supported-succeeds&#126;1]>>~
+
+[[req-binding-lending-loan-shrink-supported-succeeds]]
+[.specitem,oft-sid="req~binding-lending-loan-shrink-supported-succeeds~1",oft-title="A lawful physical shortening to a declared supported resulting extent succeeds",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, when the Language Library requests physical shortening of a held slot before consumption to a declared supported resulting extent (<<req-binding-lending-loan-sizing-supported-extents,shortenable-slot bindings declare supported resulting extents>>) that does not exceed the immediately preceding extent and is not smaller than any already-recorded present <<term-recorded-payload-length,recorded payload length>>, the binding *MUST* shorten the slot's <<term-physical-payload-extent,physical payload extent>> to that requested extent.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-sz3,SZ3>>, <<case-sz6,SZ6>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-shrink-preserves-recorded-length,[req&#126;binding-lending-loan-shrink-preserves-recorded-length&#126;1]>>~
+
+[[req-binding-lending-loan-shrink-preserves-recorded-length]]
+[.specitem,oft-sid="req~binding-lending-loan-shrink-preserves-recorded-length~1",oft-title="Physical shortening below an already-recorded present payload length does not take effect",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, the binding *MUST* leave both the <<term-physical-payload-extent,physical payload extent>> and the <<term-recorded-payload-length,recorded payload length>> and presence unchanged whenever an attempted physical shortening targets an extent smaller than the transmit slot's already-recorded present payload length.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-sz3,SZ3>>, <<case-sz6,SZ6>>)
+
+[NOTE]
+====
+To shorten a slot physically below an already-recorded present payload length, the Language Library first reduces the recorded length to at most the target extent via `setPayloadLength` or clears payload presence via `clearPayload()`.
+This rule prescribes no additional public shortening operation or result `UCode`.
+====
+
+[.rule-id]
+~<<req-binding-lending-loan-shortened-recorded,[req&#126;binding-lending-loan-shortened-recorded&#126;1]>>~
+
+[[req-binding-lending-loan-shortened-recorded]]
+[.specitem,oft-sid="req~binding-lending-loan-shortened-recorded~1",oft-title="A shortened payload extent is recorded in the binding's physical representation",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, when the Language Library shortens a slot's payload extent, the binding *MUST* record the shortened payload extent in the physical representation that its own layout contract defines.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-sz3,SZ3>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-surrendered-initialized,[req&#126;binding-lending-loan-surrendered-initialized&#126;1]>>~
+
+[[req-binding-lending-loan-surrendered-initialized]]
+[.specitem,oft-sid="req~binding-lending-loan-surrendered-initialized~1",oft-title="Bytes that a shortened payload gives up are put in their required initialized state before sending",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, when the Language Library shortens a slot's payload extent, the binding *MUST* establish the required initialized state of every byte that the shortened payload gives up before the sample is sent (xref:common.adoc#req-binding-lending-initialized-extent[binding awaits the Language Library's initialized-extent fact], xref:common.adoc#req-binding-lending-handoff-waits-binding-fact[binding awaits its own initialized-extent fact before consuming], xref:common.adoc#req-binding-lending-handoff-no-write-after[nothing writes sample storage after consumption] and xref:common.adoc#req-binding-lending-complement-initialized[binding establishes initialization of its complement bytes]).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-sz3,SZ3>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-surrendered-zeroed,[req&#126;binding-lending-loan-surrendered-zeroed&#126;1]>>~
+
+[[req-binding-lending-loan-surrendered-zeroed]]
+[.specitem,oft-sid="req~binding-lending-loan-surrendered-zeroed~1",oft-title="Bytes that a shortened payload gives up are zeroed before sending where required by the invoking caller or binding contract",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, when the Language Library shortens a slot's payload extent and zeroing is required by the invoking caller or binding contract, the binding *MUST* zero every byte that the shortened payload gives up before the sample is sent (xref:common.adoc#req-binding-lending-initialized-extent[binding awaits the Language Library's initialized-extent fact], xref:common.adoc#req-binding-lending-handoff-waits-binding-fact[binding awaits its own initialized-extent fact before consuming], xref:common.adoc#req-binding-lending-handoff-no-write-after[nothing writes sample storage after consumption] and xref:common.adoc#req-binding-lending-complement-initialized[binding establishes initialization of its complement bytes]).
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-sz3,SZ3>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-no-move-grow,[req&#126;binding-lending-loan-no-move-grow&#126;1]>>~
+
+[[req-binding-lending-loan-no-move-grow]]
+[.specitem,oft-sid="req~binding-lending-loan-no-move-grow~1",oft-title="The binding keeps non-payload extents in place while a shortenable slot is held",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, the binding *MUST NOT* move any non-payload extent while the slot is held.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-sz3,SZ3>>, <<case-sz2,SZ2>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-element-no-move-non-payload,[req&#126;binding-lending-loan-element-no-move-non-payload&#126;1]>>~
+
+[[req-binding-lending-loan-element-no-move-non-payload]]
+[.specitem,oft-sid="req~binding-lending-loan-element-no-move-non-payload~1",oft-title="The Language Library moves no non-payload extent while a shortenable slot is held",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, the Language Library *MUST NOT* move any non-payload extent while the slot is held.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sz2,SZ2>>, <<case-sz5,SZ5>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-payload-start-fixed,[req&#126;binding-lending-loan-payload-start-fixed&#126;1]>>~
+
+[[req-binding-lending-loan-payload-start-fixed]]
+[.specitem,oft-sid="req~binding-lending-loan-payload-start-fixed~1",oft-title="The payload's start address does not move while a shortenable slot is held",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, the binding *MUST NOT* move the payload's start address while the slot is held.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-sz3,SZ3>>, <<case-sz2,SZ2>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-element-payload-start-fixed,[req&#126;binding-lending-loan-element-payload-start-fixed&#126;1]>>~
+
+[[req-binding-lending-loan-element-payload-start-fixed]]
+[.specitem,oft-sid="req~binding-lending-loan-element-payload-start-fixed~1",oft-title="The Language Library does not move the payload's start address while a shortenable slot is held",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, the Language Library *MUST NOT* move the payload's start address while the slot is held.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sz2,SZ2>>, <<case-sz5,SZ5>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-no-extent-grow,[req&#126;binding-lending-loan-no-extent-grow&#126;1]>>~
+
+[[req-binding-lending-loan-no-extent-grow]]
+[.specitem,oft-sid="req~binding-lending-loan-no-extent-grow~1",oft-title="No extent grows while a shortenable slot is held",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, the binding *MUST NOT* let any extent grow while the slot is held.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test, review (<<case-sz2,SZ2>>, <<case-sz6,SZ6>>)
+
+[.rule-id]
+~<<req-binding-lending-loan-element-no-extent-grow,[req&#126;binding-lending-loan-element-no-extent-grow&#126;1]>>~
+
+[[req-binding-lending-loan-element-no-extent-grow]]
+[.specitem,oft-sid="req~binding-lending-loan-element-no-extent-grow~1",oft-title="The Language Library lets no extent grow while a shortenable slot is held",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares shortenable transmit slots, the Language Library *MUST NOT* let any extent grow while the slot is held.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sz2,SZ2>>, <<case-sz6,SZ6>>)
+
+[.rule-id]
+~<<req-binding-lending-fixed-loan-stable,[req&#126;binding-lending-fixed-loan-stable&#126;1]>>~
+
+[[req-binding-lending-fixed-loan-stable]]
+[.specitem,oft-sid="req~binding-lending-fixed-loan-stable~1",oft-title="A fixed-size slot's payload extent does not move while held",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares fixed-size transmit slots, the binding *MUST NOT* let the payload's extent move while the slot is held.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-sz4,SZ4>>)
+
+[.rule-id]
+~<<req-binding-lending-fixed-loan-size-unchanged,[req&#126;binding-lending-fixed-loan-size-unchanged&#126;1]>>~
+
+[[req-binding-lending-fixed-loan-size-unchanged]]
+[.specitem,oft-sid="req~binding-lending-fixed-loan-size-unchanged~1",oft-title="A fixed-size slot's payload extent does not change its size while held",oft-needs="impl,utest",oft-tags="Binding"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares fixed-size transmit slots, the binding *MUST NOT* let the payload's extent change its size while the slot is held.
+--
+
+[horizontal]
+Allocated to:: each Zero-Copy binding
+Verification:: test (<<case-sz4,SZ4>>)
+
+[.rule-id]
+~<<req-binding-lending-producer-exact-loan-length,[req&#126;binding-lending-producer-exact-loan-length&#126;1]>>~
+
+[[req-binding-lending-producer-exact-loan-length]]
+[.specitem,oft-sid="req~binding-lending-producer-exact-loan-length~1",oft-title="On fixed-size slots the Language Library requests each slot at the exact target payload length",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares fixed-size transmit slots, the Language Library *MUST* request each transmit slot at the exact target payload length required for the frame that it writes.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sz4,SZ4>>, <<case-sz2,SZ2>>)
+
+[.rule-id]
+~<<req-binding-zerocopy-fixed-slot-present-length,[req&#126;binding-zerocopy-fixed-slot-present-length&#126;1]>>~
+
+[[req-binding-zerocopy-fixed-slot-present-length]]
+[.specitem,oft-sid="req~binding-zerocopy-fixed-slot-present-length~1",oft-title="On fixed-size slots in an invoking composition, the Language Library sets a present payload's recorded length to the requested target length",oft-needs="impl,utest",oft-tags="FrameLanguageLibrary"]
+--
+On a Zero-Copy binding in an <<term-invoking-composition,invoking composition>> that declares fixed-size transmit slots, when publishing a frame whose payload is present, the Language Library *MUST* set the <<term-recorded-payload-length,recorded payload length>> equal to the exact target payload length requested under <<req-binding-lending-producer-exact-loan-length,fixed-size slots are requested at exact payload length>>.
+--
+
+[horizontal]
+Allocated to:: the Language Library
+Verification:: test, review (<<case-sz4,SZ4>>, <<case-sz2,SZ2>>)
+
+[[sec-zc-slot-sizing-verification]]
+=== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+| [[case-sz1]]SZ1 | test | *Setup:* Configure a Zero-Copy binding outside any invoking composition (non-invoking route). *Stimulus:* Inspect capability declaration requirements during route setup and preparation. *Expect:* The unrelated non-invoking Zero-Copy binding acquires no transmit-slot sizing capability-declaration duty and prepares routes unchanged. | <<req-binding-lending-loan-sizing,Zero-Copy binding declares shortenable or fixed transmit slots>>
+| [[case-sz2]]SZ2 | review
+a|
+* *Artifact:* Each participating Zero-Copy binding's capability declaration, transmit-slot interface, physical layout representation and initialized-extent complement, together with Language Library caller paths in invoking compositions.
+* *Accept when:* The binding declares shortenable (with all supported resulting extents) or fixed-size slots in its capability; no binding or Language Library path moves any non-payload extent, moves payload start, or allows any extent to grow while a shortenable slot is held; and on fixed-size slots the Language Library selects exact-length slot requests and sets present recorded payload length to the requested target length strictly from that capability.
+a|
+* <<req-binding-lending-loan-sizing,Zero-Copy binding declares shortenable or fixed transmit slots>>
+* <<req-binding-lending-loan-sizing-supported-extents,Shortenable-slot bindings declare supported resulting extents>>
+* <<req-binding-lending-loan-sizing-in-capability,Transmit-slot sizing is declared in binding capability>>
+* <<req-binding-lending-loan-no-move-grow,The binding keeps non-payload extents in place>>
+* <<req-binding-lending-loan-element-no-move-non-payload,Language Library moves no non-payload extent while held>>
+* <<req-binding-lending-loan-payload-start-fixed,Payload start address stays fixed while held>>
+* <<req-binding-lending-loan-element-payload-start-fixed,Language Library keeps the payload start fixed>>
+* <<req-binding-lending-loan-no-extent-grow,No extent grows while shortenable slots are held>>
+* <<req-binding-lending-loan-element-no-extent-grow,Language Library grows no extent while slots held>>
+* <<req-binding-lending-producer-exact-loan-length,Fixed-size slots are requested at exact payload length>>
+* <<req-binding-zerocopy-fixed-slot-present-length,Fixed-size present payload sets exact requested length>>
+| [[case-sz3]]SZ3 | test
+a|
+* *Setup:* Configure a Zero-Copy binding in an invoking composition declaring shortenable transmit slots (for example, supported physical extents `{128, 96, 64, 32}`) and record the initial non-payload extent addresses and payload start address at slot acquisition.
+* *Stimulus:* (1) Using a fresh held 128-byte slot per target extent `S` (or tracking `old_extent` across each successive step), shorten the slot's physical payload extent from `old_extent` to each supported resulting extent `S` in `{128, 96, 64, 32}` before sending (both with and without a zeroing requirement on surrendered bytes), and after the direct `+128 -> 64+` shrink call `setPayloadLength(64)` and `setPayloadLength(65)`; (2) test rejection of unsupported target extents; (3) in the reverse order on a fresh 128-byte slot, record `setPayloadLength(96)` first, attempt to shorten physically `+128 -> 64+`, then call `clearPayload()` (or `setPayloadLength(n)` with `+n <= 64+`) and shorten `+128 -> 64+`.
+* *Expect:* The payload shrinks only to supported extents when shortened by the Language Library, the binding records each shortened extent `S` in its physical representation, every surrendered byte `[S, old_extent)` (per <<def-binding-zerocopy-payload-extent-vs-length,physical payload extent vs. recorded payload length>>—for example, `[96, 128)` for `+128 -> 96+`, `[64, 128)` for a direct `+128 -> 64+`, and `[32, 128)` for a direct `+128 -> 32+`) is initialized (and zeroed where required) before sending while `[0, S)` remains Language Library-writable, and neither non-payload extents nor the payload start address move. After `+128 -> 64+`, `setPayloadLength(64)` succeeds while `setPayloadLength(65)` fails with `UCode.InvalidArgument` leaving payload state unchanged. With `96` already recorded, attempting to shorten `+128 -> 64+` does not take effect (physical extent stays `128`, recorded length stays `96` present); after clearing or reducing recorded length, `+128 -> 64+` succeeds.
+a|
+* <<req-binding-lending-loan-shrink-permitted,Shortenable payloads shrink only to supported extents>>
+* <<req-binding-lending-loan-shrink-supported-succeeds,Lawful shortening to supported extent succeeds>>
+* <<req-binding-lending-loan-shrink-preserves-recorded-length,Shrink preserves recorded length>>
+* <<req-binding-lending-loan-shortened-recorded,Shortened payload extent is recorded physically>>
+* <<req-binding-lending-loan-surrendered-initialized,Released payload bytes are initialized before sending>>
+* <<req-binding-lending-loan-surrendered-zeroed,Released payload bytes are zeroed where required>>
+* <<req-binding-lending-loan-no-move-grow,The binding keeps non-payload extents in place>>
+* <<req-binding-lending-loan-payload-start-fixed,Payload start address stays fixed while held>>
+| [[case-sz4]]SZ4 | test | *Setup:* Configure a Zero-Copy binding in an invoking composition declaring fixed-size transmit slots on a prepared route with a free slot and `max_slot_bytes >= 48` (exercising both an exact-capacity grant of request `48` / grant `48` and, where the binding grants a larger fixed backing region under xref:../utransport-zerocopy/overview-slots-and-send.adoc#req-utransport-zerocopy-loan-at-least-requested[granted slot holds at least requested bytes], request `48` / grant `64`). *Stimulus:* Request a slot for a 48-byte frame at its exact target payload length (`grantSlot(route, 48)`), monitor physical payload address and size across all held operations, publish a frame with a present payload, and separately clear an absent payload (requesting `0` for an absent or present-empty target). *Expect:* `grantSlot(route, 48)` succeeds on the free fitting route; the granted physical payload extent neither moves nor changes size while held; the slot is requested at exact target length `48` and published with recorded length `48`; for grant `48`, `[0, 48)` is published with zero remaining writable tail; for grant `64`, `[0, 48)` is published while trailing `[48, 64)` stays inside the Language Library-owned writable extent (never surrendered to the binding's complement, and initialized by the Language Library where required); and absent payloads remain clearable via `clearPayload()`. | <<req-binding-lending-fixed-loan-stable,Fixed-size slot payload does not move while held>>; <<req-binding-lending-fixed-loan-size-unchanged,Fixed-size slot payload keeps its size while held>>; <<req-binding-lending-producer-exact-loan-length,Fixed-size slots are requested at exact payload length>>; <<req-binding-zerocopy-fixed-slot-present-length,Fixed-size present payload sets exact requested length>>
+| [[case-sz5]]SZ5 | test
+a|
+* *Setup:* On a Zero-Copy binding in an invoking composition that declares shortenable transmit slots, acquire a slot and record the address of each non-payload extent and the payload's start address.
+* *Stimulus:* Drive each Language Library operation on the held slot and compare all recorded addresses after each operation:
+** Include calls to `setPayloadLength(n)`, which record only the logical payload length and leave the physical payload extent unchanged.
+** Separately include each supported physical shortening of the payload extent.
+* *Expect:* Every non-payload extent's address and the payload's start address remain equal to their recorded acquisition values after every operation until the slot is released.
+a|
+* <<req-binding-lending-loan-element-no-move-non-payload,Language Library moves no non-payload extent while held>>
+* <<req-binding-lending-loan-element-payload-start-fixed,Language Library keeps the payload start fixed>>
+| [[case-sz6]]SZ6 | test
+a|
+* *Setup:* On a Zero-Copy binding in an invoking composition that declares shortenable transmit slots, record the physical size of each extent of a slot at acquisition.
+* *Stimulus:* Drive each binding operation and each Language Library operation on the held slot, measuring the physical size of every extent after each operation and comparing every observation through release against the *immediately preceding physical size* of that extent (not only against its size at acquisition). For both the binding and the Language Library, exercise:
+** An unchanged control;
+** A monotonically decreasing control of supported physical shortenings (including `+128 -> 64+` followed by `setPayloadLength(64)` and `setPayloadLength(65)`);
+** A reverse-order control recording `setPayloadLength(96)` on a 128-byte slot, attempting physical shortening `+128 -> 64+`, then clearing or reducing recorded length and shortening `+128 -> 64+`;
+** A positive control showing a fresh slot shortening directly to the regrowth target extent (for example, `+128 -> 96+` bytes with `96` in the declared supported extents `{128, 96, 64, 32}`);
+** A negative control on the same capability: a supported physical shortening followed by an attempted regrowth to that same supported target still below the acquisition size (for example, `+128 -> 64 -> 96+` bytes); and
+** Calls to `setPayloadLength(n)`, which change only the recorded payload length and leave each physical extent unchanged.
+* *Expect:* The positive control (`+128 -> 96+`, or a declared supported extent of the binding under test) succeeds under <<req-binding-lending-loan-shrink-supported-succeeds,supported shrink succeeds>>; no observed physical size exceeds the immediately preceding physical size of its extent at any point until the slot is released; after `+128 -> 64+`, `setPayloadLength(64)` succeeds and `setPayloadLength(65)` fails `UCode.InvalidArgument` unchanged; with `96` recorded, `+128 -> 64+` fails to take effect leaving physical extent `128` and recorded length `96` present intact until cleared or reduced; and in the negative control (`+128 -> 64 -> 96+`), regrowth fails and the extent stays at or below its shortened size (`64` bytes).
+a|
+* <<req-binding-lending-loan-shrink-supported-succeeds,Lawful shortening to supported extent succeeds>>
+* <<req-binding-lending-loan-no-extent-grow,No extent grows while shortenable slots are held>>
+* <<req-binding-lending-loan-element-no-extent-grow,Language Library grows no extent while slots held>>
+* <<req-binding-lending-loan-shrink-preserves-recorded-length,Shrink preserves recorded length>>
+|===
+
+[[sec-zc-mandatory-properties-set]]
+== Mandatory binding properties
+
+This section collects the mandatory Zero-Copy binding properties referenced by <<req-binding-lending-refused,slot-grant refusal>>.
+
+[[sec-scope-zero-copy-binding-mandatory-properties]]
+=== Mandatory Zero-Copy binding properties
+
+These properties govern the storage of held transmit slots and held frames and the only ways each hold ends, and every Zero-Copy binding meets all of them.
+
+[cols="2,4",options="header"]
+|===
+| Scope | Included requirements
+
+| Held transmit slot storage
+| <<req-binding-lending-lent-storage,Held transmit slots stay apart from other slots>>, <<req-binding-lending-loan-apart-from-frames,Held transmit slots stay apart from held frames>>, <<req-binding-lending-loan-live,A held slot's storage stays live>>, <<req-binding-lending-loan-mapped,A held slot's storage stays mapped>>, <<req-binding-lending-loan-one-address,A held slot's storage stays at one address>>, <<req-binding-lending-loan-size-alignment,Held slot writable extent>>, <<req-binding-lending-loan-contiguous,A held slot's storage is in one piece>>, <<req-binding-lending-loan-aligned,Held slot storage has the declared route alignment>>, <<req-binding-lending-loan-single-access,Held slot storage is reachable via one slot>>, <<req-binding-lending-loan-no-second-safe-read,Held slot storage has no second read path>>, <<req-binding-lending-loan-no-second-safe-write,Held slot storage has no second write path>>
+
+| Held frame storage
+| <<req-binding-lending-frame-live,A held frame's storage stays live>>, <<req-binding-lending-frame-mapped,A held frame's storage stays mapped>>, <<req-binding-lending-frame-one-address,A held frame's storage stays at one address>>, <<req-binding-lending-frame-readable,Held frame storage is readable at full length>>, <<req-binding-lending-frame-contiguous,A held frame's storage is in one piece>>, <<req-binding-lending-frame-aligned,Held frame storage is route-aligned>>, <<req-binding-lending-frame-unwritten,Binding never writes held frame storage>>, <<req-binding-lending-frame-unwritten-by-middleware,Middleware never writes held frame storage>>
+
+| Ending a held slot
+| <<req-binding-lending-send-consumes,Send ends a held slot by consuming it>>, <<req-binding-lending-send-ends-once,Send ends a held slot at most once>>, <<req-binding-lending-send-no-safe-write-after,No caller can write a slot after send>>, <<req-binding-lending-unsent-loan-given-back,Releasing an unsent slot's lease gives it back>>, <<req-binding-lending-unsent-loan-given-back-once,Unsent slot is given back at most once>>, <<req-binding-lending-no-other-ending,Held slots end only by send or release>>
+
+| Ending a held frame
+| <<req-binding-lending-frame-drop-returns,Lease release returns the frame to the middleware>>, <<req-binding-lending-frame-drop-returns-once,Lease release returns the frame at most once>>, <<req-binding-lending-frame-drop-return-channel,Lease release returns the frame through its handler>>, <<req-binding-lending-frame-no-other-ending,Held frames end only by lease release>>
+|===

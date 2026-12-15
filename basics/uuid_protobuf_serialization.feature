@@ -17,7 +17,8 @@ Feature: Efficient binary encoding of uProtocol UUIDs
     Developers using a uProtocol language library should be able to get the binary
     encoding of a uProtocol UUID instance as specified by the UUID proto3 definition file.
 
-    [utest->req~uuid-proto~1]
+    [utest->req~uuid-proto-write~1]
+    [utest->req~uuid-proto-read~1]
 
     The byte sequences representing the Protocol Buffer encodings have been created
     using https://www.protobufpal.com/ based on the UUID proto3 definition from the

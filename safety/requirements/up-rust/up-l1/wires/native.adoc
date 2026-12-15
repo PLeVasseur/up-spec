@@ -1,0 +1,630 @@
+= Native wire safety and Rust payload-type admission
+:toc: preamble
+// SPDX-FileCopyrightText: 2026 Contributors to the Eclipse Foundation
+//
+// See the NOTICE file(s) distributed with this work for additional
+// information regarding copyright ownership.
+//
+// This program and the accompanying materials are made available under
+// the terms of the Apache License Version 2.0 which is available at
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// SPDX-FileType: DOCUMENTATION
+// SPDX-License-Identifier: Apache-2.0
+
+A lease on a native transmit slot or received frame is an ordinary Rust value, and safe Rust can leak it with `std::mem::forget`, so that its `Drop` implementation never runs.
+On a native route the element therefore never relies on a destructor, for memory safety or for charging: a forgotten lease keeps its storage charged and withheld for the life of the process, and every in-place rule still holds.
+The chapter also fixes how a payload type becomes native in Rust: only through the build-time derive or a reviewed, inventoried `unsafe` declaration, with zero-size types and unions kept inside the Rust-only native domain.
+
+Part of xref:README.adoc[up-l1 wires safety requirements].
+
+[[sec-ssr-native-in-place]]
+== In-place native lifecycle and forgotten leases
+
+[[sec-ssr-native-forgotten-leases]]
+=== Forgotten leases and safety when `Drop` never runs
+
+Because forgetting a lease is safe in Rust, no transition ever closes a forgotten transmit slot or received frame.
+The element keeps the forgotten resource charged to its route for the life of the process and permanently withholds its backing storage from return, re-grant, redelivery, or re-ownership, while meeting every rule of the native in-place contract without depending on any destructor.
+
+[NOTE]
+====
+_Why a destructor cannot carry a safety duty._
+Rust guarantees that a value is dropped at most once, not that it is dropped at all.
+`std::mem::forget` is a safe function, and a reference cycle of `Rc` values leaks without any `unsafe` code, so safe code can always make a lease outlive every transition that would have ended it.
+A rule that held only "when the lease is dropped" would therefore be a rule that safe code can switch off.
+Each rule of this section is stated so that it holds whether or not `Drop` runs: forgetting a lease costs the route one slot or frame for the rest of the process, and never costs memory safety.
+====
+
+*Worked example: a forgotten transmit slot.*
+A native route has four transmit slots.
+Application code acquires slot 2, writes a value into it, and calls `std::mem::forget` on the lease instead of sending or dropping it.
+From then on, the route's charged slot count stays one above its baseline; slot 2's storage is never returned to the pool, never handed out again, never delivered and never given a second owner; and the route goes on with three usable slots.
+When those three are in use, the next acquisition returns the route's exhaustion error rather than reusing slot 2.
+
+.Forgotten native lease outcomes
+[cols="2,4,3",options="header"]
+|===
+| Event or invariant | Required element behavior | Governing rules
+
+| Forgotten transmit-slot lease
+| Keeps the slot charged to its route for process life (independent of the binding's separate Zero-Copy storage contract). This item covers transmit slots only; the received-frame charge is the separate item in the next row, and both are covered by <<req-ssr-native-no-destructor-reliance,the non-destructor requirement below>>.
+| <<req-ssr-native-forgotten-lease-charged,Forgotten native slot stays route-charged>>
+
+| Forgotten received-frame lease
+| Keeps the received frame charged to its route for process life.
+| <<req-ssr-native-forgotten-frame-charged,Forgotten native frame stays charged for process life>>
+
+| Storage of a forgotten slot or frame
+| Never returned, never handed out again, never delivered again, and never given a second owner.
+| <<req-ssr-native-forgotten-lease-not-reused,Forgotten native storage is never returned>>; <<req-ssr-native-forgotten-lease-not-handed-out,forgotten native storage is never handed out again>>; <<req-ssr-native-forgotten-lease-not-delivered,forgotten native storage is never delivered again>>; <<req-ssr-native-forgotten-lease-no-second-owner,forgotten native storage never gets a second owner>>
+
+| Full native in-place contract
+| Every native in-place, bounded-execution, and frame-return rule listed in <<req-ssr-native-no-destructor-reliance,the non-destructor requirement below>> holds without relying on a destructor to run.
+| <<req-ssr-native-no-destructor-reliance,Native in-place rules hold without relying on destructors>>
+|===
+
+[.rule-id]
+~<<req-ssr-native-forgotten-lease-charged,[req&#126;ssr-native-forgotten-lease-charged&#126;1]>>~
+
+[[req-ssr-native-forgotten-lease-charged]]
+[.specitem,oft-sid="req~ssr-native-forgotten-lease-charged~1",oft-title="A forgotten transmit slot of a native route stays charged to its route",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A forgotten lease.*
+When safe code forgets the lease of a native transmit slot so no transition ends it, the element *MUST* keep that transmit slot charged to its route for the life of the process.
+What the binding owes for the Zero-Copy storage that it grants is stated apart in xref:../bindings/storage/README.adoc#sec-scope-ssr-zerocopy-storage-contract[the Zero-Copy storage contract requirements], and neither duty rests on the other.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-nf1,NF1>>)
+Refines:: xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-sdk-native-lease-charged[Held native storage charges] (forgotten transmit-slot lease)
+
+[.rule-id]
+~<<req-ssr-native-forgotten-frame-charged,[req&#126;ssr-native-forgotten-frame-charged&#126;1]>>~
+
+[[req-ssr-native-forgotten-frame-charged]]
+[.specitem,oft-sid="req~ssr-native-forgotten-frame-charged~1",oft-title="A forgotten native frame stays charged to its route for the life of the process",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A forgotten lease.*
+When safe code forgets the lease of a native received frame so no transition ends it, the element *MUST* keep that frame charged to its route for the life of the process.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-nf2,NF2>>)
+Refines:: xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-sdk-native-lease-charged[Held native storage charges] (forgotten received-frame lease)
+
+[.rule-id]
+~<<req-ssr-native-forgotten-lease-not-reused,[req&#126;ssr-native-forgotten-lease-not-reused&#126;1]>>~
+
+[[req-ssr-native-forgotten-lease-not-reused]]
+[.specitem,oft-sid="req~ssr-native-forgotten-lease-not-reused~1",oft-title="A forgotten transmit slot's or frame's storage is never returned",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A forgotten lease.*
+Safe code can forget the lease of a transmit slot or of a frame, and then no transition ends it.
+The element *MUST NOT* return the storage of such a transmit slot or frame.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-nf3,NF3>>)
+
+[.rule-id]
+~<<req-ssr-native-forgotten-lease-not-handed-out,[req&#126;ssr-native-forgotten-lease-not-handed-out&#126;1]>>~
+
+[[req-ssr-native-forgotten-lease-not-handed-out]]
+[.specitem,oft-sid="req~ssr-native-forgotten-lease-not-handed-out~1",oft-title="A forgotten transmit slot's or frame's storage is never handed out again",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A forgotten lease.*
+Safe code can forget the lease of a transmit slot or of a frame, and then no transition ends it.
+The element *MUST NOT* hand out the storage of such a transmit slot or frame again.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-nf4,NF4>>)
+
+[.rule-id]
+~<<req-ssr-native-forgotten-lease-not-delivered,[req&#126;ssr-native-forgotten-lease-not-delivered&#126;1]>>~
+
+[[req-ssr-native-forgotten-lease-not-delivered]]
+[.specitem,oft-sid="req~ssr-native-forgotten-lease-not-delivered~1",oft-title="A forgotten transmit slot's or frame's storage is never delivered again",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A forgotten lease.*
+Safe code can forget the lease of a transmit slot or of a frame, and then no transition ends it.
+The element *MUST NOT* deliver the storage of such a transmit slot or frame again.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-nf5,NF5>>)
+
+[.rule-id]
+~<<req-ssr-native-forgotten-lease-no-second-owner,[req&#126;ssr-native-forgotten-lease-no-second-owner&#126;1]>>~
+
+[[req-ssr-native-forgotten-lease-no-second-owner]]
+[.specitem,oft-sid="req~ssr-native-forgotten-lease-no-second-owner~1",oft-title="A forgotten transmit slot's or frame's storage is never given a second owner",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A forgotten lease.*
+Safe code can forget the lease of a transmit slot or of a frame, and then no transition ends it.
+The element *MUST NOT* give the storage of such a transmit slot or frame a second owner.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-nfl1,NFL1>>)
+
+[.rule-id]
+~<<req-ssr-native-no-destructor-reliance,[req&#126;ssr-native-no-destructor-reliance&#126;1]>>~
+
+[[req-ssr-native-no-destructor-reliance]]
+[.specitem,oft-sid="req~ssr-native-no-destructor-reliance~1",oft-title="The native in-place rules hold without relying on a destructor",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*A forgotten lease.*
+The element *MUST*, without relying on a destructor to run, meet each of the following native in-place, bounded-execution, and frame-return rules:
+
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-in-place[Native payload written once in its carrying storage]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copies-bounded[Native payload copies limited to permitted copies]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-route-protected-aligned[Protected native copy storage is A-aligned]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-plan-fixed-at-setup[Native copy path fixed at setup from declaration]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-plan-reported[Setup-fixed native copy path is reported]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-route-control-acquired[Native copy route acquires metadata into reserved storage]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-route-physical-checks-before-exposure[Native copy route runs physical checks before exposure]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-route-containment-bounds-before-exposure[Native copy route checks containment before exposure]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-route-shape-validation-before-exposure[Native copy route validates shape before exposure]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-route-identity-validation-before-exposure[Native copy route validates identity before exposure]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-route-composition-validation-before-exposure[Native copy route validates composition before exposure]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-route-validate-before-metadata-reread[Native copy route validates metadata before re-reading it]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-single-direct-copy[Upward or unknown crossing: at most one copy]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-race-free-copy[Upward crossing payload copy is race-free]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-alignment-preserved[Protected upward crossing copies into A-aligned storage]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-carrier-crossing-no-encoding-filter[Upward crossing carries native frames unserialized]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-element-no-runtime-heap[Native-route library, wire and provider use no heap]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-no-runtime-infrastructure-free[Native runtime frees no live backing or infrastructure]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-wire-declares-heap-none[Native-serving wire declares heap class none]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-no-serialized-adapter-admitted[Native route admits no serialized owned-value adapter]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-binding-no-runtime-heap[Native-route binding code uses no runtime heap]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-exhaustion-returns-error[Native-route inability or exhaustion returns an error]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-refusal-no-heap[Native refusal uses no runtime heap]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-refusal-no-panic[Native refusal never terminates abnormally]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-refusal-no-destructor[Native refusal runs no destruction hook]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-refusal-slot-return[Native exhaustion returns released slots to tables]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-refusal-retained-frame-handoff[Native exhaustion hands each retained frame back once]
+* xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-refusal-class2-deferred[Native-refusal Class 2 work deferred after submission]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-no-runtime-panic[Native runtime library code never terminates abnormally]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-bounded-runtime-work[Native runtime calls do setup-bounded work]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-finite-deadlines[Native waits enforce finite logical deadlines]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-wait-monotonic-clock[Native logical deadlines use the monotonic clock]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-rpc-ttl-wall-clock[Native RPC TTL deadlines use wall time]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-deadline-acceptance-events[Native operations end in one committed outcome]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-non-waiting-acquisition[Native acquisition does not wait where forbidden]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-non-waiting-release[Native release does not wait where forbidden]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-pending-cleanup-isolated[Native pending cleanup isolated from runtime work]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-clock-failure-fail-closed[Native clock-read failure fails closed as expiry]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-idle-waits-wake-safe[Idle waits on a native route remain wake-safe]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-qos-overflow-bounded-or-refused[Native overflow waits bounded by a logical deadline]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-isolated-peer-failure[Survivors see peer failure only through bounded outcomes]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-peer-failure-no-heap[Native peer-failure handling uses no heap]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-peer-failure-no-peer-waiting-release[Native peer-failure handling performs no peer-waiting release]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-peer-failure-keeps-infrastructure[Native peer-failure handling releases no permanent resources]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-peer-failure-no-backing-reclaim[Native peer-failure handling reclaims no peer backing]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-peer-failure-no-owner-revocation[Native peer-failure handling revokes no other owners]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-peer-failure-no-survivor-op-delay[Peer-failure handling never blocks survivor operations]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-peer-failure-no-accounting-delay[Peer-failure handling never blocks survivor accounting]
+* xref:../../../../../up-l1/wires/native/bounded-execution-and-deadlines.adoc#req-wire-native-peer-failure-no-health-delay[Peer-failure handling never blocks survivor health]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-loan-no-read-before-write[Transmit slot is never read before written]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-loan-sent-whole[Transmit slot sent once the value is written]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-extent-initialized[Native sample bytes initialized before binding use]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-extent-fields-in-place[Native value fields initialized by one in-place write]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-extent-wire-bytes-by-wire[Wire-written native sample bytes initialized by the wire]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-extent-other-bytes-by-own-code[Remaining native sample bytes initialized by library code]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-send-consumes-loan[Sending consumes the transmit slot]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-send-ends-access[Sending ends access to native payload storage]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-unsent-loan-returned[A transmit slot released unsent is given back]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-unsent-loan-returned-at-most-once[Unsent transmit slot given back at most once]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-no-pending-loan[No pending operation holds a transmit slot]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-receive-view[Native receiver gets a checked, typed view]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-view-lifetime[Native view never outlives its frame lease]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-view-read-only[Nothing can be written through a native view]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-frame-returned-once[Released native frame lease gives the frame back]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-frame-returned-at-most-once[Native frame lease gives the frame back once]
+* <<req-ssr-native-forgotten-lease-charged,Forgotten native slot stays route-charged>>
+* <<req-ssr-native-forgotten-frame-charged,Forgotten native frame stays charged for process life>>
+* <<req-ssr-native-forgotten-lease-not-reused,Forgotten native storage is never returned>>
+* <<req-ssr-native-forgotten-lease-not-handed-out,Forgotten native storage is never handed out again>>
+* <<req-ssr-native-forgotten-lease-not-delivered,Forgotten native storage is never delivered again>>
+* <<req-ssr-native-forgotten-lease-no-second-owner,Forgotten native storage never gets a second owner>>
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-no-substitute[Native route never served by serialized encoding]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-no-staged-copy[Native route never served by a staged copy]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-no-conversion[Native route never served by representation conversion]
+* xref:../../../../../up-l1/wires/native/frame-return-and-examples.adoc#req-wire-native-unpreparable-not-admitted[Native route not preparable in place is refused]
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: miri, review (<<case-nf7,NF7>>, <<case-nf8,NF8>>)
+
+[[sec-ssr-native-forgotten-leases-rationale]]
+==== Rationale
+
+Forgetting a lease is safe Rust (`+std::mem::forget+`, Rust 1.98.1, https://doc.rust-lang.org/1.98.1/std/mem/fn.forget.html#safety[`+std::mem::forget+`]) and runs no destructor.
+Native routes therefore apply the same leak-safe charging and non-reuse discipline as every other element lease (<<req-ssr-native-forgotten-lease-charged,forgotten native slot stays route-charged>> through <<req-ssr-native-no-destructor-reliance,native in-place rules hold without relying on destructors>>), grouped below with the matching runtime lease rules:
+
+.Related runtime lease-drop and retention rules
+[cols="2,5",options="header"]
+|===
+| Runtime area | Related rules
+
+| Lease drop scope and slot return
+a|
+* xref:../runtime/lease-drops.adoc#req-ssr-release-lease-drop[Lease gives back its slot and nothing more]
+* xref:../runtime/lease-drops.adoc#req-ssr-release-lease-drop-at-most-once[Lease drop returns its slot at most once]
+* xref:../runtime/lease-drops.adoc#req-ssr-release-lease-drop-immediate[Slot without pending release returns at once]
+* xref:../runtime/lease-drops.adoc#req-ssr-release-lease-drop-after-release[Slot with pending release returns after completion]
+* xref:../runtime/lease-drops.adoc#req-ssr-rpc-completion-no-slot-return[Completing an RPC call keeps its slot]
+* xref:../runtime/lease-drops.adoc#req-ssr-drop-no-release-route[Lease drop releases no route]
+* xref:../runtime/lease-drops.adoc#req-ssr-drop-no-release-role[Lease drop releases no role]
+* xref:../runtime/lease-drops.adoc#req-ssr-drop-no-release-table[Lease drop releases no table]
+* xref:../runtime/lease-drops.adoc#req-ssr-drop-no-release-startup-region[Lease drop releases no startup region]
+* xref:../runtime/lease-drops.adoc#req-ssr-drop-no-release-other-resource[Lease drop releases no other runtime resource]
+* xref:../runtime/lease-drops.adoc#req-ssr-drop-no-revoke-owner[Lease drop revokes no other owner]
+
+| Pre-reserved return and connection ledgers
+a|
+* xref:../runtime/release-service-and-waits.adoc#req-ssr-return-reserved[Element pre-reserves return representation for owner budget]
+* xref:../runtime/release-service-and-waits.adoc#req-ssr-return-capacity-reserved-element[Element pre-reserves return capacity for owner budget]
+* xref:../runtime/release-service-and-waits.adoc#req-ssr-local-resource-charged-distinctly-element[Element charges retained connections apart from samples]
+* xref:../runtime/release-service-and-waits.adoc#req-ssr-local-resource-no-sample-credit-element[Element connections hold no completed sample credit]
+* xref:../runtime/release-service-and-waits.adoc#req-ssr-return-reserved-binding[Binding pre-reserves return representation for owner budget]
+* xref:../runtime/release-service-and-waits.adoc#req-ssr-return-capacity-reserved-binding[Binding pre-reserves return capacity for owner budget]
+* xref:../runtime/release-service-and-waits.adoc#req-ssr-local-resource-charged-distinctly-binding[Binding charges retained connections apart from samples]
+* xref:../runtime/release-service-and-waits.adoc#req-ssr-local-resource-no-sample-credit-binding[Binding connections hold no completed sample credit]
+
+| Pending release and forgotten value safety
+a|
+* xref:../runtime/deferred-release-admission.adoc#req-ssr-pending-charged[Decoded value stays charged until destroyed]
+* xref:../runtime/deferred-release-admission.adoc#req-ssr-pending-value-owned[Decoded value stays owned until destroyed]
+* xref:../runtime/deferred-release-admission.adoc#req-ssr-pending-not-reported-early[Decoded value not reported released before destruction]
+* xref:../runtime/deferred-release-admission.adoc#req-ssr-pending-charged-element[Element keeps unfinished releases charged]
+* xref:../runtime/deferred-release-admission.adoc#req-ssr-pending-charged-binding[Binding keeps unfinished deferred releases charged]
+* xref:../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-forgotten-value-charged[Forgotten value never destroyed through another owner]
+* xref:../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-forgotten-value-slot-kept-charged[Forgotten value's slot stays charged]
+* xref:../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-no-reuse-while-owned[No slot reuse while its value is owned]
+* xref:../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-destructor-no-double-destruction[Unwinding destructor never causes double destruction]
+* xref:../runtime/destruction-outcomes-and-external-code.adoc#req-ssr-no-early-reuse-on-stall[Stalled destruction never frees a slot early]
+|===
+
+[[sec-ssr-native-forgotten-leases-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-nf1]]NF1
+| test
+a|
+* Record route slot usage, acquire a native transmit slot, and forget its lease in safe code.
+* Expect the route's charged slot count to stay one above the recorded baseline through the end of the run.
+a|
+* <<req-ssr-native-forgotten-lease-charged,Forgotten native slot stays route-charged>>
+
+| [[case-nf2]]NF2
+| test
+a|
+* Record route frame usage, receive a native frame, and forget its lease in safe code.
+* Expect the route's charged frame count to stay one above the recorded baseline through the end of the run.
+a|
+* <<req-ssr-native-forgotten-frame-charged,Forgotten native frame stays charged for process life>>
+
+| [[case-nf3]]NF3
+| test
+a|
+* Forget the lease of a native transmit slot and of a native received frame in safe code.
+* Expect both to remain charged through the end of the run and neither backing storage to be returned to the binding or pool.
+a|
+* <<req-ssr-native-forgotten-lease-not-reused,Forgotten native storage is never returned>>
+
+| [[case-nf4]]NF4
+| test
+a|
+* Forget the lease of a native transmit slot and of a native received frame in safe code, then continue acquiring slots on the route.
+* Expect neither backing storage to be handed out again.
+a|
+* <<req-ssr-native-forgotten-lease-not-handed-out,Forgotten native storage is never handed out again>>
+
+| [[case-nf5]]NF5
+| test
+a|
+* Forget the lease of a native transmit slot and of a native received frame in safe code, then continue receiving frames on the route.
+* Expect neither backing storage to be delivered again.
+a|
+* <<req-ssr-native-forgotten-lease-not-delivered,Forgotten native storage is never delivered again>>
+
+| [[case-nf7]]NF7
+| miri
+a|
+* Exercise the native view on a Zero-Copy test double while forgetting the lease under Miri; expect zero undefined behavior or aliasing violations.
+a|
+* <<req-ssr-native-no-destructor-reliance,Native in-place rules hold without relying on destructors>>
+
+| [[case-nf8]]NF8
+| review
+a|
+* *Artifact:* Native route transmit/receive paths, lease types, and extent-initialization code.
+* *Accept when:*
+** (1) no native route path serializes, deserializes or stages the native payload value: the value never passes through a payload encoder, a payload decoder or a staging buffer. Work on frame metadata and headers that the route needs, such as encoding originated frame metadata in the selected wire's format or writing and checking an E2E header, is allowed and is not a finding. A payload copy that setup fixed from the route's declaration (xref:../../../../../up-l1/wires/native/in-place-and-bounds.adoc#req-wire-native-copy-plan-fixed-at-setup[native copy path fixed at setup from declaration]), such as the Owned binding's boundary copy or the copy route's copy into setup-reserved reader-owned storage, is a permitted native copy, not staging; any other copy of the value is staging and fails the case;
+** (2) none of the native in-place rules, including both the slot charge of <<req-ssr-native-forgotten-lease-charged,forgotten native slot stays route-charged>> and the frame charge of <<req-ssr-native-forgotten-frame-charged,forgotten native frame stays charged for process life>>, depends on a destructor running; and
+** (3) source code initializes every byte of an element-supplied extent outside the value's own fields before binding use.
+a|
+* <<req-ssr-native-no-destructor-reliance,Native in-place rules hold without relying on destructors>>
+
+| [[case-nfl1]]NFL1
+| test
+a|
+* Forget the lease of a transmit slot and of a received frame, then exhaust and reissue the route's remaining slots and frames.
+* Expect the forgotten storage never to be issued to a second owner.
+a|
+* <<req-ssr-native-forgotten-lease-no-second-owner,Forgotten native storage never gets a second owner>>
+|===
+
+[[sec-ssr-native-types]]
+== Native payload types in the Rust-only domain
+
+[[sec-ssr-native-domain-and-declarations]]
+=== Rust-only domain limits and declaration admission
+
+A wire's description of a type never makes that type native.
+Even a wire written entirely in safe code can misdescribe a type, and a wire declared as a separate element can carry hand-written `+unsafe+` code of its own (xref:../../../../languages/rust-assurance/element-and-wire-inventories.adoc#req-ssr-unsafe-inventory[every unsafe is inventoried and justified], "Outside these inventories").
+The element therefore decides admission from the type itself, independently of any wire: only through its build-time derive (which refuses the fourteen forbidden field kinds and layouts listed in <<req-ssr-native-derive-refuses,derive refuses non-compliant native types at build time>>) or through a reviewed, inventoried `+unsafe+` declaration that explicitly states the native-type obligations.
+Passing either path makes a type eligible; the domain limits, the Language Library's stated support for zero-size types and unions, and route setup still apply separately.
+Zero-size types and unions are admitted as native only inside the Rust-only native domain.
+The Rust-only native domain is this element's specialization of the xref:../../../../../up-l1/wires/native/layout-and-abi.adoc#term-native-domain[native domain] that xref:../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-agreement[Native type read only under agreed layout] defines: the binaries that share one native agreement, which for this element are the Rust binaries that use the element and its Rust layout rules.
+A binary outside it is reached through a serialized wire.
+
+*Worked example: three candidate types.*
+
+* `+#[repr(C)]+` `struct Reading { id: u32, value: u32 }` with the derive: the derive accepts it, so the type is eligible, and a route whose domain and setup checks also pass carries it in place.
+* The same struct with an added field `valid: bool`: the derive refuses it at build time, because a received byte `0x02` in that field would be an invalid `bool`.
+* A zero-size `+#[repr(C)]+` `struct Heartbeat;` with the derive: its explicit `+#[repr(C)]+` representation fixes ABI size `0`, alignment `1`, and zero field offsets under the Rust-only native layout agreement (satisfying the derive's fixed-layout check tested in <<case-nd6,ND6>>), making the type eligible; actual route admission still requires separate conditions—that the Language Library states support for zero-size types and that the route stays inside the Rust-only native domain (a peer outside that domain receives it through a serialized wire).
+
+.Native payload-type admission decisions
+[cols="2,4,3",options="header"]
+|===
+| Candidate type and domain | Admission result | Governing rules
+
+| Zero-size type or union outside Rust-only native domain
+| Refused as native by the element.
+| <<req-ssr-native-zero-size-domain-only,Zero-sized types native only in Rust-only domain>>; <<req-ssr-native-union-domain-only,unions admitted as native only in Rust-only domain>>
+
+| Type using the native derive (valid layout)
+| Passes the derive at build time, which makes the type eligible as native. It is admitted on a route only where the domain limits (rows above), the Language Library's stated support for zero-size types and unions, and route setup also accept it.
+| <<req-ssr-native-by-declaration-only,Native type admitted via derive or unsafe declaration>>; xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-zero-size-union-stated[library truthfully states its zero-size types]; xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-unions-admitted-stated[library truthfully states its native unions]
+
+| Type using the native derive (forbidden field or non-fixed layout)
+| Refused by the derive at build time.
+| <<req-ssr-native-derive-refuses,Derive refuses non-compliant native types at build time>>
+
+| Type using an `unsafe` declaration
+| Eligible as native only when the declaration states every native-type obligation and appears in a reviewed unsafe inventory; the domain, supported-type and route-setup checks still apply.
+| <<req-ssr-native-by-declaration-only,Native type admitted via derive or unsafe declaration>>; <<req-ssr-native-declaration-states-obligations,unsafe native type declaration states native-type obligations>>; <<req-ssr-native-declaration-inventoried,unsafe native type declaration requires reviewed inventory entry>>
+|===
+
+[.rule-id]
+~<<req-ssr-native-zero-size-domain-only,[req&#126;ssr-native-zero-size-domain-only&#126;1]>>~
+
+[[req-ssr-native-zero-size-domain-only]]
+[.specitem,oft-sid="req~ssr-native-zero-size-domain-only~1",oft-title="A type of size zero is not admitted as native outside the Rust-only native domain",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Rust-only native domain.*
+The element *MUST NOT* admit a type of size zero as native outside the Rust-only native domain (the xref:../../../../../up-l1/wires/native/layout-and-abi.adoc#term-native-domain[native domain] that xref:../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-agreement[Native type read only under agreed layout] defines, specialized to the Rust binaries that share the element's native agreement).
+
+The element answers for each duty of this item.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ndz1,NDZ1>>)
+
+[.rule-id]
+~<<req-ssr-native-union-domain-only,[req&#126;ssr-native-union-domain-only&#126;1]>>~
+
+[[req-ssr-native-union-domain-only]]
+[.specitem,oft-sid="req~ssr-native-union-domain-only~1",oft-title="A union is not admitted as native outside the Rust-only native domain",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Rust-only native domain.*
+The element *MUST NOT* admit a union as native outside the Rust-only native domain (the xref:../../../../../up-l1/wires/native/layout-and-abi.adoc#term-native-domain[native domain] that xref:../../../../../up-l1/wires/native/layout-and-abi.adoc#req-wire-native-agreement[Native type read only under agreed layout] defines, specialized to the Rust binaries that share the element's native agreement).
+
+The element answers for each duty of this item.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: test (<<case-ndz1,NDZ1>>)
+
+[.rule-id]
+~<<req-ssr-native-by-declaration-only,[req&#126;ssr-native-by-declaration-only&#126;1]>>~
+
+[[req-ssr-native-by-declaration-only]]
+[.specitem,oft-sid="req~ssr-native-by-declaration-only~1",oft-title="A type is native only by the derive or by an `unsafe` declaration",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Decided from the declaration.*
+The element *MUST* treat a type as native only through the derive or an `+unsafe+` declaration.
+
+The two permitted mechanisms are as follows.
+
+* the derive;
+* an `+unsafe+` declaration.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review, gate (<<case-nd3,ND3>>, <<case-nd5,ND5>>)
+
+[.rule-id]
+~<<req-ssr-native-declaration-states-obligations,[req&#126;ssr-native-declaration-states-obligations&#126;1]>>~
+
+[[req-ssr-native-declaration-states-obligations]]
+[.specitem,oft-sid="req~ssr-native-declaration-states-obligations~1",oft-title="A type is native by an `unsafe` declaration only where the declaration states the native-type obligations",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Decided from the declaration.*
+The element *MUST* treat a type as native by an `+unsafe+` declaration only where that declaration states every obligation in the following native payload type requirements.
+
+The declaration covers each listed item.
+
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-type[native type occupies one contiguous memory block];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-layout-fixed[native type declaration fixes its ABI size];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-alignment-fixed[native type declaration fixes its ABI alignment];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-field-places-fixed[native type declaration fixes every field's place];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-pointers[native type holds no pointers];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-references[native type holds no reference];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-addresses[native type holds no address];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-handles[native type holds no handle of any kind];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-handle-type-not-native[resource-handle types are never native types];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-storage-interface-not-native[slots, leases and frames are never native types];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-storage-interface-not-field[native type holds no slot, lease or frame];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-invalid-bits[native type holds no invalid bit patterns];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-destructor[native type holds no destruction-hook value];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-value-dependent-layout[native type has no value-dependent field sizes];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-value-dependent-place[native type has no value-dependent field places].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: review (<<case-nd4,ND4>>)
+
+[.rule-id]
+~<<req-ssr-native-declaration-inventoried,[req&#126;ssr-native-declaration-inventoried&#126;1]>>~
+
+[[req-ssr-native-declaration-inventoried]]
+[.specitem,oft-sid="req~ssr-native-declaration-inventoried~1",oft-title="A type is native by an `unsafe` declaration only where the declaration sits in a reviewed inventory",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Decided from the declaration.*
+The element *MUST* treat a type as native by an `+unsafe+` declaration only where that declaration sits in a reviewed inventory (xref:../../../../languages/rust-assurance/element-and-wire-inventories.adoc#req-ssr-unsafe-inventory[every unsafe is inventoried and justified]).
+
+The element answers for each duty of this item.
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the element
+Verification:: gate (<<case-nd5,ND5>>)
+
+[.rule-id]
+~<<req-ssr-native-derive-refuses,[req&#126;ssr-native-derive-refuses&#126;1]>>~
+
+[[req-ssr-native-derive-refuses]]
+[.specitem,oft-sid="req~ssr-native-derive-refuses~1",oft-title="The derive refuses at build time a type that breaks the native type rules",oft-needs="impl,utest",oft-tags="SafetyUpRustCore"]
+--
+*Decided from the declaration.*
+The derive, which makes a type native under <<req-ssr-native-by-declaration-only,native type admitted via derive or unsafe declaration>>, *MUST* refuse at build time a type that breaks the listed native layout, representation, ownership or destruction constraints.
+
+The constraints are:
+
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-type[native type occupies one contiguous memory block];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-layout-fixed[native type declaration fixes its ABI size];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-alignment-fixed[native type declaration fixes its ABI alignment];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-field-places-fixed[native type declaration fixes every field's place];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-pointers[native type holds no pointers];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-references[native type holds no reference];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-handles[native type holds no handle of any kind];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-handle-type-not-native[resource-handle types are never native types];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-storage-interface-not-native[slots, leases and frames are never native types];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-storage-interface-not-field[native type holds no slot, lease or frame];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-invalid-bits[native type holds no invalid bit patterns];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-destructor[native type holds no destruction-hook value];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-value-dependent-layout[native type has no value-dependent field sizes];
+* xref:../../../../../up-l1/wires/native/payload-types.adoc#req-wire-native-no-value-dependent-place[native type has no value-dependent field places].
+--
+
+[horizontal]
+ASIL:: B
+Allocated to:: the derive, for refusing at build time a type that breaks the native type rules
+Verification:: compile-fail (<<case-nd6,ND6>>)
+
+[[sec-ssr-native-domain-and-declarations-rationale]]
+==== Rationale
+
+_The two ways._
+Whether a wire is written in safe code or, as a separate element, carries its own qualified `+unsafe+` code, the element's memory safety does not depend on it (xref:heap-claims-and-wire-boundary.adoc#req-ssr-unsafe-wire-untrusted[no wire can break the element's memory safety]).
+The derive checks a type, and a reviewer checks an inventoried `+unsafe+` declaration (<<req-ssr-native-by-declaration-only,native type admitted via derive or unsafe declaration>>, <<req-ssr-native-declaration-states-obligations,unsafe native type declaration states native-type obligations>>, <<req-ssr-native-declaration-inventoried,unsafe native type declaration requires reviewed inventory entry>>, <<req-ssr-native-derive-refuses,derive refuses non-compliant native types at build time>>).
+A wire's description of a type is neither a derive nor a reviewed declaration, so it makes no type native, and a misdescription by any wire cannot widen admission.
+The derive's list leaves out the no-address item because an address stored in an ordinary integer field cannot be seen in the field's type; similarly, the derive rejects handle types by their Rust type or trait identity (such as OS/platform handle types and resource-handle types), whereas an arbitrary raw integer carrying an address or untyped handle cannot be distinguished from an inert integer by bit representation alone. The `+unsafe+` declaration states every obligation, the no-address one included, and the Language Library's admission rules bind every type whichever path admits it.
+
+_Invalid bit-pattern boundary._
+An initialized byte value such as `0x02` is a valid representation of `u8` (every byte pattern `0x00`..=`0xFF` is valid) yet an invalid representation of `bool` (which admits only `0x00` and `0x01`; similarly `char` excludes surrogate code points and values above `U+10FFFF`).
+Because a native route reads received bytes directly as the payload type without per-field validation, the derive rejects types such as `bool` and `char` statically from the type definition, without ever constructing an invalid Rust value.
+
+[[sec-ssr-native-domain-and-declarations-verification]]
+==== Verification cases
+
+[cols="1,1,6,3",options="header"]
+|===
+| Case | Method | What it shows | Items
+
+| [[case-nd3]]ND3
+| review
+a|
+* *Artifact:* The native-type trait/admission mechanism and every `+unsafe+` native-type declaration.
+* *Accept when:* No path admits a type as native except the build-time derive or an explicit `+unsafe+` declaration.
+a|
+* <<req-ssr-native-by-declaration-only,Native type admitted via derive or unsafe declaration>>
+
+| [[case-nd4]]ND4
+| review
+a|
+* *Artifact:* Every `+unsafe+` declaration of a native type.
+* *Accept when:* Each `+unsafe+` declaration explicitly states every native-type obligation listed in <<req-ssr-native-declaration-states-obligations,unsafe native type declaration states native-type obligations>> (contiguous block; fixed size, alignment and field places; no pointer, reference, address or handle; not itself a resource-handle type, transmit slot, lease or frame, and holding none of the last three; no invalid bit patterns; no destructor; no value-dependent field size or place).
+a|
+* <<req-ssr-native-declaration-states-obligations,Unsafe native type declaration states native-type obligations>>
+
+| [[case-nd5]]ND5
+| gate
+a|
+* Confirm the CI inventory gate rejects any new or modified `+unsafe+` native-type declaration until it carries a reviewed inventory entry.
+a|
+* <<req-ssr-native-by-declaration-only,Native type admitted via derive or unsafe declaration>>
+* <<req-ssr-native-declaration-inventoried,Unsafe native type declaration requires reviewed inventory entry>>
+
+| [[case-nd6]]ND6
+| compile-fail
+a|
+* *Baseline (no derive):* Compile every input type below once without the native derive and expect each to compile cleanly. This run is a baseline only. It shows that no earlier syntax, type or borrow error would mask the derive's own refusal; it shows nothing about the derive.
+* *Positive control:* Apply the derive to a fixed-layout `+#[repr(C)]+` struct of plain integer fields (such as `u8` and `u32`); expect compilation to succeed.
+* *Mapped negative inputs.* Each input starts from the positive control and changes one thing. For each, expect the build to fail with the derive's diagnostic for the listed rule, or with equivalent compiler evidence that attributes the failure to that rule (for example, a `+compile_error!+` that the derive's expansion emits and that names the rule). A build failure that cannot be attributed to the listed rule does not count. Where another check fires first on an input, record that first diagnostic and observe the listed rule separately, by a direct test of the derive's rule.
+** *Fixed ABI size, alignment and field places:* remove `+#[repr(C)]+`, so that this particular fixture falls back to `+#[repr(Rust)]+` and loses fixed-layout evidence for ABI size, alignment, and field places together; expect the derive's missing-fixed-layout diagnostic and record that fixture coupling. Because Rust can constrain one property without fixing the others (for example, `+#[repr(align(8))]+` constrains alignment without fixing `+#[repr(Rust)]+` field order or size), complement this fixture with independent evidence for size, alignment, and offsets: confirm that a `+#[repr(align(8))]+` struct without `+#[repr(C)]+` is still refused for missing fixed size/field places, and give direct unit or review evidence showing that the derive's representation gate checks fixed ABI size, fixed ABI alignment, and fixed field offsets.
+** *Contiguous block:* every Rust struct value occupies one contiguous inline representation (which may be a subobject inside a larger object or zero-sized, not necessarily a separate allocation), so a non-contiguous standalone struct cannot be written in safe Rust and this rule has no compile-fail input; give direct unit or review evidence of the derive's contiguity gate instead.
+** *No pointers:* add a `*const u8` field (keeping `+#[repr(C)]+` and no `Drop`); expect the derive's pointer-field diagnostic.
+** *No reference:* add a `&'a u8` field (with lifetime parameter `'a` on the `+#[repr(C)]+` struct, compiling cleanly without the derive); expect the derive's reference-field diagnostic, distinct from the pointer check.
+** *No handle and resource-handle types:* Document how the derive recognizes a rejected handle type—by Rust type identity / trait classification (for example, rejecting known OS/platform handle types and resource-handle types, and admitting only field types that satisfy the native-field contract rather than inspecting bit representation alone). (a) Add a `+#[repr(transparent)]+` `Copy` OS-handle field wrapper (avoiding `Drop` coupling) and expect the derive's handle-field diagnostic; pair it with a positive control using a permitted inert integer or numeric ID wrapper of the identical underlying representation (such as `+#[repr(transparent)]+` `struct InertId(u32)` with the native derive) and expect the inert control to compile cleanly; (b) apply the derive directly to a resource-handle type and expect the derive's resource-handle diagnostic. Require direct unit or review evidence that the derive's handle rule rejects the handle type on that semantic/type-identity distinction independently of `Drop` or layout rejection (including where a target platform's handle type is coupled with `Drop` or non-native internals).
+** *Slots, leases and frames (as type and as field):* apply the derive directly to a transmit-slot, lease and frame type, and to a `+#[repr(C)]+` struct holding each as a field; expect the derive's storage-interface diagnostic. Where a storage interface also carries lifetimes or `Drop`, complement compile-fail with direct derive-rule test or review evidence that storage interfaces are rejected specifically.
+** *No invalid bit patterns, `bool`:* add one `bool` field to the `+#[repr(C)]+` struct; expect the derive's invalid-bit-pattern diagnostic (the byte `0x02` is a valid `u8` but not a valid `bool`, and the derive rejects the type from its definition, without constructing an invalid Rust value).
+** *No invalid bit patterns, `char`:* in a separate run, add one `char` field and no `bool`; expect the same rule's diagnostic. The two runs are kept apart so that one field cannot mask the other.
+** *No destruction hook:* keep plain `u32` fields with `+#[repr(C)]+` and add `impl Drop`, once on the type itself and, in a separate run, on a field type; expect the derive's destructor diagnostic in both runs.
+** *No value-dependent field sizes:* add a dynamically sized `[u8]` tail to the `+#[repr(C)]+` struct (compiling without the derive); the size of a value then depends on the value. Expect the derive's value-dependent size diagnostic.
+** *No value-dependent field places:* a fixed-size type whose single field changes its offset with the value cannot be written in safe Rust (a `+#[repr(C)]+` enum is a tag followed by a union of its variant payloads, so every variant field has a fixed compile-time offset; the value selects which variant is active, not where a field lies), so this rule has no compile-fail input; give direct unit or review evidence of the derive's value-dependent place gate instead, as for the contiguous block. Size and place failures need distinct evidence; one diagnostic covering both does not show both checks.
+** *Tagged enums:* apply the derive to a `+#[repr(C)]+` enum whose variants carry payloads of different sizes (compiling without the derive); expect the derive's invalid-bit-pattern diagnostic, because not every tag value names a variant. This input does not exercise the place rule.
+* An address held in an integer field cannot be recognized from the field's type, so the derive's list omits the address rule; that rule binds the Language Library's admission and is stated by each `+unsafe+` declaration (<<case-nd4,ND4>>). Admission outside the derive is checked by <<case-nd4,ND4>> and <<case-nd5,ND5>>, not by this case.
+a|
+* <<req-ssr-native-derive-refuses,Derive refuses non-compliant native types at build time>>
+
+| [[case-ndz1]]NDZ1
+| test
+a|
+* Attempt to declare a zero-size type and a union as native on a route outside the Rust-only native domain; expect neither to be admitted as native.
+a|
+* <<req-ssr-native-zero-size-domain-only,Zero-sized types native only in Rust-only domain>>
+* <<req-ssr-native-union-domain-only,Unions admitted as native only in Rust-only domain>>
+|===
